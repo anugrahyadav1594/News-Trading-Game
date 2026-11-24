@@ -26,7 +26,9 @@ from app.modules.news.service import (
 from app.modules.settlement.service import start_main_trading
 from app.modules.tournament.schemas import CreateGameRequest
 from app.modules.tournament.service import create_game
-from app.modules.auth.service import ensure_admin_user
+from app.modules.auth.service import ensure_admin_user, get_user_by_id, register_player
+from app.modules.auth.schemas import RegisterPlayerRequest
+from app.modules.tournament.service import join_and_initialize_participant
 
 
 @pytest.mark.asyncio
@@ -60,6 +62,16 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
             CreateGameRequest(name=f"Market Sim {tag}", code=f"MK-{tag.upper()}"),
             admin_user=admin,
         )
+        opening = {
+            row.symbol: row.opening_price
+            for row in (await db_session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
+        }
+        reg = await register_player(db_session, RegisterPlayerRequest(
+            email=f"market_player_{tag}@mtt.in", username=f"market_player_{tag}",
+            password="PlayerPass123!", display_name="Market Player",
+        ))
+        market_player = await get_user_by_id(db_session, reg.user.user_id)
+        await join_and_initialize_participant(db_session, game_id=game.id, user=market_player)
         await start_main_trading(db_session, game.id, admin_user=admin)
 
         # Generate full 35-event library including 5-stage chains
@@ -98,12 +110,12 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
         )
         assert rel is not None
         post = {k: Decimal(v) for k, v in rel.post_release_ref_prices.items()}
-        assert post["INFY"] > Decimal("1000.0000")
-        assert post["SUNPHARMA"] > Decimal("1000.0000")
-        assert post["TATAMOTORS"] < Decimal("1000.0000")
-        assert post["ICICIBANK"] < Decimal("1000.0000")
+        assert post["INFY"] > opening["INFY"]
+        assert post["SUNPHARMA"] > opening["SUNPHARMA"]
+        assert post["TATAMOTORS"] < opening["TATAMOTORS"]
+        assert post["ICICIBANK"] < opening["ICICIBANK"]
 
-        # 2. Full Event Reversal restores fundamental reference prices back to ₹1,000.00!
+        # 2. Full Event Reversal restores fundamental reference prices to each stock's opening value.
         rev_ev, rev_rel = await create_event_reversal(
             db_session,
             game_id=game.id,
@@ -115,7 +127,7 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
         assert rev_rel is not None
         restored = {k: Decimal(v) for k, v in rev_rel.post_release_ref_prices.items()}
         for sym in ("RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"):
-            assert restored[sym] == Decimal("1000.0000")
+            assert restored[sym] == opening[sym]
 
         # 3. Overlapping events dampening: 2nd identical shock produces smaller marginal log impulse than 1st!
         ev_a = await create_custom_news_event(
@@ -297,3 +309,39 @@ async def test_demo_tournament_seeder_and_accounting_invariants(db_session, api_
     )
     assert ord_del.status_code == 200, ord_del.text
 
+import uuid
+
+import pytest
+from sqlalchemy import select
+
+from app.models.game import Game
+from app.models.user import User
+from app.modules.tournament import seed_demo
+
+
+@pytest.mark.asyncio
+async def test_demo_player_provisioning_is_not_skipped_when_game_already_exists(db_session, api_client, monkeypatch):
+    # Simulate a legacy database where the game exists but the demo player never
+    # got created because the old seeder returned before provisioning accounts.
+    tag = uuid.uuid4().hex[:8]
+    email = f"late_seed_{tag}@mtt.in"
+    username = f"late_seed_{tag}"
+    monkeypatch.setattr(seed_demo, "DEMO_PLAYERS", [(email, username, "Late Seed Player", "MTT Test")])
+
+    async with db_session.begin():
+        existing_game = (await db_session.execute(select(Game).where(Game.code == "MTT-ROUND1"))).scalar_one_or_none()
+        if existing_game is None:
+            # An existing code is enough to exercise the idempotent early-return path.
+            existing_game = Game(code="MTT-ROUND1", name="Existing Tournament", status="LOBBY")
+            db_session.add(existing_game)
+            await db_session.flush()
+        await seed_demo.ensure_demo_tournament_seeded(db_session)
+        created = (await db_session.execute(select(User).where(User.email == email))).scalar_one_or_none()
+        assert created is not None
+        assert created.participant is not None
+
+    login = await api_client.post("/api/v1/auth/login", json={
+        "identifier": email, "password": "MttPlayer@2026!"
+    })
+    assert login.status_code == 200, login.text
+    assert login.json()["user"]["role"] == "PLAYER"

@@ -53,6 +53,21 @@ async def _create_short_test_game(session, *, pool_shares: int = 200, n_players:
         ),
         admin_user=admin,
     )
+    # Keep legacy matching/accounting scenarios at their original ₹1,000 test fixture;
+    # randomized opening prices are covered explicitly in dedicated acceptance tests.
+    stocks = (await session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
+    for stock in stocks:
+        stock.opening_price = Decimal("1000.0000")
+        stock.initial_allocation_shares = 100
+        ref = (await session.execute(select(MarketReferencePrice).where(
+            MarketReferencePrice.game_id == game.id, MarketReferencePrice.stock_id == stock.id
+        ))).scalar_one()
+        ref.fundamental_ref_price = Decimal("1000.0000")
+        ref.last_traded_price = Decimal("1000.0000")
+        ref.official_mtm_price = Decimal("1000.0000")
+        ref.day_high = Decimal("1000.0000")
+        ref.day_low = Decimal("1000.0000")
+        ref.permanent_log_shift = Decimal("0.000000")
     seats = []
     for i in range(n_players):
         reg = await register_player(

@@ -67,6 +67,8 @@ class Game(Base):
     transaction_fee_bps: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("0.0000"))
     max_single_event_log_move: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("0.1800"))
     overlap_dampening_eta: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("2.5000"))
+    simulation_volatility_scale: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("1.0000"))
+    simulation_sentiment_scale: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("1.0000"))
 
     created_by_admin_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

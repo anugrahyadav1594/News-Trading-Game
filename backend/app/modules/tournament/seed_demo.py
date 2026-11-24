@@ -1,5 +1,4 @@
 import logging
-from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,8 +8,6 @@ from app.models.news import NewsEvent
 from app.models.user import User
 from app.modules.auth.schemas import RegisterPlayerRequest
 from app.modules.auth.service import ensure_admin_user, get_user_by_id, register_player
-from app.modules.matching.schemas import PlaceOrderRequest
-from app.modules.matching.service import place_order
 from app.modules.news.schemas import GenerateNewsBatchRequest, ReleaseNewsRequest
 from app.modules.news.service import (
     ensure_builtin_news_categories,
@@ -52,6 +49,22 @@ async def ensure_demo_tournament_seeded(session: AsyncSession) -> None:
         username="mtt_director",
         password=settings.DEFAULT_ADMIN_PASSWORD,
     )
+
+    # Keep demo credentials provisioned even when a previous startup already
+    # created the game. The old early-return skipped account creation entirely.
+    for email, uname, dname, inst in DEMO_PLAYERS:
+        existing_user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
+        if existing_user is None:
+            await register_player(
+                session,
+                RegisterPlayerRequest(
+                    email=email,
+                    username=uname,
+                    password="MttPlayer@2026!",
+                    display_name=dname,
+                    institution=inst,
+                ),
+            )
 
     existing_live = (
         await session.execute(select(Game).where(Game.code == "MTT-ROUND1"))
@@ -139,52 +152,9 @@ async def ensure_demo_tournament_seeded(session: AsyncSession) -> None:
             admin_user=admin,
         )
 
-    # Place real peer-to-peer limit orders across the 6 demo players so every stock has live two-sided depth & trades
-    sample_book_orders = [
-        # (seat_idx, symbol, intent, qty, price)
-        (1, "RELIANCE", "SELL_LONG", 15, Decimal("1006.00")),
-        (2, "RELIANCE", "SELL_LONG", 20, Decimal("1010.50")),
-        (3, "RELIANCE", "BUY_LONG", 15, Decimal("997.50")),
-        (4, "RELIANCE", "BUY_LONG", 25, Decimal("994.00")),
-        (0, "RELIANCE", "BUY_LONG", 10, Decimal("1006.00")),  # Matches seat 1 -> prints ₹1006.00!
-
-        (2, "ICICIBANK", "SELL_LONG", 20, Decimal("1008.00")),
-        (3, "ICICIBANK", "SELL_LONG", 15, Decimal("1012.00")),
-        (4, "ICICIBANK", "BUY_LONG", 20, Decimal("999.00")),
-        (5, "ICICIBANK", "BUY_LONG", 18, Decimal("995.50")),
-        (1, "ICICIBANK", "BUY_LONG", 12, Decimal("1008.00")),  # Prints ₹1008.00!
-
-        (3, "TATAMOTORS", "SELL_LONG", 18, Decimal("1015.00")),
-        (4, "TATAMOTORS", "SELL_LONG", 20, Decimal("1019.50")),
-        (1, "TATAMOTORS", "BUY_LONG", 20, Decimal("1004.00")),
-        (2, "TATAMOTORS", "BUY_LONG", 15, Decimal("1000.50")),
-        (5, "TATAMOTORS", "BUY_LONG", 10, Decimal("1015.00")),  # Prints ₹1015.00!
-
-        (4, "SUNPHARMA", "SELL_LONG", 15, Decimal("1022.00")),
-        (5, "SUNPHARMA", "SELL_LONG", 20, Decimal("1026.00")),
-        (0, "SUNPHARMA", "BUY_LONG", 15, Decimal("1012.00")),
-        (2, "SUNPHARMA", "BUY_LONG", 20, Decimal("1008.50")),
-        (1, "SUNPHARMA", "BUY_LONG", 8, Decimal("1022.00")),   # Prints ₹1022.00!
-
-        (5, "INFY", "SELL_LONG", 20, Decimal("1005.00")),
-        (1, "INFY", "SELL_LONG", 15, Decimal("1009.50")),
-        (2, "INFY", "BUY_LONG", 20, Decimal("996.00")),
-        (3, "INFY", "BUY_LONG", 25, Decimal("992.50")),
-        (4, "INFY", "BUY_LONG", 10, Decimal("1005.00")),       # Prints ₹1005.00!
-    ]
-    for s_idx, sym, intent, qty, px in sample_book_orders:
-        await place_order(
-            session,
-            game_id=live_game.id,
-            game_participant_id=seats[s_idx].id,
-            req=PlaceOrderRequest(
-                symbol=sym,
-                intent=intent,
-                price_type="LIMIT",
-                quantity=qty,
-                limit_price=px,
-            ),
-        )
+    # Do not seed executions or artificial order-book liquidity. Live price
+    # movement comes from the auditable reference-price simulation; fills only
+    # occur after players submit matching orders.
 
     logger.info(
         "Seeded demo MTT tournament games (MTT-ROUND1 live & MTT-LOBBY)",

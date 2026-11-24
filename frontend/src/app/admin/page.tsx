@@ -57,6 +57,8 @@ export default function AdminControlRoomPage() {
   const [newShortLimit, setNewShortLimit] = useState("500");
   const [newInitMargin, setNewInitMargin] = useState("0.50");
   const [newMaintMargin, setNewMaintMargin] = useState("0.25");
+  const [newVolatilityScale, setNewVolatilityScale] = useState("1.00");
+  const [newSentimentScale, setNewSentimentScale] = useState("1.00");
 
   // Emergency / Lifecycle Reason
   const [actionReason, setActionReason] = useState("Tournament Director operational command");
@@ -1032,6 +1034,18 @@ export default function AdminControlRoomPage() {
                     className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white"
                   />
                 </div>
+                <div>
+                  <label className="block text-[10px] text-terminal-muted mb-1">MARKET VOLATILITY SCALE (0.1–5.0)</label>
+                  <input type="number" min="0.1" max="5" step="0.1" value={newVolatilityScale}
+                    onChange={(e) => setNewVolatilityScale(e.target.value)}
+                    className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white" />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-terminal-muted mb-1">MARKET SENTIMENT SCALE (0–3.0)</label>
+                  <input type="number" min="0" max="3" step="0.1" value={newSentimentScale}
+                    onChange={(e) => setNewSentimentScale(e.target.value)}
+                    className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white" />
+                </div>
               </div>
 
               <button
@@ -1047,6 +1061,8 @@ export default function AdminControlRoomPage() {
                       short_position_limit_per_stock: Math.trunc(toNum(newShortLimit, 500)),
                       initial_margin_ratio: newInitMargin,
                       maintenance_margin_ratio: newMaintMargin,
+                      simulation_volatility_scale: newVolatilityScale,
+                      simulation_sentiment_scale: newSentimentScale,
                     });
                     setSelectedGameId(created.game_id);
                     notify("ok", `Provisioned game ${created.code} with 5 simulated Indian stocks.`);

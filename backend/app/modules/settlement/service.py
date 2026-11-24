@@ -1,8 +1,9 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import asc, delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.decimal_utils import ZERO, to_dec
 from app.core.exceptions import InvalidGamePhaseError, ResourceNotFoundError
@@ -21,7 +22,7 @@ from app.models.enums import (
 )
 from app.models.game import Game, GameParticipant, GamePhase
 from app.models.leaderboard import LeaderboardSnapshot
-from app.models.market import MarketReferencePrice
+from app.models.market import MarketPriceHistory, MarketReferencePrice
 from app.models.news import NewsEvent
 from app.models.order import Order, OrderExecution
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
@@ -38,7 +39,8 @@ from app.modules.matching.service import cancel_order
 from app.modules.news.schemas import ReleaseNewsRequest
 from app.modules.news.service import release_or_schedule_news_event
 from app.modules.pricing.service import recompute_stock_market_metrics
-from app.modules.tournament.service import compute_clock_state
+from app.modules.tournament.service import compute_clock_state, ensure_pre_session_history, join_and_initialize_participant
+from app.modules.auth.service import get_user_by_id
 
 
 async def _close_current_phase_row(session: AsyncSession, game_id: uuid.UUID, now: datetime) -> None:
@@ -70,8 +72,90 @@ async def start_main_trading(
         raise InvalidGamePhaseError(f"Cannot start trading from phase '{game.status}'.")
 
     now = datetime.now(timezone.utc)
-    await _close_current_phase_row(session, game_id, now)
 
+    # Prepare every already-assigned seat and validate the full market before
+    # committing RUNNING. A failure aborts the enclosing transaction.
+    seats = (await session.execute(
+        select(GameParticipant).where(GameParticipant.game_id == game_id).order_by(GameParticipant.joined_at)
+    )).scalars().all()
+    if not seats:
+        raise InvalidGamePhaseError("Cannot start a tournament without at least one registered player seat.")
+    for seat in seats:
+        if not seat.allocation_initialized:
+            player = await get_user_by_id(session, seat.user_id)
+            await join_and_initialize_participant(session, game_id=game_id, user=player)
+
+    stocks = (await session.execute(select(Stock).where(Stock.game_id == game_id))).scalars().all()
+    if len(stocks) != 5 or any(st.opening_price <= 0 or st.initial_allocation_shares <= 0 for st in stocks):
+        raise InvalidGamePhaseError("Market initialization requires five valid stock instruments.")
+    for stock in stocks:
+        await ensure_pre_session_history(session, game=game, stock=stock, session_start=now)
+        history = (await session.execute(
+            select(MarketPriceHistory).where(
+                MarketPriceHistory.game_id == game_id,
+                MarketPriceHistory.stock_id == stock.id,
+                MarketPriceHistory.interval_sec == 60,
+                MarketPriceHistory.is_pre_session.is_(True),
+            ).order_by(MarketPriceHistory.bucket_start).with_for_update()
+        )).scalars().all()
+        if len(history) < 100:
+            raise InvalidGamePhaseError(f"Historical market series is incomplete for {stock.symbol}.")
+        live_bucket = now.replace(second=0, microsecond=0)
+        shift = (live_bucket - timedelta(minutes=1)) - history[-1].bucket_start
+        # Move via a temporary disjoint range to avoid transient unique-key
+        # collisions while shifting all persisted buckets in one transaction.
+        originals = [point.bucket_start for point in history]
+        for point, original in zip(history, originals):
+            point.bucket_start = original + timedelta(days=10000)
+        await session.flush()
+        for point, original in zip(history, originals):
+            point.bucket_start = original + shift
+        # The pre-session close and live-session open are contiguous, even if a
+        # lobby remained idle for hours before the administrator started it.
+        ref = (await session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game_id,
+                MarketReferencePrice.stock_id == stock.id,
+            ).with_for_update()
+        )).scalar_one()
+        close_px = ref.fundamental_ref_price
+        history[-1].open_price = close_px
+        history[-1].high_price = close_px
+        history[-1].low_price = close_px
+        history[-1].close_price = close_px
+        history[-1].ref_price_close = close_px
+        history[-1].mtm_price_close = ref.official_mtm_price
+        session.add(MarketPriceHistory(
+            game_id=game_id, stock_id=stock.id, interval_sec=60,
+            bucket_start=live_bucket, open_price=close_px, high_price=close_px,
+            low_price=close_px, close_price=close_px, ref_price_close=close_px,
+            mtm_price_close=ref.official_mtm_price, volume=0, trade_count=0,
+            is_pre_session=False, event_markers=[],
+        ))
+        live_5s_bucket = now.replace(second=(now.second // 5) * 5, microsecond=0)
+        five_sec_point = (await session.execute(
+            select(MarketPriceHistory).where(
+                MarketPriceHistory.game_id == game_id,
+                MarketPriceHistory.stock_id == stock.id,
+                MarketPriceHistory.interval_sec == 5,
+                MarketPriceHistory.bucket_start == live_5s_bucket,
+            ).with_for_update()
+        )).scalar_one_or_none()
+        if five_sec_point is None:
+            session.add(MarketPriceHistory(
+                game_id=game_id, stock_id=stock.id, interval_sec=5,
+                bucket_start=live_5s_bucket, open_price=close_px, high_price=close_px,
+                low_price=close_px, close_price=close_px, ref_price_close=close_px,
+                mtm_price_close=ref.official_mtm_price, volume=0, trade_count=0,
+                is_pre_session=False, event_markers=[],
+            ))
+        else:
+            five_sec_point.ref_price_close = close_px
+            five_sec_point.mtm_price_close = ref.official_mtm_price
+            five_sec_point.is_pre_session = False
+        ref.last_simulation_bucket = None
+
+    await _close_current_phase_row(session, game_id, now)
     old_status = game.status
     game.status = GameStatus.MAIN_TRADING.value
     game.trading_started_at = now

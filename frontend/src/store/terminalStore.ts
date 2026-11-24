@@ -45,7 +45,7 @@ interface TerminalState {
   stocks: StockMarketItem[];
   selectedSymbol: string;
   orderBook: OrderBookDepth | null;
-  candleInterval: 5 | 60;
+  candleWindow: "1m" | "5m" | "session";
   candles: CandleBar[];
   newsFeed: ReleasedNewsItem[];
   portfolio: PortfolioValuation | null;
@@ -62,7 +62,7 @@ interface TerminalState {
   dismissToast: (id: string) => void;
   setTicketFromBook: (price: string, intent?: OrderIntent, qty?: number) => void;
   setSelectedSymbol: (symbol: string) => Promise<void>;
-  setCandleInterval: (interval: 5 | 60) => Promise<void>;
+  setCandleWindow: (window: "1m" | "5m" | "session") => Promise<void>;
 
   loadGamesAndSelectDefault: () => Promise<void>;
   selectGame: (gameId: string, autoJoinPlayer?: boolean) => Promise<void>;
@@ -90,7 +90,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   stocks: [],
   selectedSymbol: "RELIANCE",
   orderBook: null,
-  candleInterval: 5,
+  candleWindow: "session",
   candles: [],
   newsFeed: [],
   portfolio: null,
@@ -138,12 +138,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     await get().refreshSymbolData(symbol);
   },
 
-  setCandleInterval: async (interval) => {
-    set({ candleInterval: interval });
+  setCandleWindow: async (window) => {
+    set({ candleWindow: window });
     const { activeGameId, selectedSymbol } = get();
     if (!activeGameId) return;
     try {
-      const cRes = await exchangeApi.getCandles(activeGameId, selectedSymbol, interval);
+      const cRes = await exchangeApi.getCandles(activeGameId, selectedSymbol, window);
       set({ candles: cRes.candles });
     } catch {
       // ignore
@@ -213,19 +213,19 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     get().pushToast({
       tone: "success",
       title: `Seat Assigned (${updatedGame.tournament_code || "MTT"})`,
-      detail: "Allocated 100 shares × 5 stocks + ₹5,00,000 cash = ₹10,00,000 starting net worth.",
+      detail: "Allocated exactly ₹1,00,000 of whole shares in each stock + ₹5,00,000 cash = ₹10,00,000 net worth.",
     });
     await get().refreshAllData();
   },
 
   refreshSymbolData: async (symbolOverride) => {
-    const { activeGameId, candleInterval } = get();
+    const { activeGameId, candleWindow } = get();
     const sym = symbolOverride || get().selectedSymbol;
     if (!activeGameId || !sym) return;
     try {
       const [detRes, candleRes] = await Promise.all([
         exchangeApi.getStockDetailAndBook(activeGameId, sym),
-        exchangeApi.getCandles(activeGameId, sym, candleInterval),
+        exchangeApi.getCandles(activeGameId, sym, candleWindow),
       ]);
       if (get().selectedSymbol === sym) {
         set((s) => ({
@@ -305,6 +305,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
       ws.onopen = () => {
         set({ wsStatus: "LIVE" });
+        // Rehydrate authoritative game/market/portfolio state after each reconnect.
+        get().refreshAllData();
       };
 
       ws.onmessage = (ev) => {
@@ -348,7 +350,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             });
             get().refreshPrivateData();
             exchangeApi
-              .getCandles(gameId, get().selectedSymbol, get().candleInterval)
+              .getCandles(gameId, get().selectedSymbol, get().candleWindow)
               .then((r) => set({ candles: r.candles }))
               .catch(() => {});
           } else if (eventName === "ORDERBOOK_SNAPSHOT" || eventName === "ORDERBOOK_L2") {
@@ -376,6 +378,13 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
               .getNewsFeed(gameId)
               .then((r) => set({ newsFeed: r.items }))
               .catch(() => {});
+          } else if (eventName === "GAME_STARTED") {
+            get().pushToast({
+              tone: "success",
+              title: "MARKET OPEN — live simulation started",
+              detail: "The authoritative reference-price series is now updating for all five stocks.",
+            });
+            get().refreshAllData();
           } else if (eventName === "PHASE_CHANGED" || eventName === "GAME_PHASE_CHANGED") {
             const newSt = String(payload.new_phase || payload.status || msg.phase || "");
             get().pushToast({

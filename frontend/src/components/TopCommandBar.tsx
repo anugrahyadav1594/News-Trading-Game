@@ -281,7 +281,7 @@ export function TopCommandBar() {
           })}
         </nav>
         <div className="hidden lg:flex items-center gap-3 text-[11px] text-terminal-muted font-mono">
-          <span>UNIVERSE: 5 INDIAN LARGE-CAPS (SIMULATED ₹1,000 BASE)</span>
+          <span>UNIVERSE: 5 INDIAN LARGE-CAPS (RANDOMIZED OPENING PRICES)</span>
           <span>•</span>
           <span>MATCHING: P2P PRICE-TIME CDA</span>
         </div>

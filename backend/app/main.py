@@ -19,6 +19,7 @@ from app.core.logging import configure_logging, correlation_id_ctx
 from app.core.redis_bus import redis_bus
 from app.db.session import close_db_engine, get_active_database_url, get_session_factory, init_db_engine
 from app.modules.tournament.seed_demo import ensure_demo_tournament_seeded
+from app.modules.tournament.service import ensure_legacy_market_histories
 from app.workers.runtime import background_loops
 
 logger = logging.getLogger(__name__)
@@ -48,11 +49,16 @@ async def lifespan(app: FastAPI):
     await apply_alembic_migrations_async(engine)
     await redis_bus.connect()
 
+    factory = get_session_factory()
     if settings.AUTO_SEED_DEMO:
-        factory = get_session_factory()
         async with factory() as session:
             async with session.begin():
                 await ensure_demo_tournament_seeded(session)
+
+    # Backfill persisted pre-session series for games created by older versions.
+    async with factory() as session:
+        async with session.begin():
+            await ensure_legacy_market_histories(session)
 
     background_loops.start()
     logger.info(

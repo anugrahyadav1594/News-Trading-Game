@@ -3,7 +3,7 @@
 import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
-import { CandlestickChart } from "@/components/CandlestickChart";
+import { MarketLineChart } from "@/components/MarketLineChart";
 import { NewsWirePanel } from "@/components/NewsWirePanel";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
@@ -33,6 +33,10 @@ export default function TradingTerminalPage() {
     if (!hydrated) return;
     if (!user) {
       router.replace("/");
+      return;
+    }
+    if (user.role !== "PLAYER") {
+      router.replace("/admin");
       return;
     }
     loadGamesAndSelectDefault();
@@ -65,9 +69,9 @@ export default function TradingTerminalPage() {
               <NewsWirePanel maxHeightClass="max-h-[410px]" />
             </div>
 
-            {/* Center Column (6 cols): Real-Time Candlestick & Reference Price Chart + Docked Blotter */}
+            {/* Center Column (6 cols): Real-Time Simulated Reference Line + Docked Blotter */}
             <div className="lg:col-span-6 space-y-2.5">
-              <CandlestickChart height={355} />
+              <MarketLineChart height={355} />
               <BottomBlotter />
             </div>
 

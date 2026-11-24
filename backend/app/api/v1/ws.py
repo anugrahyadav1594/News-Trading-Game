@@ -49,6 +49,9 @@ async def websocket_game_stream(
                 )
             )
         ).scalar_one_or_none()
+        if user.role == "PLAYER" and (gp is None or not gp.allocation_initialized or gp.is_disqualified):
+            await websocket.close(code=4403)
+            return
         clock = compute_clock_state(game)
         cur_seq = await redis_bus.current_game_seq(game_id)
 

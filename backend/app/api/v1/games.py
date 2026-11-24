@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from fastapi import APIRouter, Depends, Query
@@ -61,6 +62,8 @@ def _serialize_game_summary(game: Game, participant_count: int, joined: bool = F
         "default_short_pool_shares": game.default_short_pool_shares,
         "allow_simultaneous_long_short": game.allow_simultaneous_long_short,
         "market_order_collar_pct": str(game.market_order_collar_pct),
+        "simulation_volatility_scale": str(game.simulation_volatility_scale),
+        "simulation_sentiment_scale": str(game.simulation_sentiment_scale),
         "participant_count": participant_count,
         "joined": joined,
         "clock": clock.model_dump(mode="json"),
@@ -106,6 +109,7 @@ async def build_stocks_watchlist(session: AsyncSession, game_id: uuid.UUID) -> l
                 "sector": st.sector,
                 "sub_sectors": prof.sub_sectors,
                 "opening_price": str(open_px),
+                "initial_allocation_shares": st.initial_allocation_shares,
                 "fundamental_ref_price": str(to_dec(ref.fundamental_ref_price)),
                 "last_traded_price": str(ltp),
                 "has_trades": ref.has_trades,
@@ -411,12 +415,13 @@ async def api_stock_detail(
 async def api_stock_candles(
     game_id: uuid.UUID,
     symbol: str,
-    interval_sec: int = Query(default=5, description="5 or 60 seconds"),
-    limit: int = Query(default=300, ge=10, le=1000),
+    interval_sec: int = Query(default=60, description="Persisted 1-minute simulated reference-price samples"),
+    window: str = Query(default="session", pattern="^(1m|5m|session)$"),
+    limit: int = Query(default=1000, ge=10, le=2000),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[dict[str, Any]]:
-    iv = 60 if interval_sec >= 60 else 5
+    iv = 5 if window in ("1m", "5m") else 60
     stock = (
         await session.execute(
             select(Stock).where(Stock.game_id == game_id, Stock.symbol == symbol.strip().upper())
@@ -425,18 +430,32 @@ async def api_stock_candles(
     if stock is None:
         raise ResourceNotFoundError("Stock not found.")
 
-    candles = (
-        await session.execute(
-            select(MarketPriceHistory)
-            .where(
+    since = None
+    if window == "1m":
+        since = datetime.now(timezone.utc) - timedelta(minutes=1)
+    elif window == "5m":
+        since = datetime.now(timezone.utc) - timedelta(minutes=5)
+    candle_stmt = select(MarketPriceHistory).where(
+        MarketPriceHistory.game_id == game_id,
+        MarketPriceHistory.stock_id == stock.id,
+        MarketPriceHistory.interval_sec == iv,
+    )
+    if since is not None:
+        candle_stmt = candle_stmt.where(MarketPriceHistory.bucket_start >= since)
+    candles = (await session.execute(
+        candle_stmt.order_by(desc(MarketPriceHistory.bucket_start)).limit(limit)
+    )).scalars().all()
+    # Pre-game history is sampled by minute. Use it as a fallback when the
+    # requested short live window has no 5-second session points yet.
+    if not candles and iv == 5:
+        candles = (await session.execute(
+            select(MarketPriceHistory).where(
                 MarketPriceHistory.game_id == game_id,
                 MarketPriceHistory.stock_id == stock.id,
-                MarketPriceHistory.interval_sec == iv,
-            )
-            .order_by(desc(MarketPriceHistory.bucket_start))
-            .limit(limit)
-        )
-    ).scalars().all()
+                MarketPriceHistory.interval_sec == 60,
+                MarketPriceHistory.bucket_start >= since,
+            ).order_by(desc(MarketPriceHistory.bucket_start)).limit(limit)
+        )).scalars().all()
 
     return [
         {
@@ -450,6 +469,8 @@ async def api_stock_candles(
             "mtm_price": float(c.mtm_price_close),
             "volume": c.volume,
             "trade_count": c.trade_count,
+            "is_pre_session": c.is_pre_session,
+            "event_markers": c.event_markers or [],
         }
         for c in reversed(candles)
     ]

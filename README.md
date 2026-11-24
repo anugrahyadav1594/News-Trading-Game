@@ -1,10 +1,10 @@
 # NEWS TRADING — MTT
 
-**Mumbai Trading Tournament (Round 1) — Real-Time Multiplayer Simulated Stock Exchange**  
+**Mumbai Trading Tournament (Round 1) — Real-Time Multiplayer Simulated Stock Exchange**
 *Organized by Quantrelic Analytics*
 
-> **MANDATORY TOURNAMENT SIMULATION DISCLAIMER:**  
-> `NEWS TRADING — MTT` is a standalone, fictional tournament simulation engineered exclusively for educational and competitive evaluation in the Mumbai Trading Tournament. All equity prices (rebased at `₹1,000.00`), order books, portfolios, and generated breaking news items are **100% simulated**—they never reflect live NSE/BSE prices, genuine corporate disclosures, or investment advice.
+> **MANDATORY TOURNAMENT SIMULATION DISCLAIMER:**
+> `NEWS TRADING — MTT` is a standalone, fictional tournament simulation engineered exclusively for educational and competitive evaluation in the Mumbai Trading Tournament. All equity prices, order books, portfolios, stochastic reference-price updates, and generated breaking news items are **100% simulated**—they never reflect live NSE/BSE prices, genuine corporate disclosures, or investment advice.
 
 ---
 
@@ -21,17 +21,19 @@
 
 ## 2. Simulated Market Universe & Starting Allocation
 
-Every game provisions **5 simulated Indian large-cap equities**, each opening at **`₹1,000.00`** with integer-only share trading (`₹0.05` tick size):
+Every game provisions **5 simulated Indian large-cap equities** with independently randomized, persisted opening prices and integer-only share trading (`₹0.05` tick size). Each opening pair is chosen from valid exact-value combinations (for example, 50 shares at ₹2,000 or 200 shares at ₹500); no two stocks in the same game receive the same opening price.
 
-| Symbol | Company | Sector | Initial Player Shares | Opening Value |
-|---|---|---|---:|---:|
-| `RELIANCE` | Reliance Industries | Energy, Refining, Telecom & Retail | `100` | `₹1,00,000.00` |
-| `ICICIBANK` | ICICI Bank | Banking & Financial Services | `100` | `₹1,00,000.00` |
-| `TATAMOTORS` | Tata Motors | Automobiles, Commercial Vehicles & EVs | `100` | `₹1,00,000.00` |
-| `SUNPHARMA` | Sun Pharmaceutical Industries | Pharmaceuticals & Specialty Healthcare | `100` | `₹1,00,000.00` |
-| `INFY` | Infosys | IT Services & Enterprise Digital | `100` | `₹1,00,000.00` |
+| Symbol | Company | Sector | Opening Price / Initial Shares | Opening Value |
+|---|---|---|---|---:|
+| `RELIANCE` | Reliance Industries | Energy, Refining, Telecom & Retail | Random per game | `₹1,00,000.00` |
+| `ICICIBANK` | ICICI Bank | Banking & Financial Services | Random per game | `₹1,00,000.00` |
+| `TATAMOTORS` | Tata Motors | Automobiles, Commercial Vehicles & EVs | Random per game | `₹1,00,000.00` |
+| `SUNPHARMA` | Sun Pharmaceutical Industries | Pharmaceuticals & Specialty Healthcare | Random per game | `₹1,00,000.00` |
+| `INFY` | Infosys | IT Services & Enterprise Digital | Random per game | `₹1,00,000.00` |
 
-- **Initial Stock Value:** `500 shares × ₹1,000.00 = ₹5,00,000.00`
+- **Initial Stock Value:** `5 × ₹1,00,000 = ₹5,00,000.00` (whole shares; exact for each instrument)
+- **Market history:** 120 minutes of backend-generated, persisted simulated reference-price points per stock, followed by deterministic five-second live stochastic ticks after game start. Stock volatility and sector-factor sensitivities are stored per company; administrators configure game-level volatility and sentiment scales at creation (and may update pre-start config via the admin API).
+- **Charts:** dark real-time line chart with 1-minute, 5-minute, and full-session windows. Reference/mark prices are distinct from actual peer-to-peer last-traded prices; no fills are synthesized.
 - **Initial Cash Balance:** `₹5,00,000.00`
 - **Starting Net Worth:** **`₹10,00,000.00`** (allocated atomically and idempotently in PostgreSQL with `InitialAllocation`, `CashLedgerEntry`, and `ShareLedgerEntry` records).
 
@@ -62,7 +64,7 @@ Full architectural specifications, ER diagrams (28 normalized tables), and mathe
 
 ## 4. Seeded Demo Accounts (Local & Preview Convenience)
 
-When `AUTO_SEED_DEMO=true`, startup idempotently provisions active game **`MTT-ROUND1`** (live `MAIN_TRADING` with resting P2P books, initial fills, 34 structured news events, and 2 released headlines) and **`MTT-LOBBY`** (`LOBBY` status):
+When `AUTO_SEED_DEMO=true`, startup idempotently provisions active game **`MTT-ROUND1`** (live `MAIN_TRADING` with simulated history, 34 structured news events, and 2 released headlines) and **`MTT-LOBBY`** (`LOBBY` status). No demo trades or artificial liquidity are generated; order executions occur only when players submit matching orders.
 
 | Role | Email | Password | Notes |
 |---|---|---|---|
@@ -107,7 +109,7 @@ npm run start
 ## 6. Running Automated Tests
 
 ```bash
-# Backend: 12 async integration, security, PostgreSQL immutability trigger,
+# Backend: async integration, security, randomized allocation, market simulation, and PostgreSQL immutability trigger tests
 # and 150 / 300 / 1,000-player concurrent tournament scale simulations
 cd backend && .venv/bin/pytest -v
 

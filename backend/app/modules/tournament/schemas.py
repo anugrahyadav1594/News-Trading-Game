@@ -29,6 +29,8 @@ class CreateGameRequest(BaseModel):
     settlement_liquidity_pivot_shares: int = Field(default=500, ge=1, le=1000000)
     settlement_collar_pct: Decimal = Field(default=Decimal("0.1500"), gt=Decimal("0.01"), le=Decimal("0.50"))
     transaction_fee_bps: Decimal = Field(default=Decimal("0.0000"), ge=Decimal("0"), le=Decimal("100"))
+    simulation_volatility_scale: Decimal = Field(default=Decimal("1.0000"), ge=Decimal("0.1"), le=Decimal("5.0"))
+    simulation_sentiment_scale: Decimal = Field(default=Decimal("1.0000"), ge=Decimal("0"), le=Decimal("3.0"))
 
 
 class UpdateGameConfigRequest(BaseModel):
@@ -50,6 +52,8 @@ class UpdateGameConfigRequest(BaseModel):
     settlement_liquidity_pivot_shares: int | None = None
     settlement_collar_pct: Decimal | None = None
     transaction_fee_bps: Decimal | None = None
+    simulation_volatility_scale: Decimal | None = Field(default=None, ge=Decimal("0.1"), le=Decimal("5.0"))
+    simulation_sentiment_scale: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("3.0"))
 
 
 class BulkParticipantImportItem(BaseModel):

@@ -530,13 +530,23 @@ $$C_{\text{total}} = C_{\text{avail}} + C_{\text{res\_total}}$$
 
 For each stock $i \in \{1..5\}$ at server time $t$:
 
-1. **Fundamental Reference Price $P_i^{\text{ref}}(t)$:** News-driven theoretical valuation ($P_i^{\text{ref}}(0) = ₹1,000.00$).
+1. **Fundamental Reference Price $P_i^{\text{ref}}(t)$:** News- and simulation-driven theoretical valuation ($P_i^{\text{ref}}(0) = P_{i,0}$, the game's persisted stock-specific randomized opening price).
 2. **Last Traded Price $P_i^{\text{ltp}}(t)$:** Price of the latest executed P2P transaction (never fabricated).
 3. **Order-Book Executable Prices $B_i(t), A_i(t)$:** Best Bid and Best Ask currently resting on the book.
 
 ### 6.2 Deterministic Multi-Factor News Impact Model
 
-Let $X_i(t) = \ln\!\left(\frac{P_i^{\text{ref}}(t)}{P_{i,0}}\right)$ denote the fundamental log-price relative to $P_{i,0} = ₹1,000$. Using log-returns guarantees strict positivity $P_i^{\text{ref}}(t) > 0$ and time-symmetry ($+10\%$ followed by reversal $-10\%$ in log space returns to exact ₹1,000.00).
+Let $X_i(t) = \ln\!\left(\frac{P_i^{\text{ref}}(t)}{P_{i,0}}\right)$ denote the fundamental log-price relative to the persisted opening price $P_{i,0}$. Using log-returns guarantees strict positivity $P_i^{\text{ref}}(t) > 0$ and stock-specific continuity.
+
+### 6.2.1 Synthetic Market Tick Model
+
+Each new game receives five distinct whole-share price/allocation pairs chosen so `opening_price × initial_shares = ₹1,00,000` exactly for every instrument. The resulting initial portfolio is ₹5,00,000 cash plus ₹5,00,000 equities (₹10,00,000 total). A persisted 120-minute, one-minute synthetic history is generated once per game/stock and anchored at its opening reference price; it is not regenerated on refresh.
+
+During active phases the backend applies one deterministic five-second tick per instrument. For tick bucket $k$ the deterministic seed is SHA-256 of `(game_id, symbol, bucket_start)` and the log-return is a bounded combination of stock-specific Gaussian noise, common sentiment, configured factor exposures, mild mean reversion, and recent *actual* P2P trade pressure. The volatility profile comes from `CompanyProfile.base_volatility`; macro/sentiment loadings use the stored `factor_exposures`.
+
+$$r_{i,k}=\operatorname{clip}\left(\sigma_i\sqrt{5/3600}\,\epsilon_{i,k}+m_k+\sum_f\beta_{i,f}z_{f,k}-\mu\ln(P_i/P_{i,0})+\pi_{i,k},\,-0.0035,\,0.0035\right),\quad P_i\leftarrow\operatorname{round\_tick}(P_i e^{r_{i,k}})$$
+
+The tick cursor and 5-second reference history are stored in PostgreSQL, making a retry in the same bucket idempotent and replay reproducible. This changes the fundamental reference and official MTM, **never** `last_traded_price`; only a matched peer order can create a trade print. News impulses remain additive to the same reference-price model. The terminal renders reference prices as a line series with separate last-trade price and event markers.
 
 When news event $e$ is released at $t_e$:
 

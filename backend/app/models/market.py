@@ -49,6 +49,7 @@ class MarketReferencePrice(Base):
     total_notional: Mapped[Decimal] = mapped_column(Numeric(20, 4), nullable=False, default=Decimal("0.0000"))
     rolling_vwap: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
     realized_volatility_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("0.0000"))
+    last_simulation_bucket: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
 
@@ -73,3 +74,5 @@ class MarketPriceHistory(Base):
     mtm_price_close: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     volume: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_pre_session: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    event_markers: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)

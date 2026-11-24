@@ -61,6 +61,8 @@ export interface GameSummary {
   short_position_limit_per_stock: number;
   allow_simultaneous_long_short: boolean;
   market_order_collar_pct: string;
+  simulation_volatility_scale?: string;
+  simulation_sentiment_scale?: string;
   participant_count?: number;
   joined?: boolean;
   tournament_code?: string | null;
@@ -73,6 +75,7 @@ export interface StockMarketItem {
   company_name: string;
   sector: string;
   opening_price: string;
+  initial_allocation_shares?: number;
   tick_size: string;
   shortable: boolean;
   short_position_limit: number;
@@ -116,6 +119,10 @@ export interface CandleBar {
   low: number;
   close: number;
   volume: number;
+  ref_price?: number;
+  mtm_price?: number;
+  is_pre_session?: boolean;
+  event_markers?: Array<{ event_id: string; time: number; headline: string; news_type: string; symbol: string }>;
 }
 
 export interface LongHoldingItem {

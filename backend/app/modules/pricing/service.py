@@ -1,4 +1,6 @@
+import hashlib
 import math
+import random
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -109,6 +111,85 @@ def calculate_event_stock_impacts(
             }
         )
     return results
+
+
+async def apply_stochastic_market_tick(
+    session: AsyncSession,
+    *,
+    game: Game,
+    stock: Stock,
+    ref_row: MarketReferencePrice,
+    now: datetime,
+) -> bool:
+    """Apply one deterministic, stock-specific simulated reference-price tick.
+
+    The hash-seeded five-second factor draw makes retries/replays deterministic;
+    a persisted bucket cursor prevents duplicate application after reconnect/restart.
+    This only moves the reference/official mark, never the last-traded price.
+    """
+    bucket = _floor_bucket(now, 5)
+    if ref_row.last_simulation_bucket is not None and ref_row.last_simulation_bucket >= bucket:
+        return False
+
+    profile = (await session.execute(
+        select(CompanyProfile).where(CompanyProfile.stock_id == stock.id)
+    )).scalar_one_or_none()
+    if profile is None:
+        return False
+
+    market_seed = int.from_bytes(
+        hashlib.sha256(f"{game.id}:market:{int(bucket.timestamp())}".encode()).digest()[:8], "big"
+    )
+    market_rng = random.Random(market_seed)
+    stock_seed = int.from_bytes(
+        hashlib.sha256(f"{game.id}:{stock.symbol}:{int(bucket.timestamp())}".encode()).digest()[:8], "big"
+    )
+    stock_rng = random.Random(stock_seed)
+    exposures = profile.factor_exposures or {}
+    factor_keys = (
+        "fii_inflows", "interest_rate_hike", "usd_inr_depreciation",
+        "geopolitical_supply_shock", "domestic_capex_policy", "retail_consumer_demand",
+        "global_it_spending", "crude_oil_spike", "auto_demand", "pharma_export_demand",
+    )
+    shared_factor_shocks = {
+        key: market_rng.gauss(0.0, 0.00010 * float(game.simulation_sentiment_scale))
+        for key in factor_keys
+    }
+    factor_impulse = sum(
+        float(exposures.get(key, 0.0)) * shock for key, shock in shared_factor_shocks.items()
+    )
+    market_sentiment = market_rng.gauss(0.0, 0.00018 * float(game.simulation_sentiment_scale))
+    volatility = max(0.005, float(profile.base_volatility))
+    idiosyncratic = stock_rng.gauss(
+        0.0, volatility * float(game.simulation_volatility_scale) * math.sqrt(5.0 / 3600.0)
+    )
+    current = max(float(ref_row.fundamental_ref_price), 0.05)
+    opening = max(float(stock.opening_price), 0.05)
+    mean_reversion = -0.000015 * math.log(current / opening)
+
+    # Small pressure from actual, recently executed peer trades only.
+    recent = (await session.execute(
+        select(Trade.aggressor_side, Trade.quantity).where(
+            Trade.game_id == game.id,
+            Trade.stock_id == stock.id,
+            Trade.executed_at >= now - timedelta(seconds=5),
+        )
+    )).all()
+    signed_volume = sum(int(qty) * (1 if side == "BUY" else -1) for side, qty in recent)
+    total_volume = sum(int(qty) for _, qty in recent)
+    trade_pressure = 0.00045 * signed_volume / total_volume if total_volume else 0.0
+
+    simulated_return = max(-0.0035, min(0.0035,
+        idiosyncratic + market_sentiment + factor_impulse + mean_reversion + trade_pressure
+    ))
+    ref_row.permanent_log_shift = Decimal(str(round(
+        max(-0.85, min(0.85, float(ref_row.permanent_log_shift) + math.log1p(simulated_return))), 6
+    )))
+    ref_row.last_simulation_bucket = bucket
+    await recompute_stock_market_metrics(
+        session, game=game, stock=stock, ref_row=ref_row, now=now
+    )
+    return True
 
 
 async def apply_released_news_to_market(
@@ -222,6 +303,25 @@ async def apply_released_news_to_market(
             mapping.estimated_pct_delta = Decimal(str(round((math.exp(damped_x) - 1.0) * 100.0, 4)))
 
         await recompute_stock_market_metrics(session, game=game, stock=st, ref_row=ref_row, now=now)
+        if mapping is not None and abs(damped_x) > 1e-6:
+            for interval_sec in (5, 60):
+                candle = (await session.execute(
+                    select(MarketPriceHistory).where(
+                        MarketPriceHistory.game_id == game.id,
+                        MarketPriceHistory.stock_id == st.id,
+                        MarketPriceHistory.interval_sec == interval_sec,
+                        MarketPriceHistory.bucket_start == _floor_bucket(now, interval_sec),
+                    ).with_for_update()
+                )).scalar_one_or_none()
+                if candle is not None:
+                    markers = list(candle.event_markers or [])
+                    if not any(marker.get("event_id") == str(event.id) for marker in markers):
+                        markers.append({
+                            "event_id": str(event.id), "time": int(candle.bucket_start.timestamp()),
+                            "headline": event.headline, "news_type": event.news_type,
+                            "symbol": st.symbol,
+                        })
+                    candle.event_markers = markers
         post_prices[st.symbol] = str(ref_row.fundamental_ref_price)
 
     await session.flush()

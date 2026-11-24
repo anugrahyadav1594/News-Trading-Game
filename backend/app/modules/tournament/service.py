@@ -1,6 +1,8 @@
+import hashlib
+import random
 import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +43,85 @@ def _floor_bucket(ts: datetime, interval_sec: int) -> datetime:
     epoch = int(ts.timestamp())
     floored = (epoch // interval_sec) * interval_sec
     return datetime.fromtimestamp(floored, tz=timezone.utc)
+
+
+async def ensure_pre_session_history(
+    session: AsyncSession,
+    *,
+    game: Game,
+    stock: Stock,
+    session_start: datetime | None = None,
+) -> None:
+    """Backfill a stable two-hour simulated history for pre-migration games."""
+    existing = (await session.execute(
+        select(MarketPriceHistory).where(
+            MarketPriceHistory.game_id == game.id,
+            MarketPriceHistory.stock_id == stock.id,
+            MarketPriceHistory.interval_sec == 60,
+            MarketPriceHistory.is_pre_session.is_(True),
+        )
+    )).scalars().all()
+    if len(existing) >= 100:
+        return
+    profile = (await session.execute(
+        select(CompanyProfile).where(CompanyProfile.stock_id == stock.id)
+    )).scalar_one_or_none()
+    if profile is None:
+        raise InvalidGamePhaseError(f"Missing market profile for {stock.symbol}.")
+
+    anchor_time = session_start or datetime.now(timezone.utc)
+    latest = _floor_bucket(anchor_time, 60) - timedelta(minutes=1)
+    first = latest - timedelta(minutes=119)
+    seed = int.from_bytes(hashlib.sha256(f"{game.id}:{stock.symbol}:history".encode()).digest()[:8], "big")
+    rng = random.Random(seed)
+    raw_path = [1.0]
+    sigma_per_minute = float(profile.base_volatility) / (60.0 ** 0.5)
+    for _ in range(119):
+        step = max(-0.025, min(0.025, rng.gauss(0.0, sigma_per_minute)))
+        raw_path.append(raw_path[-1] * (1.0 + step))
+    normalizer = raw_path[-1]
+    existing_by_time = {
+        row.bucket_start: row for row in (await session.execute(
+            select(MarketPriceHistory).where(
+                MarketPriceHistory.game_id == game.id,
+                MarketPriceHistory.stock_id == stock.id,
+                MarketPriceHistory.interval_sec == 60,
+                MarketPriceHistory.bucket_start >= first,
+                MarketPriceHistory.bucket_start <= latest,
+            )
+        )).scalars().all()
+    }
+    tick = Decimal(stock.tick_size)
+    for idx, raw_value in enumerate(raw_path):
+        px = (stock.opening_price * Decimal(str(raw_value / normalizer)) / tick).quantize(Decimal("1")) * tick
+        px = max(tick, px)
+        timestamp = first + timedelta(seconds=60 * idx)
+        row = existing_by_time.get(timestamp)
+        if row is None:
+            session.add(MarketPriceHistory(
+                game_id=game.id, stock_id=stock.id, interval_sec=60, bucket_start=timestamp,
+                open_price=px, high_price=px, low_price=px, close_price=px,
+                ref_price_close=px, mtm_price_close=px, volume=0, trade_count=0,
+                is_pre_session=True, event_markers=[],
+            ))
+        else:
+            row.open_price = px
+            row.high_price = px
+            row.low_price = px
+            row.close_price = px
+            row.ref_price_close = px
+            row.mtm_price_close = px
+            row.is_pre_session = True
+    await session.flush()
+
+
+async def ensure_legacy_market_histories(session: AsyncSession) -> None:
+    games = (await session.execute(select(Game))).scalars().all()
+    for game in games:
+        stocks = (await session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
+        anchor = game.trading_started_at or datetime.now(timezone.utc)
+        for stock in stocks:
+            await ensure_pre_session_history(session, game=game, stock=stock, session_start=anchor)
 
 
 def compute_clock_state(game: Game, now: datetime | None = None) -> ClockStateSnapshot:
@@ -105,8 +186,18 @@ async def create_game(
 
     open_px = to_dec(req.default_opening_price)
     init_cash = to_dec(req.initial_cash)
-    stock_total_val = to_dec(open_px * Decimal(req.default_shares_per_stock * len(INITIAL_INDIAN_STOCKS)))
-    init_net_worth = to_dec(init_cash + stock_total_val)
+    if init_cash != Decimal("500000.0000"):
+        raise InvalidGamePhaseError("Tournament starting cash is fixed at ₹5,00,000 per participant.")
+    # Each stock starts with an exact ₹1,00,000 whole-share allocation. These
+    # compatible price/quantity pairs all respect the ₹0.05 exchange tick.
+    allocation_quantities = [50, 80, 100, 125, 160, 200]
+    allocation_rng = secrets.SystemRandom()
+    allocation_rng.shuffle(allocation_quantities)
+    opening_allocations = {
+        item["symbol"]: (Decimal("100000.0000") / Decimal(qty), qty)
+        for item, qty in zip(INITIAL_INDIAN_STOCKS, allocation_quantities[:len(INITIAL_INDIAN_STOCKS)])
+    }
+    init_net_worth = to_dec(init_cash + Decimal("500000.0000"))
 
     game = Game(
         code=code,
@@ -131,6 +222,8 @@ async def create_game(
         settlement_liquidity_pivot_shares=req.settlement_liquidity_pivot_shares,
         settlement_collar_pct=to_dec(req.settlement_collar_pct),
         transaction_fee_bps=to_dec(req.transaction_fee_bps),
+        simulation_volatility_scale=to_dec(req.simulation_volatility_scale),
+        simulation_sentiment_scale=to_dec(req.simulation_sentiment_scale),
         created_by_admin_id=admin_user.id if admin_user else None,
     )
     session.add(game)
@@ -148,14 +241,16 @@ async def create_game(
         )
     )
 
+    historical_start = _floor_bucket(now - timedelta(minutes=119), 60)
     for item in INITIAL_INDIAN_STOCKS:
+        stock_open_px, stock_shares = opening_allocations[item["symbol"]]
         stock = Stock(
             game_id=game.id,
             symbol=item["symbol"],
             company_name=item["company_name"],
             sector=item["sector"],
-            opening_price=open_px,
-            initial_allocation_shares=req.default_shares_per_stock,
+            opening_price=stock_open_px,
+            initial_allocation_shares=stock_shares,
             tick_size=Decimal("0.0500"),
             lot_size=1,
             short_limit_per_player=req.short_position_limit_per_stock,
@@ -190,32 +285,55 @@ async def create_game(
         ref_price = MarketReferencePrice(
             game_id=game.id,
             stock_id=stock.id,
-            fundamental_ref_price=open_px,
-            last_traded_price=open_px,
+            fundamental_ref_price=stock_open_px,
+            last_traded_price=stock_open_px,
             has_trades=False,
-            official_mtm_price=open_px,
-            day_high=open_px,
-            day_low=open_px,
+            official_mtm_price=stock_open_px,
+            day_high=stock_open_px,
+            day_low=stock_open_px,
         )
         session.add(ref_price)
 
-        for interval_sec in (5, 60):
+        # Stable synthetic pre-session history, persisted once per game. Seed is
+        # game/stock-specific so refreshes and all participants see identical data.
+        seed = int.from_bytes(hashlib.sha256(f"{game.id}:{stock.symbol}:history".encode()).digest()[:8], "big")
+        history_rng = random.Random(seed)
+        raw_path = [1.0]
+        sigma_per_minute = float(profile.base_volatility) / (60.0 ** 0.5)
+        for _ in range(119):
+            step = max(-0.025, min(0.025, history_rng.gauss(0.0, sigma_per_minute)))
+            raw_path.append(raw_path[-1] * (1.0 + step))
+        normalizer = raw_path[-1]
+        for idx, raw_value in enumerate(raw_path):
+            hist_price = (stock_open_px * Decimal(str(raw_value / normalizer)) / Decimal("0.05")).quantize(Decimal("1")) * Decimal("0.05")
+            hist_price = max(Decimal("0.05"), hist_price)
+            hist_time = historical_start + timedelta(seconds=60 * idx)
             session.add(
                 MarketPriceHistory(
                     game_id=game.id,
                     stock_id=stock.id,
-                    interval_sec=interval_sec,
-                    bucket_start=_floor_bucket(now, interval_sec),
-                    open_price=open_px,
-                    high_price=open_px,
-                    low_price=open_px,
-                    close_price=open_px,
-                    ref_price_close=open_px,
-                    mtm_price_close=open_px,
+                    interval_sec=60,
+                    bucket_start=hist_time,
+                    open_price=hist_price,
+                    high_price=hist_price,
+                    low_price=hist_price,
+                    close_price=hist_price,
+                    ref_price_close=hist_price,
+                    mtm_price_close=hist_price,
                     volume=0,
                     trade_count=0,
+                    is_pre_session=True,
+                    event_markers=[],
                 )
             )
+        # Keep a live 5-second bucket ready at the opening reference price.
+        session.add(MarketPriceHistory(
+            game_id=game.id, stock_id=stock.id, interval_sec=5,
+            bucket_start=_floor_bucket(now, 5), open_price=stock_open_px,
+            high_price=stock_open_px, low_price=stock_open_px, close_price=stock_open_px,
+            ref_price_close=stock_open_px, mtm_price_close=stock_open_px,
+            volume=0, trade_count=0, is_pre_session=False, event_markers=[],
+        ))
 
     await record_audit_event(
         session,
@@ -245,6 +363,10 @@ async def update_pregame_config(
         raise ResourceNotFoundError("Game not found.")
     if game.status not in (GameStatus.DRAFT.value, GameStatus.LOBBY.value):
         raise InvalidGamePhaseError("Financial & allocation parameters can only be edited before trading starts.")
+    if req.initial_cash is not None and to_dec(req.initial_cash) != Decimal("500000.0000"):
+        raise InvalidGamePhaseError("Tournament starting cash is fixed at ₹5,00,000 per participant.")
+    if req.default_opening_price is not None or req.default_shares_per_stock is not None:
+        raise InvalidGamePhaseError("Opening prices and whole-share quantities are generated per stock and cannot be overridden.")
 
     has_initialized = (
         await session.execute(
@@ -274,24 +396,8 @@ async def update_pregame_config(
         raise InvalidGamePhaseError("maintenance_margin_ratio must be strictly less than initial_margin_ratio.")
 
     stocks = (await session.execute(select(Stock).where(Stock.game_id == game_id))).scalars().all()
-    if req.default_opening_price is not None or req.default_shares_per_stock is not None:
-        for st in stocks:
-            st.opening_price = to_dec(game.default_opening_price)
-            st.initial_allocation_shares = game.default_shares_per_stock
-            ref = (
-                await session.execute(
-                    select(MarketReferencePrice).where(
-                        MarketReferencePrice.game_id == game_id,
-                        MarketReferencePrice.stock_id == st.id,
-                    )
-                )
-            ).scalar_one()
-            ref.fundamental_ref_price = st.opening_price
-            ref.last_traded_price = st.opening_price
-            ref.official_mtm_price = st.opening_price
-        game.initial_net_worth = to_dec(
-            game.initial_cash + (game.default_opening_price * Decimal(game.default_shares_per_stock * len(stocks)))
-        )
+    if req.initial_cash is not None:
+        game.initial_net_worth = to_dec(Decimal("500000.0000") + game.initial_cash)
 
     if req.short_position_limit_per_stock is not None:
         for st in stocks:

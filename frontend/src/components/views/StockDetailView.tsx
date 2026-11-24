@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { CandlestickChart } from "@/components/CandlestickChart";
+import { MarketLineChart } from "@/components/MarketLineChart";
 import { NewsWirePanel } from "@/components/NewsWirePanel";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
@@ -56,7 +56,7 @@ export function StockDetailView() {
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
         {/* Left/Center 8 Cols: Deep Chart + Factor Sensitivity Matrix + Company Wire */}
         <div className="xl:col-span-8 space-y-3">
-          <CandlestickChart height={380} />
+          <MarketLineChart height={380} />
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {/* Structured Factor Sensitivity Profile */}

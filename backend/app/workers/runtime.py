@@ -13,7 +13,7 @@ from app.models.game import Game
 from app.models.market import MarketReferencePrice
 from app.models.stock import Stock
 from app.modules.matching.service import get_order_book_depth
-from app.modules.pricing.service import recompute_stock_market_metrics
+from app.modules.pricing.service import apply_stochastic_market_tick, recompute_stock_market_metrics
 from app.modules.realtime.hub import ws_hub
 from app.modules.settlement.service import (
     build_and_persist_leaderboard,
@@ -69,6 +69,7 @@ class BackgroundEngineLoops:
                     ).scalars().all()
 
                 for gid in active_games:
+                    changed_market_symbols: list[str] = []
                     async with factory() as session:
                         async with session.begin():
                             triggered = await tick_authoritative_game_clock(session, gid)
@@ -91,14 +92,23 @@ class BackgroundEngineLoops:
                                             .with_for_update()
                                         )
                                     ).scalar_one()
-                                    await recompute_stock_market_metrics(
+                                    simulated = await apply_stochastic_market_tick(
                                         session, game=game, stock=st, ref_row=ref, now=now
                                     )
+                                    if simulated:
+                                        changed_market_symbols.append(st.symbol)
+                                    else:
+                                        await recompute_stock_market_metrics(
+                                            session, game=game, stock=st, ref_row=ref, now=now
+                                        )
                                 margin_events = await evaluate_and_enforce_margins(session, gid, now=now)
                             else:
                                 margin_events = []
 
                             clock = compute_clock_state(game, now)
+
+                    for symbol in changed_market_symbols:
+                        ws_hub.mark_stock_dirty(gid, symbol)
 
                     for ev in triggered:
                         if ev["event"] == "PHASE_CHANGED":

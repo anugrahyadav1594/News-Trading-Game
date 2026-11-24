@@ -113,6 +113,8 @@ export function normalizeGame(g: Record<string, unknown>, tournamentCode?: strin
     short_position_limit_per_stock: Number(g.short_position_limit_per_stock ?? 500),
     allow_simultaneous_long_short: Boolean(g.allow_simultaneous_long_short ?? false),
     market_order_collar_pct: String(g.market_order_collar_pct ?? "0.1000"),
+    simulation_volatility_scale: String(g.simulation_volatility_scale ?? "1.0000"),
+    simulation_sentiment_scale: String(g.simulation_sentiment_scale ?? "1.0000"),
     participant_count: Number(g.participant_count ?? 0),
     joined: Boolean(g.joined ?? false),
     tournament_code: tournamentCode ?? null,
@@ -132,6 +134,7 @@ export function normalizeStock(
     company_name: String(st.company_name ?? ""),
     sector: String(st.sector ?? ""),
     opening_price: String(st.opening_price ?? "1000.0000"),
+    initial_allocation_shares: Number(st.initial_allocation_shares ?? 0),
     tick_size: String(st.tick_size ?? "0.0500"),
     shortable: Boolean(st.trading_enabled ?? true),
     short_position_limit: Number(st.short_limit_per_player ?? 500),
@@ -361,11 +364,11 @@ export const exchangeApi = {
     return book;
   },
 
-  getCandles: async (gameId: string, symbol: string, intervalSec: 5 | 60 = 5) => {
+  getCandles: async (gameId: string, symbol: string, window: "1m" | "5m" | "session" = "session") => {
     const arr = await request<CandleBar[]>(
-      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=${intervalSec}&limit=240`
+      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=60&window=${window}&limit=1000`
     );
-    return { symbol, interval_sec: intervalSec, candles: arr };
+    return { symbol, window, candles: arr };
   },
 
   getNewsFeed: async (gameId: string) => {

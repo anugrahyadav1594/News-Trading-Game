@@ -15,6 +15,7 @@ from app.models.order import Order
 from app.models.portfolio import PlayerPortfolio
 from app.models.shorting import BorrowingPoolInventory
 from app.models.stock import Stock
+from app.models.market import MarketReferencePrice
 from app.modules.accounting.reconcile import verify_game_accounting_invariants
 from app.modules.accounting.service import compute_participant_valuation
 from app.modules.auth.schemas import RegisterPlayerRequest
@@ -44,6 +45,21 @@ async def _setup_active_game_with_players(session, n_players: int = 3):
         CreateGameRequest(name=f"Exchange Test {tag}", code=f"EX-{tag.upper()}"),
         admin_user=admin,
     )
+    # Keep legacy matching/accounting scenarios at their original ₹1,000 test fixture;
+    # randomized opening prices are covered explicitly in dedicated acceptance tests.
+    stocks = (await session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
+    for stock in stocks:
+        stock.opening_price = Decimal("1000.0000")
+        stock.initial_allocation_shares = 100
+        ref = (await session.execute(select(MarketReferencePrice).where(
+            MarketReferencePrice.game_id == game.id, MarketReferencePrice.stock_id == stock.id
+        ))).scalar_one()
+        ref.fundamental_ref_price = Decimal("1000.0000")
+        ref.last_traded_price = Decimal("1000.0000")
+        ref.official_mtm_price = Decimal("1000.0000")
+        ref.day_high = Decimal("1000.0000")
+        ref.day_low = Decimal("1000.0000")
+        ref.permanent_log_shift = Decimal("0.000000")
     seats = []
     users = []
     for i in range(n_players):

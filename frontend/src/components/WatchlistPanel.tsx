@@ -15,7 +15,7 @@ export function WatchlistPanel() {
         <span className="text-xs font-bold uppercase tracking-wider text-white">
           MTT Market Watch (5)
         </span>
-        <span className="text-[10px] font-mono text-terminal-muted">OPEN ₹1,000.00</span>
+        <span className="text-[10px] font-mono text-terminal-muted">LIVE SIM REFS</span>
       </div>
 
       <div className="divide-y divide-terminal-border/60">

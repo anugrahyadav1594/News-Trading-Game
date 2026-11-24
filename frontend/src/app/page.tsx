@@ -95,7 +95,7 @@ export default function EntryGatePage() {
         <ShieldAlert className="w-4 h-4 text-terminal-orange shrink-0" />
         <span>
           <strong className="text-terminal-orange">TOURNAMENT SIMULATION PLATFORM:</strong> All stock
-          prices (rebased at ₹1,000.00) and breaking news scenarios in NEWS TRADING — MTT are
+          prices and breaking news scenarios in NEWS TRADING — MTT are
           fictional tournament constructs created for Quantrelic Analytics. Never real NSE/BSE data.
         </span>
       </div>
@@ -139,13 +139,15 @@ export default function EntryGatePage() {
                     Control Room
                   </button>
                 )}
-                <button
-                  onClick={() => router.push("/terminal")}
-                  className="px-4 py-2 rounded bg-emerald-500 text-black font-mono font-bold text-xs uppercase flex items-center gap-1.5"
-                >
-                  <Terminal className="w-3.5 h-3.5" />
-                  Trading Floor
-                </button>
+                {user.role === "PLAYER" && (
+                  <button
+                    onClick={() => router.push("/terminal")}
+                    className="px-4 py-2 rounded bg-emerald-500 text-black font-mono font-bold text-xs uppercase flex items-center gap-1.5"
+                  >
+                    <Terminal className="w-3.5 h-3.5" />
+                    Trading Floor
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -155,7 +157,7 @@ export default function EntryGatePage() {
             <div className="bg-terminal-panel border border-terminal-border rounded p-3">
               <div className="text-[10px] text-terminal-muted uppercase">Starting Net Worth</div>
               <div className="text-base font-black text-terminal-orange mt-0.5">₹10,00,000</div>
-              <div className="text-[10px] text-slate-400">₹5L Cash + 5×100 Shares</div>
+              <div className="text-[10px] text-slate-400">₹5L Cash + ₹1L in each of 5 stocks</div>
             </div>
             <div className="bg-terminal-panel border border-terminal-border rounded p-3">
               <div className="text-[10px] text-terminal-muted uppercase">Price Discovery</div>

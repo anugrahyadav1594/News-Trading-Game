@@ -17,8 +17,7 @@ export function LobbyView() {
   if (!activeGame) return null;
 
   const startCash = toNum(activeGame.starting_cash, 500000);
-  const startShares = activeGame.starting_shares_per_stock || 100;
-  const startStockVal = startShares * 5 * 1000;
+  const startStockVal = 500000;
 
   return (
     <div className="max-w-6xl mx-auto p-4 space-y-4">
@@ -91,15 +90,15 @@ export function LobbyView() {
           </div>
           <div className="space-y-1.5 font-mono text-xs">
             <div className="flex justify-between">
-              <span className="text-terminal-muted">Opening Stock Price (All 5):</span>
-              <span className="text-white font-bold">₹1,000.00</span>
+              <span className="text-terminal-muted">Opening Prices:</span>
+              <span className="text-white font-bold">Randomized per stock</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-terminal-muted">Initial Shares / Company:</span>
-              <span className="text-white font-bold">{formatQty(startShares)} sh (Integer Only)</span>
+              <span className="text-terminal-muted">Whole-share allocations:</span>
+              <span className="text-white font-bold">₹1,00,000 per stock</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-terminal-muted">Initial Equity Value (5×100):</span>
+              <span className="text-terminal-muted">Initial Equity Value (5 stocks):</span>
               <span className="text-emerald-300 font-bold">{formatINR(startStockVal)}</span>
             </div>
             <div className="flex justify-between">
@@ -173,7 +172,7 @@ export function LobbyView() {
       {/* 5 Simulated Equities Table */}
       <div className="bg-terminal-panel border border-terminal-border rounded overflow-hidden">
         <div className="px-4 py-2.5 border-b border-terminal-border bg-[#090D15] text-xs font-bold uppercase tracking-wider text-white">
-          Simulated Tournament Universe (5 Indian Companies • Rebased at ₹1,000.00)
+          Simulated Tournament Universe (5 Indian Companies • Synthetic data)
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left font-mono text-xs">
@@ -183,6 +182,7 @@ export function LobbyView() {
                 <th className="px-4 py-2 font-sans">Company Name</th>
                 <th className="px-4 py-2 font-sans">Sector</th>
                 <th className="px-4 py-2 text-right">Opening Px</th>
+                <th className="px-4 py-2 text-right">Initial Shares</th>
                 <th className="px-4 py-2 text-right">Live Ref Px</th>
                 <th className="px-4 py-2 text-right">Borrow Pool Rem</th>
               </tr>
@@ -193,7 +193,8 @@ export function LobbyView() {
                   <td className="px-4 py-2 font-bold text-terminal-orange">{st.symbol}</td>
                   <td className="px-4 py-2 font-sans text-white">{st.company_name}</td>
                   <td className="px-4 py-2 font-sans text-terminal-muted">{st.sector}</td>
-                  <td className="px-4 py-2 text-right">₹1,000.00</td>
+                  <td className="px-4 py-2 text-right">{formatINR(st.opening_price)}</td>
+                  <td className="px-4 py-2 text-right">{formatQty(st.initial_allocation_shares ?? 0)} sh</td>
                   <td className="px-4 py-2 text-right text-emerald-300">
                     ₹{Number(st.fundamental_ref_price).toFixed(2)}
                   </td>

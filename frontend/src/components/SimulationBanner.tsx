@@ -20,8 +20,7 @@ export function SimulationBanner() {
           <span className="truncate">
             MUMBAI TRADING TOURNAMENT (ROUND 1) • ORGANIZED BY{" "}
             <strong className="text-terminal-text font-medium">QUANTRELIC ANALYTICS</strong> • ALL
-            PRICES REBASED AT ₹1,000.00 &amp; NEWS SCENARIOS ARE FICTIONAL SIMULATION ARTIFACTS (NOT
-            LIVE NSE/BSE DATA)
+            STOCK-SPECIFIC SIMULATED PRICES &amp; NEWS SCENARIOS (NOT LIVE NSE/BSE DATA)
           </span>
         </div>
         <div className="flex items-center gap-2 shrink-0 font-mono">

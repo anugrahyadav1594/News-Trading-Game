@@ -9,6 +9,7 @@ from app.models.game import GameParticipant
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.shorting import BorrowingPoolInventory, ShortPosition
 from app.models.stock import Stock
+from app.models.market import MarketReferencePrice
 from app.models.user import Participant, User
 from app.modules.accounting.reconcile import verify_game_accounting_invariants
 from app.modules.auth.service import ensure_admin_user
@@ -122,6 +123,21 @@ async def test_tournament_scale_cohorts_trading_settlement_and_invariants(test_a
                 ),
                 admin_user=admin,
             )
+            # Stable ₹1,000 fixture for legacy matching tests. Randomized allocations
+            # are verified separately in the market initialization acceptance test.
+            stocks = (await session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
+            for stock in stocks:
+                stock.opening_price = Decimal("1000.0000")
+                stock.initial_allocation_shares = 100
+                ref = (await session.execute(select(MarketReferencePrice).where(
+                    MarketReferencePrice.game_id == game.id, MarketReferencePrice.stock_id == stock.id
+                ))).scalar_one()
+                ref.fundamental_ref_price = Decimal("1000.0000")
+                ref.last_traded_price = Decimal("1000.0000")
+                ref.official_mtm_price = Decimal("1000.0000")
+                ref.day_high = Decimal("1000.0000")
+                ref.day_low = Decimal("1000.0000")
+                ref.permanent_log_shift = Decimal("0.000000")
             gp_ids = await _fast_bulk_seed_players(session, game, cohort_size, tag)
             assert len(gp_ids) == cohort_size
 

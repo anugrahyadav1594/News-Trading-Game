@@ -275,7 +275,7 @@ async def api_admin_lifecycle_action(
     await ws_hub.broadcast_public(
         game_id=game_id,
         channel="public:clock",
-        event="PHASE_CHANGED",
+        event="GAME_STARTED" if act == "start" else "PHASE_CHANGED",
         phase=game.status,
         game_elapsed_ms=clock.trading_elapsed_ms,
         payload={"status": game.status, "clock": clock.model_dump(mode="json")},
