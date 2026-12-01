@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.decimal_utils import ONE, ZERO, round_to_tick, to_dec
+from app.core.exceptions import (BorrowPoolExhaustedError, InsufficientFundsError,
+    InsufficientSharesError, InvalidGamePhaseError, OrderValidationError,
+    ResourceNotFoundError, StockHaltedError)
+from app.db.locks import acquire_stock_matching_lock
+from app.models.enums import (CashLedgerType, GameStatus, MarginStatus, OrderIntent,
+    OrderPriceType, OrderSide, OrderStatus, ShareLedgerType, TimeInForce)
+from app.models.game import Game, GameParticipant
+from app.models.market import MarketReferencePrice
+from app.models.order import Order, OrderExecution
+from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
+from app.models.shorting import BorrowingPoolInventory, ShortPosition
+from app.models.stock import Stock
+from app.modules.accounting.service import (apply_cash_mutation, apply_share_mutation,
+    compute_participant_valuation)
+from app.modules.matching.schemas import OrderResponse, PlaceOrderRequest
+from app.modules.matching.service import serialize_order
+
+
+@dataclass
+class SimulatedTradeNotice:
+    id: uuid.UUID
+    trade_seq: int
+    game_participant_id: uuid.UUID
+    order_id: uuid.UUID
+    price: Decimal
+    quantity: int
+    notional_value: Decimal
+    aggressor_side: str
+    executed_at: datetime
+
+
+def _is_triggered(intent: str, price_type: str, limit: Decimal | None, bid: Decimal, ask: Decimal) -> bool:
+    if price_type == OrderPriceType.MARKET.value:
+        return True
+    if limit is None:
+        return False
+    if intent in (OrderIntent.BUY_LONG.value, OrderIntent.BUY_TO_COVER.value):
+        return ask <= limit
+    return bid >= limit
+
+
+async def _accounts(session: AsyncSession, pid: uuid.UUID, sid: uuid.UUID):
+    pf = (await session.execute(select(PlayerPortfolio).where(
+        PlayerPortfolio.game_participant_id == pid).with_for_update())).scalar_one()
+    holding = (await session.execute(select(PlayerStockHolding).where(
+        PlayerStockHolding.game_participant_id == pid, PlayerStockHolding.stock_id == sid
+    ).with_for_update())).scalar_one()
+    short = (await session.execute(select(ShortPosition).where(
+        ShortPosition.game_participant_id == pid, ShortPosition.stock_id == sid
+    ).with_for_update())).scalar_one()
+    return pf, holding, short
+
+
+async def _pool(session: AsyncSession, gid: uuid.UUID, sid: uuid.UUID):
+    return (await session.execute(select(BorrowingPoolInventory).where(
+        BorrowingPoolInventory.game_id == gid, BorrowingPoolInventory.stock_id == sid
+    ).with_for_update())).scalar_one()
+
+
+async def _reserve(session: AsyncSession, order: Order, game: Game, stock: Stock,
+                   pf: PlayerPortfolio, holding: PlayerStockHolding, short: ShortPosition,
+                   pool: BorrowingPoolInventory, reserve_px: Decimal) -> None:
+    qty, intent = order.quantity, order.intent
+    if intent == OrderIntent.BUY_LONG.value:
+        cash = to_dec(reserve_px * qty)
+        order.reserved_cash = cash
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.ORDER_CASH_RESERVE.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:reserve:buy:{order.id}",
+            delta_available=-cash, delta_order_reserved=cash, notes="Reserve simulated exchange buy")
+    elif intent == OrderIntent.SELL_LONG.value:
+        if holding.available_shares < qty:
+            raise InsufficientSharesError(f"Insufficient available {stock.symbol} shares.")
+        order.reserved_long_shares = qty
+        await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
+            stock_id=stock.id, holding=holding, short_pos=short,
+            entry_type=ShareLedgerType.SELL_ORDER_RESERVE.value, reference_type="ORDER", reference_id=order.id,
+            idempotency_key=f"sim:reserve:sell:{order.id}", delta_long_available=-qty, delta_long_reserved=qty)
+    elif intent == OrderIntent.SHORT_SELL.value:
+        if not game.allow_simultaneous_long_short and holding.available_shares + holding.reserved_shares > 0:
+            raise OrderValidationError("Simultaneous long and short positions are disabled for this game.")
+        pending = int((await session.execute(select(func.coalesce(func.sum(Order.reserved_borrow_shares), 0)).where(
+            Order.game_participant_id == order.game_participant_id, Order.stock_id == stock.id,
+            Order.status.in_([OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value])
+        ))).scalar_one())
+        if short.borrowed_shares + pending + qty > stock.short_limit_per_player:
+            raise OrderValidationError(f"Short position limit exceeded for {stock.symbol}.")
+        if pool.available_pool_shares < qty:
+            raise BorrowPoolExhaustedError(f"Simulated borrow inventory exhausted for {stock.symbol}.")
+        margin = to_dec(reserve_px * qty * to_dec(game.initial_margin_ratio))
+        if pf.available_cash < margin:
+            raise InsufficientFundsError("Insufficient available cash for short-sale initial margin.")
+        order.reserved_short_margin, order.reserved_borrow_shares = margin, qty
+        pool.available_pool_shares -= qty
+        pool.reserved_pool_shares += qty
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_MARGIN_RESERVE.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:reserve:short:{order.id}",
+            delta_available=-margin, delta_short_margin=margin, notes="Reserve simulated short margin")
+    elif intent == OrderIntent.BUY_TO_COVER.value:
+        if qty > short.borrowed_shares - short.pending_cover_shares:
+            raise OrderValidationError(f"Cover quantity exceeds open {stock.symbol} short shares.")
+        short.pending_cover_shares += qty
+        order.reserved_cover_shares = qty
+        total_collateral = to_dec(short.sale_proceeds_locked + short.margin_collateral_locked)
+        cover_collateral = total_collateral if qty == short.borrowed_shares else to_dec(total_collateral * qty / short.borrowed_shares)
+        extra = max(ZERO, to_dec(reserve_px * qty - cover_collateral))
+        order.reserved_cash = extra
+        if extra > ZERO:
+            await apply_cash_mutation(session, pf, entry_type=CashLedgerType.ORDER_CASH_RESERVE.value,
+                reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:reserve:cover:{order.id}",
+                delta_available=-extra, delta_order_reserved=extra, notes="Reserve short-cover cash")
+
+
+async def _release(session: AsyncSession, order: Order, game: Game, stock: Stock,
+                   pf: PlayerPortfolio, holding: PlayerStockHolding, short: ShortPosition,
+                   pool: BorrowingPoolInventory, why: str) -> None:
+    if order.reserved_cash > ZERO:
+        value = to_dec(order.reserved_cash); order.reserved_cash = ZERO
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.ORDER_CASH_RELEASE.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:release:cash:{order.id}:{why}",
+            delta_available=value, delta_order_reserved=-value, notes=f"Release simulated order cash ({why})")
+    if order.reserved_short_margin > ZERO:
+        value = to_dec(order.reserved_short_margin); order.reserved_short_margin = ZERO
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_MARGIN_RELEASE.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:release:margin:{order.id}:{why}",
+            delta_available=value, delta_short_margin=-value, notes=f"Release short margin ({why})")
+    if order.reserved_long_shares > 0:
+        qty = order.reserved_long_shares; order.reserved_long_shares = 0
+        await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
+            stock_id=stock.id, holding=holding, short_pos=short,
+            entry_type=ShareLedgerType.SELL_ORDER_RELEASE.value, reference_type="ORDER", reference_id=order.id,
+            idempotency_key=f"sim:release:shares:{order.id}:{why}", delta_long_available=qty, delta_long_reserved=-qty)
+    if order.reserved_borrow_shares > 0:
+        qty = order.reserved_borrow_shares; order.reserved_borrow_shares = 0
+        pool.reserved_pool_shares -= qty; pool.available_pool_shares += qty
+    if order.reserved_cover_shares > 0:
+        short.pending_cover_shares -= order.reserved_cover_shares; order.reserved_cover_shares = 0
+
+
+async def _cancel_unfunded_short(session: AsyncSession, order: Order, game: Game, stock: Stock,
+                                 pf: PlayerPortfolio, holding: PlayerStockHolding, short: ShortPosition,
+                                 pool: BorrowingPoolInventory, price: Decimal, now: datetime) -> bool:
+    if order.intent != OrderIntent.SHORT_SELL.value:
+        return False
+    required = to_dec(price * order.remaining_quantity * to_dec(game.initial_margin_ratio))
+    extra = max(ZERO, required - to_dec(order.reserved_short_margin))
+    if extra <= pf.available_cash:
+        return False
+    await _release(session, order, game, stock, pf, holding, short, pool, "margin_at_trigger")
+    order.status = OrderStatus.CANCELLED.value
+    order.cancel_reason = "INSUFFICIENT_MARGIN_AT_TRIGGER"
+    order.updated_at = now
+    return True
+
+
+async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock,
+                   ref: MarketReferencePrice, pf: PlayerPortfolio, holding: PlayerStockHolding,
+                   short: ShortPosition, pool: BorrowingPoolInventory,
+                   price: Decimal, now: datetime) -> SimulatedTradeNotice:
+    qty = order.remaining_quantity; gross = to_dec(price * qty); realized = ZERO
+    if order.intent == OrderIntent.BUY_LONG.value:
+        reserved = to_dec(order.reserved_cash); order.reserved_cash = ZERO
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.BUY_SETTLEMENT.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:buy:{order.id}",
+            delta_available=reserved-gross, delta_order_reserved=-reserved, notes=f"Simulated buy {qty} {stock.symbol} @ {price}")
+        old = holding.available_shares + holding.reserved_shares
+        holding.avg_entry_price = price if old == 0 else to_dec((holding.avg_entry_price*old+gross)/(old+qty))
+        await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
+            stock_id=stock.id, holding=holding, short_pos=short,
+            entry_type=ShareLedgerType.BUY_FILL_CREDIT.value, reference_type="ORDER", reference_id=order.id,
+            idempotency_key=f"sim:fill:buy:shares:{order.id}", delta_long_available=qty)
+    elif order.intent == OrderIntent.SELL_LONG.value:
+        order.reserved_long_shares = 0
+        realized = to_dec((price-holding.avg_entry_price)*qty); holding.realized_pnl = to_dec(holding.realized_pnl+realized)
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SELL_SETTLEMENT.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:sell:{order.id}",
+            delta_available=gross, realized_pnl_delta=realized, notes=f"Simulated sell {qty} {stock.symbol} @ {price}")
+        await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
+            stock_id=stock.id, holding=holding, short_pos=short,
+            entry_type=ShareLedgerType.SELL_FILL_DEBIT.value, reference_type="ORDER", reference_id=order.id,
+            idempotency_key=f"sim:fill:sell:shares:{order.id}", delta_long_reserved=-qty)
+    elif order.intent == OrderIntent.SHORT_SELL.value:
+        margin_reserved = to_dec(order.reserved_short_margin)
+        actual_margin = to_dec(gross*to_dec(game.initial_margin_ratio))
+        refund = to_dec(margin_reserved-actual_margin); order.reserved_short_margin = ZERO; order.reserved_borrow_shares = 0
+        old_qty = short.borrowed_shares; new_qty = old_qty+qty
+        short.weighted_avg_open_price = price if old_qty == 0 else to_dec((short.weighted_avg_open_price*old_qty+gross)/new_qty)
+        short.sale_proceeds_locked = to_dec(short.sale_proceeds_locked+gross)
+        short.margin_collateral_locked = to_dec(short.margin_collateral_locked+actual_margin)
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_PROCEEDS_LOCK.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:short:{order.id}",
+            delta_available=refund, delta_short_margin=-refund, delta_short_proceeds=gross,
+            notes=f"Simulated short sale {qty} {stock.symbol} @ {price}")
+        await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
+            stock_id=stock.id, holding=holding, short_pos=short,
+            entry_type=ShareLedgerType.SHORT_BORROW_OPEN.value, reference_type="ORDER", reference_id=order.id,
+            idempotency_key=f"sim:fill:short:shares:{order.id}", delta_short_borrowed=qty)
+        pool.reserved_pool_shares -= qty; pool.borrowed_shares += qty
+    else:  # BUY_TO_COVER
+        open_qty = short.borrowed_shares
+        collat = to_dec(short.sale_proceeds_locked+short.margin_collateral_locked)
+        cover_collat = collat if qty == open_qty else to_dec(collat*qty/open_qty)
+        proceeds = to_dec(short.sale_proceeds_locked if qty == open_qty else short.sale_proceeds_locked*qty/open_qty)
+        margin = to_dec(cover_collat-proceeds); reserve = to_dec(order.reserved_cash); order.reserved_cash = ZERO
+        short.sale_proceeds_locked = to_dec(short.sale_proceeds_locked-proceeds)
+        short.margin_collateral_locked = to_dec(short.margin_collateral_locked-margin)
+        short.pending_cover_shares = max(0, short.pending_cover_shares-qty); order.reserved_cover_shares = 0
+        realized = to_dec((short.weighted_avg_open_price-price)*qty)
+        short.realized_pnl = to_dec(short.realized_pnl+realized)
+        await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_COVER_SETTLEMENT.value,
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:cover:{order.id}",
+            delta_available=to_dec(cover_collat+reserve-gross), delta_order_reserved=-reserve,
+            delta_short_margin=-margin, delta_short_proceeds=-proceeds, realized_pnl_delta=realized,
+            notes=f"Simulated short cover {qty} {stock.symbol} @ {price}")
+        await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
+            stock_id=stock.id, holding=holding, short_pos=short,
+            entry_type=ShareLedgerType.SHORT_COVER_RETURN.value, reference_type="ORDER", reference_id=order.id,
+            idempotency_key=f"sim:fill:cover:shares:{order.id}", delta_short_borrowed=-qty)
+        pool.borrowed_shares -= qty; pool.available_pool_shares += qty
+        if short.borrowed_shares == 0:
+            short.weighted_avg_open_price = ZERO; short.margin_status = MarginStatus.HEALTHY.value
+            short.margin_call_triggered_at = None
+    order.filled_quantity += qty; order.remaining_quantity = 0
+    order.status = OrderStatus.FILLED.value; order.avg_fill_price = price; order.updated_at = now
+    ref.last_traded_price = price; ref.has_trades = True
+    ex = OrderExecution(game_id=game.id, stock_id=stock.id, game_participant_id=order.game_participant_id,
+        order_id=order.id, trade_id=None, execution_kind="SIMULATED_LIQUIDITY_TRADE", intent=order.intent,
+        side=order.side, price=price, quantity=qty, gross_amount=gross, fee_amount=ZERO,
+        realized_pnl_delta=realized, counterparty_code="SIMULATED-LIQUIDITY", executed_at=now)
+    session.add(ex); await session.flush()
+    from app.modules.pricing.service import recompute_stock_market_metrics
+    await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref, now=now,
+        latest_trade_price=price, latest_trade_qty=qty)
+    return SimulatedTradeNotice(ex.id, order.sequence_num, order.game_participant_id, order.id,
+                                price, qty, gross, order.side, now)
+
+
+async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
+        game_participant_id: uuid.UUID, req: PlaceOrderRequest, idempotency_key: str | None = None,
+        is_forced_liquidation: bool = False) -> tuple[OrderResponse, list[SimulatedTradeNotice], set[uuid.UUID]]:
+    client_id = (idempotency_key or req.client_order_id or str(uuid.uuid4())).strip()
+    existing = (await session.execute(select(Order).where(Order.game_participant_id == game_participant_id,
+        Order.client_order_id == client_id))).scalar_one_or_none()
+    if existing:
+        stock = (await session.execute(select(Stock).where(Stock.id == existing.stock_id))).scalar_one()
+        return serialize_order(existing, stock.symbol), [], set()
+    if not isinstance(req.quantity, int) or req.quantity <= 0:
+        raise OrderValidationError("Order quantity must be a positive whole number.")
+    intent, price_type = req.intent.upper(), req.price_type.upper()
+    if intent not in {v.value for v in OrderIntent} or price_type not in {v.value for v in OrderPriceType}:
+        raise OrderValidationError("Unsupported order intent or price type.")
+    side = OrderSide.BUY.value if intent in (OrderIntent.BUY_LONG.value, OrderIntent.BUY_TO_COVER.value) else OrderSide.SELL.value
+    tif = TimeInForce.IOC.value if price_type == OrderPriceType.MARKET.value else req.time_in_force.upper()
+    if tif not in {v.value for v in TimeInForce}:
+        raise OrderValidationError("Unsupported time-in-force.")
+    game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
+    if game is None: raise ResourceNotFoundError("Game not found.")
+    if game.status == GameStatus.SHORT_SETTLEMENT.value:
+        if intent not in (OrderIntent.SELL_LONG.value, OrderIntent.BUY_TO_COVER.value):
+            raise InvalidGamePhaseError("Settlement phase only permits closing positions.")
+    elif game.status != GameStatus.MAIN_TRADING.value:
+        raise InvalidGamePhaseError(f"Trading is not permitted in {game.status}.")
+    seat = (await session.execute(select(GameParticipant).where(GameParticipant.id == game_participant_id,
+        GameParticipant.game_id == game_id, GameParticipant.allocation_initialized.is_(True),
+        GameParticipant.is_disqualified.is_(False)))).scalar_one_or_none()
+    if seat is None: raise OrderValidationError("No active initialized participant seat.")
+    stock = (await session.execute(select(Stock).where(Stock.game_id == game_id,
+        Stock.symbol == req.symbol.strip().upper()))).scalar_one_or_none()
+    if stock is None: raise ResourceNotFoundError("Stock not found.")
+    await acquire_stock_matching_lock(session, game_id, stock.id)
+    stock = (await session.execute(select(Stock).where(Stock.id == stock.id).with_for_update())).scalar_one()
+    if not stock.trading_enabled: raise StockHaltedError(f"Trading in {stock.symbol} is halted.")
+    ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game_id,
+        MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
+    if ref.best_bid is None or ref.best_ask is None: raise OrderValidationError("Scenario quotes are unavailable.")
+    bid, ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
+    limit = to_dec(req.limit_price) if req.limit_price is not None else None
+    if price_type == OrderPriceType.LIMIT.value:
+        if limit is None or limit <= ZERO or limit % to_dec(stock.tick_size) != ZERO:
+            raise OrderValidationError("A positive tick-aligned limit_price is required.")
+    quote = ask if side == OrderSide.BUY.value else bid
+    pct = to_dec(game.market_order_collar_pct)
+    collar = round_to_tick(quote*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
+    triggered = _is_triggered(intent, price_type, limit, bid, ask)
+    execution_price = quote
+    if triggered and limit is not None:
+        if side == OrderSide.BUY.value and quote > limit: triggered = False
+        if side == OrderSide.SELL.value and quote < limit: triggered = False
+    now = datetime.now(timezone.utc); seq = stock.next_order_seq; stock.next_order_seq += 1
+    order = Order(game_id=game_id, game_participant_id=game_participant_id, stock_id=stock.id,
+        client_order_id=client_id, sequence_num=seq, intent=intent, side=side, price_type=price_type,
+        time_in_force=tif, limit_price=limit, collar_price=collar if price_type == OrderPriceType.MARKET.value else None,
+        quantity=req.quantity, filled_quantity=0, remaining_quantity=req.quantity,
+        status=OrderStatus.OPEN.value, is_forced_liquidation=is_forced_liquidation,
+        expires_at=now+timedelta(seconds=req.expires_in_sec) if req.expires_in_sec else None)
+    session.add(order); await session.flush()
+    pf, holding, short = await _accounts(session, game_participant_id, stock.id)
+    pool = await _pool(session, game_id, stock.id)
+    await _reserve(session, order, game, stock, pf, holding, short, pool, limit or collar)
+    notices: list[SimulatedTradeNotice] = []
+    if triggered:
+        if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, execution_price, now):
+            pass
+        else:
+            notices.append(await _execute(session, order, game, stock, ref, pf, holding, short, pool, execution_price, now))
+    elif tif == TimeInForce.IOC.value:
+        await _release(session, order, game, stock, pf, holding, short, pool, "ioc_unfilled")
+        order.status = OrderStatus.CANCELLED.value; order.cancel_reason = "LIMIT_NOT_MARKETABLE"; order.updated_at = now
+    else:
+        order.status = OrderStatus.OPEN.value
+    await session.flush()
+    value = await compute_participant_valuation(session, game_id=game_id,
+        game_participant_id=game_participant_id, initial_net_worth=game.initial_net_worth)
+    if value.net_worth != pf.last_net_worth:
+        pf.last_net_worth = value.net_worth; pf.net_worth_achieved_at = now
+    return serialize_order(order, stock.symbol), notices, {game_participant_id}
+
+
+async def process_scenario_open_orders(session: AsyncSession, *, game: Game, stock: Stock,
+                                       now: datetime) -> list[SimulatedTradeNotice]:
+    ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id,
+        MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
+    if ref.best_bid is None or ref.best_ask is None: return []
+    bid, ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
+    orders = (await session.execute(select(Order).where(Order.game_id == game.id, Order.stock_id == stock.id,
+        Order.status.in_([OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value])
+    ).order_by(Order.sequence_num).with_for_update())).scalars().all()
+    out: list[SimulatedTradeNotice] = []
+    for order in orders:
+        pf, holding, short = await _accounts(session, order.game_participant_id, stock.id)
+        pool = await _pool(session, game.id, stock.id)
+        if order.expires_at is not None and order.expires_at <= now:
+            await _release(session, order, game, stock, pf, holding, short, pool, "expired")
+            order.status = OrderStatus.EXPIRED.value; order.updated_at = now; continue
+        if not _is_triggered(order.intent, order.price_type, order.limit_price, bid, ask):
+            continue
+        price = ask if order.side == OrderSide.BUY.value else bid
+        if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, price, now):
+            continue
+        out.append(await _execute(session, order, game, stock, ref, pf, holding, short, pool, price, now))
+    await session.flush()
+    return out
