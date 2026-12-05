@@ -45,30 +45,24 @@ export function TopCommandBar() {
   const setActiveTab = useTerminalStore((s) => s.setActiveTab);
   const selectGame = useTerminalStore((s) => s.selectGame);
   const disconnectStream = useTerminalStore((s) => s.disconnectStream);
+  const wsStatus = useTerminalStore((s) => s.wsStatus);
 
   const [displaySec, setDisplaySec] = useState<number>(clock?.remaining_phase_sec ?? 0);
-
-  useEffect(() => {
-    setDisplaySec(clock?.remaining_phase_sec ?? 0);
-  }, [clock?.remaining_phase_sec, clock?.server_time, clock?.status]);
+  const serverOffsetMs = useTerminalStore((s) => s.serverOffsetMs);
 
   useEffect(() => {
     if (!clock) return;
-    const updateFromServerDeadline = () => {
-      if (!clock.phase_ends_at) {
-        setDisplaySec(clock.remaining_phase_sec);
-        return;
-      }
-      const serverEpoch = Date.parse(clock.server_time);
-      const deadline = Date.parse(clock.phase_ends_at);
-      const offset = Number.isFinite(serverEpoch) ? serverEpoch - Date.now() : 0;
-      setDisplaySec(Math.max(0, Math.ceil((deadline - (Date.now() + offset)) / 1000)));
+    // The backend owns the clock. The browser only interpolates between server
+    // frames using the measured server offset, and re-anchors on every frame.
+    const deadline = clock.phase_ends_at ? Date.parse(clock.phase_ends_at) : null;
+    const computeRemaining = () => {
+      if (deadline === null || !Number.isFinite(deadline)) return clock.remaining_phase_sec;
+      return Math.max(0, Math.ceil((deadline - (Date.now() + serverOffsetMs)) / 1000));
     };
-    updateFromServerDeadline();
-    if (clock.status !== "MAIN_TRADING" && clock.status !== "SHORT_SETTLEMENT") return;
-    const timer = setInterval(updateFromServerDeadline, 250);
+    setDisplaySec(computeRemaining());
+    const timer = setInterval(() => setDisplaySec(computeRemaining()), 1000);
     return () => clearInterval(timer);
-  }, [clock?.status, clock?.server_time, clock?.phase_ends_at, clock?.remaining_phase_sec]);
+  }, [clock?.status, clock?.phase_ends_at, clock?.remaining_phase_sec, clock?.server_time, serverOffsetMs]);
 
   const netWorth = toNum(portfolio?.net_worth, 500000);
   const netPnl = netWorth - toNum(portfolio?.starting_net_worth, 500000);
@@ -126,7 +120,7 @@ export function TopCommandBar() {
                 NEWS TRADING <span className="text-terminal-orange">— MTT</span>
               </div>
               <div className="text-[10px] text-terminal-muted uppercase tracking-widest">
-                Peer-to-Peer Central Exchange
+                Simulated Equity Exchange
               </div>
             </div>
           </div>
@@ -288,9 +282,14 @@ export function TopCommandBar() {
           })}
         </nav>
         <div className="hidden lg:flex items-center gap-3 text-[11px] text-terminal-muted font-mono">
-          <span>UNIVERSE: 5 INDIAN LARGE-CAPS (RANDOMIZED OPENING PRICES)</span>
+          <span>UNIVERSE: 5 SIMULATED LARGE-CAPS</span>
           <span>•</span>
-          <span>MATCHING: P2P PRICE-TIME CDA</span>
+          <span>10s OHLC CANDLES · 2s UPDATES</span>
+          <span>•</span>
+          <span className={`inline-flex items-center gap-1 ${wsStatus === "LIVE" ? "text-emerald-300" : "text-amber-300"}`}>
+            <i className={`w-1.5 h-1.5 rounded-full ${wsStatus === "LIVE" ? "bg-emerald-400" : "bg-amber-400 animate-pulse"}`} />
+            {wsStatus}
+          </span>
         </div>
       </div>
     </header>

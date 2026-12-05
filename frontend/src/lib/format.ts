@@ -92,3 +92,25 @@ export function isIntentPermittedInStatus(status: string, intent: string): boole
   }
   return false;
 }
+
+/**
+ * Chart coordinate origin for synthetic candle record ordinals. Candle times are
+ * 10-second-spaced record numbers (the workbook's Date column is a source
+ * sequence label), never calendar timestamps.
+ */
+export const CANDLE_RECORD_EPOCH = 946684800;
+export const SECONDS_PER_CANDLE = 10;
+
+/** Human label for a candle chart coordinate: "REC 1", "REC 2", … */
+export function candleRecordLabel(stamp: number): string {
+  if (!Number.isFinite(stamp)) return "REC —";
+  return `REC ${Math.max(1, Math.round((stamp - CANDLE_RECORD_EPOCH) / SECONDS_PER_CANDLE) + 1)}`;
+}
+
+/** Seconds remaining in a candle formation window (0..10). */
+export function candleFormationSec(intervalSec = 10, updateSec = 2): number[] {
+  const pips: number[] = [];
+  for (let second = 0; second <= intervalSec; second += updateSec) pips.push(second);
+  if (pips[pips.length - 1] !== intervalSec) pips.push(intervalSec);
+  return pips;
+}

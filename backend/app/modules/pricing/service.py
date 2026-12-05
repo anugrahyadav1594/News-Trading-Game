@@ -130,25 +130,29 @@ async def apply_stochastic_market_tick(
     This only moves the reference/official mark, never the last-traded price.
     """
     bucket = _floor_bucket(now, 5)
-    if ref_row.last_simulation_bucket is not None and ref_row.last_simulation_bucket >= bucket:
-        return False
+    # A market-data game publishes its tape from the workbook candles: the hidden
+    # reference trajectory must never move the mark or the quotes, otherwise a fill
+    # could print at a price that is not on the chart.
+    from app.modules.market_data.configure import instrument_uses_market_data
 
-    if game.scenario_id is not None and game.trajectory_generated_at is not None:
-        previous = to_dec(ref_row.fundamental_ref_price)
-        elapsed = scenario_elapsed_seconds(game, now)
-        trajectory_price = await replay_reference_at(
-            session, game=game, stock=stock, elapsed_sec=elapsed
-        )
-        if trajectory_price is None:
+    if not await instrument_uses_market_data(session, game.id, stock.id):
+        if ref_row.last_simulation_bucket is not None and ref_row.last_simulation_bucket >= bucket:
             return False
-        ref_row.fundamental_ref_price = trajectory_price
-        ref_row.official_mtm_price = trajectory_price
-        ref_row.last_simulation_bucket = bucket
-        await recompute_stock_market_metrics(
-            session, game=game, stock=stock, ref_row=ref_row, now=now
-        )
-        return trajectory_price != previous
-
+        if game.scenario_id is not None and game.trajectory_generated_at is not None:
+            previous = to_dec(ref_row.fundamental_ref_price)
+            elapsed = scenario_elapsed_seconds(game, now)
+            trajectory_price = await replay_reference_at(
+                session, game=game, stock=stock, elapsed_sec=elapsed
+            )
+            if trajectory_price is None:
+                return False
+            ref_row.fundamental_ref_price = trajectory_price
+            ref_row.official_mtm_price = trajectory_price
+            ref_row.last_simulation_bucket = bucket
+            await recompute_stock_market_metrics(
+                session, game=game, stock=stock, ref_row=ref_row, now=now
+            )
+            return trajectory_price != previous
     profile = (await session.execute(
         select(CompanyProfile).where(CompanyProfile.stock_id == stock.id)
     )).scalar_one_or_none()
@@ -355,6 +359,7 @@ async def recompute_stock_market_metrics(
     now: datetime | None = None,
     latest_trade_price: Decimal | None = None,
     latest_trade_qty: int = 0,
+    quote_anchor: Decimal | None = None,
 ) -> MarketReferencePrice:
     """
     Update Fundamental Reference Price, Best Bid/Ask, Trailing Window VWAP,
@@ -390,16 +395,22 @@ async def recompute_stock_market_metrics(
             ref_row.day_low = px
 
     # Scenario games publish infinite simulated quote depth at a deterministic
-    # scenario spread. Player order flow never changes reference or quotes.
-    if game.scenario_id is not None and game.trajectory_generated_at is not None:
+    # spread. Player order flow never changes reference or quotes. ``quote_anchor``
+    # lets the caller quote around the price currently printed on the chart, so a
+    # fill price can never disagree with the candle the player is watching.
+    if (
+        quote_anchor is not None
+        or (game.scenario_id is not None and game.trajectory_generated_at is not None)
+    ):
         scenario = (await session.execute(select(MarketScenario).where(
             MarketScenario.id == game.scenario_id
         ))).scalar_one_or_none()
         market_cfg = (scenario.definition or {}).get("initial_market_conditions", {}) if scenario else {}
         spread_bps = Decimal(str(market_cfg.get("baseline_spread_bps", 12)))
-        half_spread = cur_ref * spread_bps / Decimal("20000")
-        bid = round_to_tick(max(to_dec(stock.tick_size), cur_ref - half_spread), stock.tick_size)
-        ask = round_to_tick(cur_ref + half_spread, stock.tick_size)
+        anchor = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
+        half_spread = anchor * spread_bps / Decimal("20000")
+        bid = round_to_tick(max(to_dec(stock.tick_size), anchor - half_spread), stock.tick_size)
+        ask = round_to_tick(anchor + half_spread, stock.tick_size)
         if ask <= bid:
             ask = bid + to_dec(stock.tick_size)
         ref_row.best_bid = bid
@@ -451,8 +462,13 @@ async def recompute_stock_market_metrics(
         ref_row.rolling_vwap = None
     # Official marks on new scenario games are exactly the scenario trajectory.
     # Trade prices and volume are reported separately and cannot affect valuation.
-    if game.scenario_id is not None and game.trajectory_generated_at is not None:
-        ref_row.official_mtm_price = cur_ref
+    if quote_anchor is not None:
+        # An explicit tape anchor always wins: the mark is the candle price.
+        ref_row.official_mtm_price = to_dec(quote_anchor)
+    elif game.scenario_id is not None and game.trajectory_generated_at is not None:
+        # The official mark is the price on the tape (the candle price), so the
+        # portfolio valuation, the chart and the quotes all agree.
+        ref_row.official_mtm_price = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
     elif win_vol > 0:
         vwap_px = to_dec(win_notional / Decimal(win_vol))
         collar = to_dec(game.settlement_collar_pct)

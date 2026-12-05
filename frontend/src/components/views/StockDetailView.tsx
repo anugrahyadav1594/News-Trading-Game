@@ -48,7 +48,7 @@ export function StockDetailView() {
                 : "bg-terminal-panel border-terminal-border text-slate-300 hover:border-slate-500"
             }`}
           >
-            {st.symbol} • ₹{Number(st.last_traded_price || st.official_mtm_price).toFixed(2)}
+            {st.symbol} • ₹{Number(st.market_price || st.official_mtm_price).toFixed(2)}
           </button>
         ))}
       </div>

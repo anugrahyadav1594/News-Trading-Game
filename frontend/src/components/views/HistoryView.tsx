@@ -4,7 +4,17 @@ import React, { useState } from "react";
 import { formatINR, formatPrice, formatQty } from "@/lib/format";
 import { useTerminalStore } from "@/store/terminalStore";
 
-const orderStatusLabel = (status: string) => status === "PARTIALLY_FILLED" ? "PARTIALLY FILLED" : status;
+const ORDER_STATUS_LABEL: Record<string, string> = {
+  OPEN: "OPEN",
+  PARTIALLY_FILLED: "PARTIALLY FILLED",
+  FILLED: "FILLED",
+  CANCELLED: "CANCELLED",
+  REJECTED: "REJECTED",
+  EXPIRED: "EXPIRED",
+};
+
+/** Player-facing status text; internal backend values are never shown raw. */
+const orderStatusLabel = (status: string) => ORDER_STATUS_LABEL[status] ?? status.replaceAll("_", " ");
 
 export function HistoryView() {
   const orders = useTerminalStore((s) => s.orders);
@@ -34,6 +44,7 @@ export function HistoryView() {
             <tbody className="divide-y divide-terminal-border/50">
               {filteredOrders.length === 0 ? <tr><td colSpan={11} className="px-4 py-6 text-center text-terminal-muted font-sans">No orders recorded.</td></tr> : filteredOrders.map((order) => {
                 const market = stocks.find((item) => item.symbol === order.symbol);
+                const ltp = market?.has_trades ? market.last_traded_price : null;
                 return <tr key={order.order_id} className="hover:bg-white/[0.02]">
                   <td className="px-3 py-1.5 text-terminal-muted">{new Date(order.submitted_at).toLocaleTimeString("en-IN", { hour12: false })}</td>
                   <td className="px-3 py-1.5">{order.price_type === "MARKET" ? "Market" : "Limit"}</td>
@@ -44,8 +55,14 @@ export function HistoryView() {
                   <td className="px-3 py-1.5 text-right">{formatQty(order.remaining_quantity)}</td>
                   <td className="px-3 py-1.5 text-right">{order.limit_price ? formatPrice(order.limit_price) : "—"}</td>
                   <td className="px-3 py-1.5 text-right">{order.avg_fill_price ? formatPrice(order.avg_fill_price) : "—"}</td>
-                  <td className="px-3 py-1.5 text-right">{market?.has_trades ? formatPrice(market.last_traded_price) : "NO TRADE"}</td>
-                  <td className="px-3 py-1.5 text-amber-200">{orderStatusLabel(order.status)}</td>
+                  <td className="px-3 py-1.5 text-right">{ltp ? formatPrice(ltp) : <span className="text-terminal-muted">NO TRADE</span>}</td>
+                  <td className={`px-3 py-1.5 font-bold ${
+                    order.status === "FILLED" ? "text-emerald-300"
+                    : order.status === "OPEN" ? "text-sky-300"
+                    : order.status === "PARTIALLY_FILLED" ? "text-amber-200"
+                    : order.status === "REJECTED" ? "text-rose-300"
+                    : "text-slate-400"
+                  }`}>{orderStatusLabel(order.status)}</td>
                 </tr>;
               })}
             </tbody>

@@ -1,6 +1,8 @@
 import { create } from "zustand";
+import { clockOffset, mergeCandle } from "@/lib/candles";
 import { exchangeApi, normalizeClock, normalizeNewsItem, normalizeStock } from "@/lib/api";
 import type {
+  CandleWindow,
   CandleBar,
   ClockInfo,
   GameSummary,
@@ -43,8 +45,12 @@ interface TerminalState {
   stocks: StockMarketItem[];
   selectedSymbol: string;
   orderBook: OrderBookDepth | null;
-  candleWindow: "1m" | "5m" | "session";
+  candleWindow: CandleWindow;
   candles: CandleBar[];
+  /** Authoritative candle clock metadata from the server. */
+  candleMeta: { intervalSec: number; updateSec: number; marketElapsedSec: number };
+  /** Server wall-clock offset so the countdown never drifts on the client. */
+  serverOffsetMs: number;
   newsFeed: ReleasedNewsItem[];
   portfolio: PortfolioValuation | null;
   orders: OrderRecord[];
@@ -55,11 +61,12 @@ interface TerminalState {
   ticketDraft: TicketDraft;
 
   setActiveTab: (tab: PlayerTab) => void;
+  resyncFromServer: () => Promise<void>;
   pushToast: (notice: Omit<ToastNotice, "id">) => void;
   dismissToast: (id: string) => void;
   setTicketFromBook: (price: string, intent?: OrderIntent, qty?: number) => void;
   setSelectedSymbol: (symbol: string) => Promise<void>;
-  setCandleWindow: (window: "1m" | "5m" | "session") => Promise<void>;
+  setCandleWindow: (window: CandleWindow) => Promise<void>;
 
   loadGamesAndSelectDefault: () => Promise<void>;
   selectGame: (gameId: string, autoJoinPlayer?: boolean) => Promise<void>;
@@ -74,14 +81,7 @@ interface TerminalState {
 
 let wsInstance: WebSocket | null = null;
 let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let fallbackSyncInterval: ReturnType<typeof setInterval> | null = null;
 let currentStreamGameId: string | null = null;
-
-function mergeCandle(existing: CandleBar[], incoming: CandleBar): CandleBar[] {
-  const byTime = new Map(existing.map((item) => [item.time, item]));
-  byTime.set(incoming.time, { ...byTime.get(incoming.time), ...incoming });
-  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
-}
 
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   games: [],
@@ -93,8 +93,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   stocks: [],
   selectedSymbol: "RELIANCE",
   orderBook: null,
-  candleWindow: "session",
+  candleWindow: "candles",
   candles: [],
+  candleMeta: { intervalSec: 10, updateSec: 2, marketElapsedSec: 0 },
+  serverOffsetMs: 0,
   newsFeed: [],
   portfolio: null,
   orders: [],
@@ -132,7 +134,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setSelectedSymbol: async (symbol) => {
     const stock = get().stocks.find((st) => st.symbol === symbol);
     const defaultPx =
-      stock?.last_traded_price || stock?.official_mtm_price || stock?.opening_price || "1000.00";
+      stock?.last_traded_price || stock?.market_price || stock?.official_mtm_price ||
+      stock?.opening_price || "1000.00";
     set((s) => ({
       selectedSymbol: symbol,
       ticketDraft: { ...s.ticketDraft, limitPrice: Number(defaultPx).toFixed(2) },
@@ -149,6 +152,31 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       set({ candles: cRes.candles });
     } catch {
       // ignore
+    }
+  },
+
+  resyncFromServer: async () => {
+    const { activeGameId, selectedSymbol } = get();
+    if (!activeGameId) return;
+    try {
+      const state = await exchangeApi.getFullState(activeGameId);
+      const symExists = state.stocks.some((s) => s.symbol === selectedSymbol);
+      const sym = symExists ? selectedSymbol : state.stocks[0]?.symbol || selectedSymbol;
+      set((s) => ({
+        serverOffsetMs: clockOffset(state.server_time),
+        candleMeta: {
+          intervalSec: state.candle_interval_sec,
+          updateSec: state.candle_update_sec,
+          marketElapsedSec: state.market_elapsed_sec,
+        },
+        stocks: s.stocks.length ? state.stocks : state.stocks,
+        candles: state.candlesBySymbol[sym] ?? s.candles,
+        selectedSymbol: sym,
+        newsFeed: state.news.length ? state.news : s.newsFeed,
+      }));
+      await get().refreshPrivateData();
+    } catch {
+      // ignore — the socket reconnect handler retries
     }
   },
 
@@ -229,10 +257,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         exchangeApi.getStockDetailAndBook(activeGameId, sym),
         exchangeApi.getCandles(activeGameId, sym, candleWindow),
       ]);
+      const serverTime = (detRes as { server_time?: string }).server_time;
       if (get().selectedSymbol === sym) {
         set((s) => ({
           orderBook: detRes.book,
           candles: candleRes.candles,
+          serverOffsetMs: serverTime ? clockOffset(serverTime) : s.serverOffsetMs,
           stocks: s.stocks.map((st) =>
             st.symbol === sym ? { ...st, exposure_profile: detRes.factorExposures } : st
           ),
@@ -277,6 +307,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         stocks: stocksRes.stocks,
         selectedSymbol: nextSym,
         newsFeed: newsRes.items,
+        serverOffsetMs: clockOffset(
+          (stocksRes.clock || gameDetail.clock)?.server_time ?? gameDetail.clock?.server_time
+        ),
       });
 
       await Promise.all([get().refreshSymbolData(nextSym), get().refreshPrivateData()]);
@@ -305,8 +338,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
       ws.onopen = () => {
         set({ wsStatus: "LIVE" });
-        // Rehydrate authoritative game/market/portfolio state after each reconnect.
-        get().refreshAllData();
+        // One authoritative snapshot restores history + completed live candles +
+        // the forming candle + prices + clock + portfolio + open orders.
+        get().resyncFromServer();
       };
 
       ws.onmessage = (ev) => {
@@ -317,6 +351,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
           if (eventName === "CLOCK_SYNC" || eventName === "GAME_TIME_UPDATE") {
             const gm = get().activeGame;
+            const offset = clockOffset(
+              typeof payload.server_ts === "string" ? payload.server_ts : undefined
+            );
             const nextClock = normalizeClock(
               payload,
               gm?.trading_duration_sec ?? 2700,
@@ -325,6 +362,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             const prevStatus = get().clock?.status;
             set((s) => ({
               clock: nextClock,
+              serverOffsetMs: offset || s.serverOffsetMs,
               activeGame: s.activeGame
                 ? { ...s.activeGame, status: nextClock.status, clock: nextClock }
                 : s.activeGame,
@@ -333,6 +371,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
               get().refreshAllData();
             }
           } else if ((eventName === "MARKET_TICK" || eventName === "MARKET_PRICE_UPDATE") && Array.isArray(payload.stocks)) {
+            const offset = clockOffset(
+              typeof payload.server_time === "string" ? payload.server_time : undefined
+            );
             set((s) => {
               const incomingMap = new Map<string, StockMarketItem>();
               for (const rawSt of payload.stocks as Array<Record<string, unknown>>) {
@@ -340,6 +381,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
                 incomingMap.set(norm.symbol, norm);
               }
               return {
+                serverOffsetMs: offset || s.serverOffsetMs,
+                candleMeta: {
+                  intervalSec: Number(payload.candle_interval_sec ?? s.candleMeta.intervalSec),
+                  updateSec: Number(payload.candle_update_sec ?? s.candleMeta.updateSec),
+                  marketElapsedSec: Number(payload.market_elapsed_sec ?? s.candleMeta.marketElapsedSec),
+                },
                 stocks: s.stocks.map((existing) => {
                   const updated = incomingMap.get(existing.symbol);
                   return updated
@@ -350,8 +397,37 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             });
           } else if (eventName === "CANDLE_UPDATE" || eventName === "CANDLE_COMPLETED") {
             const symbol = String(payload.symbol ?? "");
-            const candle = payload.candle as unknown as CandleBar | undefined;
-            if (symbol === get().selectedSymbol && candle && Number.isFinite(candle.time)) {
+            const rawCandle = payload.candle as Record<string, unknown> | undefined;
+            if (!rawCandle) return;
+            const candle: CandleBar = {
+              time: Number(rawCandle.time),
+              bucket_start: rawCandle.bucket_start == null ? null : String(rawCandle.bucket_start),
+              open: Number(rawCandle.open),
+              high: Number(rawCandle.high),
+              low: Number(rawCandle.low),
+              close: Number(rawCandle.close),
+              volume: Number(rawCandle.volume ?? 0),
+              sequence_no: rawCandle.sequence_no != null ? Number(rawCandle.sequence_no) : undefined,
+              candle_index: rawCandle.candle_index != null ? Number(rawCandle.candle_index) : undefined,
+              historical_record_count:
+                rawCandle.historical_record_count != null
+                  ? Number(rawCandle.historical_record_count)
+                  : undefined,
+              direction: rawCandle.direction as CandleBar["direction"],
+              formation_pct: rawCandle.formation_pct != null ? Number(rawCandle.formation_pct) : undefined,
+              source_label: rawCandle.source_label == null ? null : String(rawCandle.source_label),
+              source_final_ohlc: (rawCandle.source_final_ohlc as CandleBar["source_final_ohlc"]) ?? null,
+              is_final: eventName === "CANDLE_COMPLETED" ? true : Boolean(rawCandle.is_final),
+              is_synthetic: Boolean(rawCandle.is_synthetic),
+              formation_elapsed_sec:
+                rawCandle.formation_elapsed_sec != null
+                  ? Number(rawCandle.formation_elapsed_sec)
+                  : undefined,
+              event_markers: (rawCandle.event_markers as CandleBar["event_markers"]) || [],
+            };
+            if (!Number.isFinite(candle.time)) return;
+            // Update the chart incrementally: only the touched record changes.
+            if (symbol === get().selectedSymbol) {
               set((state) => ({ candles: mergeCandle(state.candles, candle) }));
             }
           } else if (eventName === "ORDER_BOOK_UPDATED" || eventName === "ORDERBOOK_SNAPSHOT" || eventName === "ORDERBOOK_L2") {
@@ -400,11 +476,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             });
             get().refreshAllData();
           } else if (eventName === "TRADE_EXECUTED") {
+            // The trade book and the private portfolio move only on real fills.
             get().refreshPrivateData();
-            if (payload.symbol === get().selectedSymbol) get().refreshSymbolData();
           } else if (eventName === "ORDER_UPDATED" || eventName === "PORTFOLIO_SYNC") {
             get().refreshPrivateData();
-            get().refreshSymbolData();
           } else if (eventName === "MARGIN_ALERT") {
             get().pushToast({
               tone: "error",
@@ -433,15 +508,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     };
 
     openSocket();
-
-    fallbackSyncInterval = setInterval(() => {
-      const state = get();
-      if (state.wsStatus !== "LIVE") {
-        state.refreshAllData();
-      } else {
-        state.refreshPrivateData();
-      }
-    }, 1000);
+    // No polling loop: every state transition arrives over the socket. A stalled
+    // or dropped socket is handled by the reconnect handler above, which performs
+    // a single full resynchronisation.
   },
 
   disconnectStream: () => {
@@ -449,10 +518,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     if (wsReconnectTimer) {
       clearTimeout(wsReconnectTimer);
       wsReconnectTimer = null;
-    }
-    if (fallbackSyncInterval) {
-      clearInterval(fallbackSyncInterval);
-      fallbackSyncInterval = null;
     }
     if (wsInstance) {
       wsInstance.onclose = null;

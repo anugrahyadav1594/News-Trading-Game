@@ -79,7 +79,8 @@ export function OrderTicket() {
   const shortPos = portfolio?.short_positions.find((sp) => sp.symbol === selectedSymbol);
 
   const qtyInt = Math.max(0, Math.trunc(toNum(quantity, 0)));
-  const refAnchor = toNum(stock?.last_traded_price || stock?.official_mtm_price, 1000);
+  // Order pricing anchors to the live market price, never to a stale LTP.
+  const refAnchor = toNum(stock?.market_price || stock?.official_mtm_price || stock?.opening_price, 1000);
   const collarPct = toNum(activeGame?.market_order_collar_pct, 0.1);
   const initMarginRatio = toNum(activeGame?.initial_margin_ratio, 0.5);
 
@@ -129,7 +130,7 @@ export function OrderTicket() {
         title: `${intent} ${qtyInt} ${selectedSymbol} • ${ord.status}`,
         detail:
           res.fills_count > 0
-            ? `Matched ${ord.filled_quantity}/${ord.quantity} sh @ avg ₹${Number(ord.avg_fill_price).toFixed(2)} (${res.fills_count} P2P print${res.fills_count > 1 ? "s" : ""})`
+            ? `Filled ${ord.filled_quantity}/${ord.quantity} sh @ avg ₹${Number(ord.avg_fill_price).toFixed(2)} (${res.fills_count} fill${res.fills_count > 1 ? "s" : ""})`
             : ord.cancel_reason || `Resting on ${selectedSymbol} book @ ₹${snappedLimit}`,
       });
 

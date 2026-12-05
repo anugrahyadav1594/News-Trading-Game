@@ -1,0 +1,261 @@
+"""Administrator configuration of the dataset-to-instrument assignment.
+
+The workbook is not assumed to belong to a particular company: the administrator
+picks the equity, the historical/live split, and can revoke the mapping while the
+game is still in drafting. Every change is audited by the API layer.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.decimal_utils import to_dec
+from app.models.game import Game
+from app.models.market import GameStockMarketData, MarketCandle, MarketDataRecord, MarketDataSet
+from app.models.scenario import MarketTrajectoryPoint
+from app.models.stock import Stock
+from app.modules.market_data.playback import DEFAULT_HISTORICAL_RECORDS
+
+MIN_HISTORICAL_RECORDS = 1
+
+
+class MarketDataConfigurationError(ValueError):
+    """Raised when a mapping request cannot be honoured without breaking replay."""
+
+
+async def _dataset_row_count(session: AsyncSession, dataset_id: uuid.UUID) -> int:
+    rows = (
+        await session.execute(
+            select(MarketDataRecord.sequence_no)
+            .where(MarketDataRecord.dataset_id == dataset_id)
+            .order_by(MarketDataRecord.sequence_no)
+        )
+    ).scalars().all()
+    return len(rows)
+
+
+def split_limits(record_count: int) -> tuple[int, int]:
+    """Inclusive bounds for the historical split of a dataset."""
+    if record_count < 2:
+        raise MarketDataConfigurationError(
+            "A dataset needs at least two source rows to split into history and playback."
+        )
+    return MIN_HISTORICAL_RECORDS, record_count - 1
+
+
+async def assign_dataset(
+    session: AsyncSession,
+    *,
+    game: Game,
+    symbol: str,
+    dataset_id: uuid.UUID,
+    historical_record_count: int,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Assign a dataset to exactly one equity of the game and record provenance."""
+    if game.status not in ("DRAFT", "LOBBY") or game.trajectory_generated_at is not None:
+        raise MarketDataConfigurationError(
+            "Market-data mapping is locked once authoritative playback has started."
+        )
+    stock = (
+        await session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == symbol.strip().upper())
+        )
+    ).scalar_one_or_none()
+    if stock is None:
+        raise MarketDataConfigurationError("Selected equity does not exist in this game.")
+    dataset = (
+        await session.execute(select(MarketDataSet).where(MarketDataSet.id == dataset_id))
+    ).scalar_one_or_none()
+    if dataset is None:
+        raise MarketDataConfigurationError("Imported market dataset not found.")
+
+    record_count = await _dataset_row_count(session, dataset.id)
+    low, high = split_limits(record_count)
+    if not low <= historical_record_count <= high:
+        raise MarketDataConfigurationError(
+            f"Historical split must be between {low} and {high} source records "
+            f"so at least one row remains for live playback."
+        )
+
+    # One workbook can drive only one equity of a game, otherwise two instruments
+    # would share an identical trajectory.
+    other = (
+        await session.execute(
+            select(GameStockMarketData).where(
+                GameStockMarketData.game_id == game.id,
+                GameStockMarketData.dataset_id == dataset.id,
+                GameStockMarketData.stock_id != stock.id,
+            )
+        )
+    ).scalars().all()
+    for row in other:
+        await session.delete(row)
+
+    mapping = (
+        await session.execute(
+            select(GameStockMarketData).where(
+                GameStockMarketData.game_id == game.id,
+                GameStockMarketData.stock_id == stock.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if mapping is None:
+        mapping = GameStockMarketData(
+            game_id=game.id, stock_id=stock.id, dataset_id=dataset.id,
+            historical_record_count=historical_record_count,
+        )
+        session.add(mapping)
+    else:
+        mapping.dataset_id = dataset.id
+        mapping.historical_record_count = historical_record_count
+    mapping.assigned_at = now or datetime.now(timezone.utc)
+
+    # The instrument's opening price is the first source record's open, so the
+    # historical chart and the pre-game reference agree exactly.
+    first_row = (
+        await session.execute(
+            select(MarketDataRecord)
+            .where(MarketDataRecord.dataset_id == dataset.id)
+            .order_by(MarketDataRecord.sequence_no)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if first_row is not None:
+        stock.opening_price = to_dec(first_row.open_price)
+
+    # Any previously generated trajectory for this instrument becomes irrelevant:
+    # its plays from the workbook. Candles are rebuilt from source rows.
+    await session.execute(
+        delete(MarketTrajectoryPoint).where(
+            MarketTrajectoryPoint.game_id == game.id,
+            MarketTrajectoryPoint.stock_id == stock.id,
+        )
+    )
+    await session.execute(
+        delete(MarketCandle).where(
+            MarketCandle.game_id == game.id, MarketCandle.stock_id == stock.id
+        )
+    )
+    await session.flush()
+
+    return {
+        "game_id": str(game.id),
+        "symbol": stock.symbol,
+        "dataset_id": str(dataset.id),
+        "dataset_filename": dataset.source_filename,
+        "record_count": record_count,
+        "historical_record_count": historical_record_count,
+        "playback_records": record_count - historical_record_count,
+        "playback_duration_sec": (record_count - historical_record_count) * 10,
+        "bounds": {"min": low, "max": high},
+    }
+
+
+async def clear_dataset_assignment(
+    session: AsyncSession, *, game: Game, symbol: str | None = None
+) -> dict[str, Any]:
+    """Revoke one (or all) dataset mappings for a game in drafting."""
+    if game.status not in ("DRAFT", "LOBBY") or game.trajectory_generated_at is not None:
+        raise MarketDataConfigurationError(
+            "Market-data mapping is locked once authoritative playback has started."
+        )
+    stmt = select(GameStockMarketData).where(GameStockMarketData.game_id == game.id)
+    if symbol:
+        stock = (
+            await session.execute(
+                select(Stock).where(Stock.game_id == game.id, Stock.symbol == symbol.strip().upper())
+            )
+        ).scalar_one_or_none()
+        if stock is None:
+            raise MarketDataConfigurationError("Selected equity does not exist in this game.")
+        stmt = stmt.where(GameStockMarketData.stock_id == stock.id)
+    rows = (await session.execute(stmt)).scalars().all()
+    cleared: list[str] = []
+    stock_ids = [row.stock_id for row in rows]
+    sym_map = {}
+    if stock_ids:
+        sym_map = {
+            s.id: s.symbol
+            for s in (
+                await session.execute(select(Stock).where(Stock.id.in_(stock_ids)))
+            ).scalars().all()
+        }
+    for row in rows:
+        cleared.append(sym_map.get(row.stock_id, str(row.stock_id)))
+        await session.delete(row)
+    if stock_ids:
+        await session.execute(
+            delete(MarketCandle).where(
+                MarketCandle.game_id == game.id, MarketCandle.stock_id.in_(stock_ids)
+            )
+        )
+    await session.flush()
+    return {"game_id": str(game.id), "cleared_symbols": cleared}
+
+
+async def describe_assignment(session: AsyncSession, game: Game) -> dict[str, Any]:
+    """Current mapping plus dataset health, for the administrator console."""
+    rows = (
+        await session.execute(
+            select(GameStockMarketData, Stock.symbol, Stock.company_name, MarketDataSet)
+            .join(Stock, Stock.id == GameStockMarketData.stock_id)
+            .join(MarketDataSet, MarketDataSet.id == GameStockMarketData.dataset_id)
+            .where(GameStockMarketData.game_id == game.id)
+        )
+    ).all()
+    return {
+        "game_id": str(game.id),
+        "game_status": game.status,
+        "locked": game.status not in ("DRAFT", "LOBBY") or game.trajectory_generated_at is not None,
+        "mappings": [
+            {
+                "symbol": symbol,
+                "company_name": company_name,
+                "dataset_id": str(dataset.id),
+                "dataset_filename": dataset.source_filename,
+                "record_count": dataset.record_count,
+                "rejected_record_count": dataset.rejected_record_count,
+                "historical_record_count": mapping.historical_record_count,
+                "playback_records": dataset.record_count - mapping.historical_record_count,
+                "assigned_at": mapping.assigned_at.isoformat() if mapping.assigned_at else None,
+            }
+            for mapping, symbol, company_name, dataset in rows
+        ],
+    }
+
+
+__all__ = [
+    "DEFAULT_HISTORICAL_RECORDS",
+    "MarketDataConfigurationError",
+    "assign_dataset",
+    "clear_dataset_assignment",
+    "describe_assignment",
+    "split_limits",
+]
+
+
+async def instrument_uses_market_data(
+    session: AsyncSession, game_id: uuid.UUID, stock_id: uuid.UUID
+) -> bool:
+    """True when this instrument is driven by an imported OHLC dataset.
+
+    Used by the pricing engine to switch off the hidden scenario trajectory: in a
+    market-data game the workbook candles are the only tape, so the mark, the
+    quotes and the fills must all come from them.
+    """
+    return (
+        await session.execute(
+            select(GameStockMarketData.id)
+            .where(
+                GameStockMarketData.game_id == game_id,
+                GameStockMarketData.stock_id == stock_id,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none() is not None

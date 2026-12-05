@@ -74,7 +74,7 @@ export default function TradingTerminalPage() {
               <BottomBlotter />
             </div>
 
-            {/* Right Column (3 cols): L2 Peer-to-Peer Order Book + 4-Intent Order Entry Ticket */}
+            {/* Right Column (3 cols): L2 Order Book + 4-Intent Order Entry Ticket */}
             <div className="lg:col-span-3 space-y-2.5">
               <OrderBookLadder />
               <OrderTicket />

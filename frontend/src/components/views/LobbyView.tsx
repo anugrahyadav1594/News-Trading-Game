@@ -155,7 +155,7 @@ export function LobbyView() {
           </div>
           <ul className="text-xs text-slate-300 space-y-1.5 leading-relaxed">
             <li>
-              • <strong>Phase A (45m):</strong> Full peer-to-peer Market &amp; Limit orders, Short Selling,
+              • <strong>Phase A (45m):</strong> Full Market &amp; Limit orders, Short Selling,
               and live simulated Breaking News shocks.
             </li>
             <li>

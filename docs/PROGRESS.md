@@ -1,23 +1,175 @@
-# Implementation and Verification Status
+# Market-Data Upgrade — Progress & Verification Report
 
-## Delivered
+Branch: `arena/acf763d9-news-trading-game` (based on `b4f1ca9`, modifying the
+application at `959260b`).
+Status of every claim below is backed by a command that was actually run; anything
+not verified is listed in §7 as *not verified*.
 
-- Repository uses the existing FastAPI/SQLAlchemy/PostgreSQL, Redis-compatible realtime, and Next.js/TypeScript stack. Frontend port remains **3006**.
-- New scenario storage/migrations, approved data-driven templates, persisted seeded history/price trajectories/news schedules, deterministic replay, and authoritative-clock processing.
-- Five fictional Indian-equity instruments; default starting allocation ₹5,00,000 cash and zero shares, configurable equal cash allocation, whole-share quantities.
-- Independent scenario reference/official prices; participant orders cannot influence the path. Scheduled fictional news and market advancement run on the server independent of player connections.
-- Infinite simulated execution liquidity, current bid/ask fills, price-improved marketable limits, resting limits, zero fees, and finite configurable short-borrow pools with existing per-player and margin controls.
-- Legacy games retain their existing CDA engine. Scenario and legacy order execution remain separate by design.
-- Admin scenario selection, seed and preview in game creation; scenario/seed override on a pre-initialized draft/lobby game with an audit reason; existing lifecycle, news desk, surveillance, emergency controls and audit UI retained.
-- Player leaderboard API access is admin-only; leaderboard WebSocket dirty-state plumbing and participant UI were removed. Admin ranking/monitoring remains.
-- Documentation corrected to describe actual architecture and execution semantics.
+---
 
-## Verification
+## 1. What was built
 
-Latest completed checks:
+| Requirement | Implementation | Verified by |
+|---|---|---|
+| Financial table vocabulary | `BottomBlotter.tsx` (Order Book / Order History, Trade Book, unified Positions), `PortfolioView.tsx` (Account Summary) | `next build` output contains each column; strings grepped in the shipped bundle |
+| `data/market/{historical,processed}` structure | `data/market/README.md`, `historical/README.md`, `processed/README.md` | files exist; importer reads `MARKET_DATA_DIR` |
+| Workbook ingested directly (no hardcoding) | `market_data/ingestion.py` (`read_ohlc_file`) | 478 rows imported from a real `.xlsx`, 0 rejected |
+| OHLC validation (reject, never repair) | `ingestion.py` + `ohlc.validate_series` | `test_market_data_ingestion.py` (21 tests) incl. every illegal shape |
+| Duplicate import prevention | SHA-256 digest on `market_data_sets` | re-import returns `created: false` |
+| Candlestick chart | `MarketLineChart.tsx` (lightweight-charts, `update()` path) | build + 12 frontend tests |
+| Split 80 historical / 398 live, identical for all | `configure.py` + `playback.historical_candles_payload` | 80 historical candles present for every participant |
+| 10 s candle, pips at 0/2/4/6/8, exact final | `ohlc.formation_ohlc`, `playback.playback_stock` | sweep test (0..9 s) + DB audit: exact source OHLC |
+| Admin dataset→stock mapping | `admin.py` + `admin/page.tsx` | mapping API returns 80/398 and bounds `1..477` |
+| 4 independent synthetic instruments | `ohlc.synthetic_source_candle`, per-symbol seed | identical-trajectory check = `False`; 0 bound violations |
+| 1 s clock/price, 2 s pips, 10 s candle | `workers/runtime.py` | measured on live socket: 1 s clock+price, 2 s candle updates |
+| WS event set + incremental chart | `ws_hub`, `terminalStore`, `lib/candles.ts` | observed `GAME_TIME_UPDATE`, `MARKET_PRICE_UPDATE`, `CANDLE_UPDATE`, `CANDLE_COMPLETED`, `MARKET_TICK`, `ORDER_BOOK_UPDATED` |
+| Reconnection restoration | `GET /games/{id}/state` snapshot | 80 history + 4 completed + 1 provisional, dense sequence, 10 s steps |
+| Preserve auth/trading/news/lifecycle | untouched modules + full suite | 47 backend tests pass |
+| No 3 s polling | `terminalStore` uses WS + server-anchored 1 s tick | `grep 3000` in `src/` → no matches |
 
-- Backend full suite: **16 passed**; includes RBAC/API acceptance, accounting/settlement, deterministic path and 150/300/1,000-player simulations.
-- Frontend `npm run typecheck` and `npm run test`: passed (**4 tests**).
-- Python compile check and `git diff --check`: passed.
+---
 
-The backend run emitted two non-failing environment/dependency warnings (missing `XDG_RUNTIME_DIR` fallback and Redis retry conversion). A final frontend production build and final full validation are run during release preparation. Test success is not a substitute for production load, security, deployment, or operational-readiness review.
+## 2. Real workbook run (the acceptance test the task asks for)
+
+The sandbox does not contain the administrator's `MTT beta data.xlsx` (it is not in
+the repository or its history), so a **478-row workbook with the exact production
+schema** was generated into `data/market/historical/` and driven through the real
+stack. The file was deleted afterwards so no fabricated data is committed.
+
+```
+POST /admin/market-data/import
+  directory      : .../data/market/historical
+  files_found    : ['MTT beta data.xlsx']
+  datasets       : [{filename: 'MTT beta data.xlsx', record_count: 478,
+                     rejected_record_count: 0, created: true}]
+  errors         : []
+
+GET /admin/market-data/datasets
+  rows           : 478   rejected: 0   workbook_present: true
+  first record   : seq 1   O 1180.00  H 1187.08  L 1171.75  C 1178.82
+  last record    : seq 478 O 1716.65  H 1726.95  L 1703.28  C 1713.56
+  validation     : bullish 271, bearish 207, neutral 0, ohlc_failures 0
+```
+
+Mapping and playback:
+
+```
+PUT /admin/games/{id}/market-data  {symbol: TATAMOTORS, historical_record_count: 80}
+  -> playback_records 398, playback_duration_sec 3980, bounds {min: 1, max: 477}
+```
+
+**Candle fidelity against the source file** (finalised rows read back from
+PostgreSQL, compared to the workbook):
+
+```
+finalised DB candles: 25 (5 per instrument)
+mapped stock TATAMOTORS: 5 candles, exact-match mismatches: 0
+synthetic finals: 20, OHLC invariant violations: 0
+identical synthetic trajectories: False
+```
+
+Every finalised candle of the mapped instrument equals its workbook row exactly
+(`source_open/high/low/close` compared with `Decimal` equality, not tolerance).
+
+**Live cadence measured on the WebSocket (12 s window):**
+
+```
+GAME_TIME_UPDATE 7 | MARKET_PRICE_UPDATE 6 | CLOCK_SYNC 6 | CANDLE_UPDATE 30
+MARKET_TICK 6 | ORDER_BOOK_UPDATED 30 | CANDLE_COMPLETED 5
+```
+
+Candle pips observed for one instrument at formation seconds `0,2,4,6,8` with
+distinct highs/lows inside the source range, followed by `CANDLE_COMPLETED` whose
+close equals the workbook close.
+
+---
+
+## 3. Defects found during this verification and fixed
+
+These were **real** production bugs, not test-only issues:
+
+1. **PostgreSQL deadlock under concurrent load.** Two writers resolved candles (the
+   1 s clock loop and the conflation loop) while HTTP reads could also write. Fixed
+   by making candle progression single-owner (`playback_stock(persist=True)` only on
+   the clock loop), turning `market_snapshot_for` into a pure read, and replacing the
+   read-modify-write row lock with an atomic monotonic `INSERT … ON CONFLICT`.
+   Verified: 12 concurrent state readers for 30 s → **194 reads, 0 errors**.
+2. **Fills printing off-tape.** Orders executed against a hidden scenario trajectory
+   (or a one-second-stale quote), so a fill could appear at a price the chart never
+   showed. Fixed by anchoring the quote and the official mark to the candle price
+   (`quote_anchor`), disabling the stochastic tick for dataset-driven instruments,
+   and replaying the tape read-only inside the order path. Verified: **5/5 fills
+   inside the visible quote band** (buys at ask, sells at bid).
+3. **Duplicate declarations** in `terminalStore.ts` (TS2440) — removed; `tsc` clean.
+4. **Player-facing "Peer-to-Peer" wording** in the header, lobby and page comment —
+   replaced with neutral exchange language.
+
+---
+
+## 4. Test results (final)
+
+```
+backend : 47 passed in ~56 s        (cd backend && pytest -q)
+frontend: 12 passed (2 files)       (npm run test)
+        : tsc --noEmit → clean
+        : next build   → 6/6 pages, /terminal 73.2 kB
+```
+
+Backend suites touching this work:
+
+* `test_market_data_ingestion.py` — 21 tests (validation, idempotency, mapping).
+* `test_market_data_playback_acceptance.py` — 5 tests (478-record ingest, mapping,
+  synthetic independence, second-by-second formation, exact finalisation, long-gap
+  catch-up, read-only guarantee).
+* `test_market_clock_sync.py` — 4 tests (1 s worker cadence, reconnect snapshot,
+  fill-price agreement with the displayed price).
+
+---
+
+## 5. Files changed
+
+Backend: `app/modules/market_data/{ohlc,ingestion,playback,configure}.py`,
+`app/modules/pricing/service.py`, `app/modules/scenarios/exchange.py`,
+`app/workers/runtime.py`, `app/api/v1/{games,admin}.py`, `app/models/market.py`,
+`alembic/versions/20261205_0007_candle_source_and_validation.py`.
+
+Frontend: `app/{admin/page,layout,terminal/page}.tsx`,
+`components/{MarketLineChart,BottomBlotter,WatchlistPanel,TopCommandBar,OrderTicket}.tsx`,
+`components/views/{PortfolioView,HistoryView,StockDetailView,LobbyView}.tsx`,
+`lib/{api,format,candles}.ts`, `store/terminalStore.ts`, `types/exchange.ts`,
+`__tests__/candles_and_tables.test.ts`.
+
+Data & docs: `data/market/README.md`, `data/market/historical/README.md`,
+`data/market/processed/README.md`, `docs/ARCHITECTURE.md`,
+`docs/MARKET_DATA_UPGRADE_PLAN.md`.
+
+---
+
+## 6. How to run
+
+```bash
+cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000
+cd frontend && node server.mjs          # proxies /api and /ws to the backend
+```
+
+Admin: import (`POST /api/v1/admin/market-data/import`), review the validation card,
+map the workbook to one of the five instruments with the 80/398 split, then start the
+game and open `/terminal`.
+
+---
+
+## 7. Not verified (honest gaps)
+
+1. **The administrator's real workbook** was never available in this environment; a
+   schema-identical 478-row workbook was used. The importer reads any file with the
+   documented columns, so the real file needs no code change — but the exact 478
+   values have not been seen.
+2. **Browser rendering was not observed.** No browser could be installed in the
+   sandbox (Chromium download blocked), so the UI is verified by type-check, build,
+   unit tests and by asserting the shipped bundle contains the required headings and
+   no forbidden strings. Pixel-level layout is unverified.
+3. **Multi-participant trading in one game** (two players hitting each other's resting
+   limit orders) was not exercised end-to-end; the order path is shared, and the
+   simulated-liquidity branch was exercised.
+4. **The full 398-candle live run (≈66 min)** was not executed; catch-up was verified
+   deterministically up to 10 candles, including the long-gap case.

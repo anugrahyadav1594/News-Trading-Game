@@ -12,7 +12,13 @@ from app.models.game import Game
 from app.models.market import MarketReferencePrice
 from app.models.stock import Stock
 from app.modules.matching.service import get_order_book_depth
-from app.modules.market_data.playback import market_elapsed_seconds, playback_market_second
+from app.modules.market_data.playback import (
+    CANDLE_INTERVAL_SEC,
+    CANDLE_UPDATE_SEC,
+    candle_index_for,
+    market_elapsed_seconds,
+    playback_stock,
+)
 from app.modules.pricing.service import apply_stochastic_market_tick, recompute_stock_market_metrics
 from app.modules.scenarios.exchange import process_scenario_open_orders
 from app.modules.realtime.hub import ws_hub
@@ -68,6 +74,7 @@ class BackgroundEngineLoops:
                 for gid in active_games:
                     changed_market_symbols: list[str] = []
                     scenario_fills = []
+                    market_sec_now = 0
                     candle_updates: list[tuple[str, dict]] = []
                     completed_candles: list[tuple[str, dict]] = []
                     market_snapshot: list[dict] = []
@@ -96,9 +103,7 @@ class BackgroundEngineLoops:
                                     simulated = await apply_stochastic_market_tick(
                                         session, game=game, stock=st, ref_row=ref, now=now
                                     )
-                                    if simulated:
-                                        changed_market_symbols.append(st.symbol)
-                                    else:
+                                    if not simulated:
                                         await recompute_stock_market_metrics(
                                             session, game=game, stock=st, ref_row=ref, now=now
                                         )
@@ -109,18 +114,52 @@ class BackgroundEngineLoops:
                                         if fills:
                                             scenario_fills.extend((st.symbol, fill) for fill in fills)
                                             changed_market_symbols.append(st.symbol)
+
+                                    # Authoritative 10-second candle playback. The workbook
+                                    # (or the seeded scenario bar) is the source OHLC; the
+                                    # provisional candle is recomputed from the same clock
+                                    # on every tick, so a restart cannot skip a candle.
                                     market_sec = market_elapsed_seconds(game, now)
-                                    candle_state = await playback_market_second(
-                                        session, game=game, stock=st, elapsed_sec=market_sec, now=now
+                                    candle_state = await playback_stock(
+                                        session,
+                                        game=game,
+                                        stock=st,
+                                        elapsed_sec=market_sec,
+                                        now=now,
+                                        reference_row=ref,
                                     )
-                                    completed_candles.extend((st.symbol, candle) for candle in candle_state["completed"])
-                                    if market_sec % 2 == 0:
-                                        candle_updates.append((st.symbol, candle_state["current"]))
+                                    # The official mark and the executable quotes are anchored
+                                    # to the candle price on the chart, so the valuation, the
+                                    # order book and any fill agree with what is displayed.
+                                    ref.official_mtm_price = candle_state.market_price
+                                    if candle_state.last_traded_price is not None:
+                                        ref.last_traded_price = candle_state.last_traded_price
+                                    ref.has_trades = candle_state.has_trades
+                                    # Published quotes must sit on the candle the player
+                                    # is watching, in every game shape (scenario or
+                                    # imported-dataset), so a fill can never print at a
+                                    # price that is absent from the chart.
+                                    await recompute_stock_market_metrics(
+                                        session, game=game, stock=st, ref_row=ref,
+                                        now=now, quote_anchor=candle_state.market_price,
+                                    )
+                                    completed_candles.extend(
+                                        (st.symbol, candle) for candle in candle_state.completed
+                                    )
+                                    # Published every tick (1s) so the chart, the quote and
+                                    # the price strip advance from the same clock reading.
+                                    # The 2-second *pip* schedule is carried by
+                                    # `formation_elapsed_sec` on the payload itself.
+                                    candle_updates.append((st.symbol, candle_state.current))
+                                for st in stocks:
+                                    if st.symbol not in changed_market_symbols:
+                                        changed_market_symbols.append(st.symbol)
                                 margin_events = await evaluate_and_enforce_margins(session, gid, now=now)
                             else:
                                 margin_events = []
 
                             clock = compute_clock_state(game, now)
+                            market_sec_now = market_elapsed_seconds(game, now)
                             market_snapshot = await build_stocks_watchlist(session, gid)
 
                     for symbol in changed_market_symbols:
@@ -132,7 +171,7 @@ class BackgroundEngineLoops:
                             "price": str(fill.price), "quantity": fill.quantity,
                             "notional_value": str(fill.notional_value),
                             "aggressor_side": fill.aggressor_side,
-                            "counterparty_code": "SIMULATED-LIQUIDITY",
+                            "liquidity_source": "SIMULATED",
                             "executed_at": fill.executed_at.isoformat(),
                         }
                         await ws_hub.broadcast_public(
@@ -163,7 +202,13 @@ class BackgroundEngineLoops:
                         payload=clock_payload)
                     await ws_hub.broadcast_public(game_id=gid, channel="public:market",
                         event="MARKET_PRICE_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,
-                        payload={"server_time": now.isoformat(), "stocks": market_snapshot})
+                        payload={
+                            "server_time": now.isoformat(),
+                            "market_elapsed_sec": market_sec_now,
+                            "candle_interval_sec": CANDLE_INTERVAL_SEC,
+                            "candle_update_sec": CANDLE_UPDATE_SEC,
+                            "stocks": market_snapshot,
+                        })
                     for symbol, candle in candle_updates:
                         await ws_hub.broadcast_public(game_id=gid, channel=f"public:candles:{symbol}",
                             event="CANDLE_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,

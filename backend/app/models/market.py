@@ -93,6 +93,14 @@ class MarketDataSet(Base):
     sequence_column: Mapped[str] = mapped_column(String(64), nullable=False)
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
+    # Import audit: rows that were rejected are counted and explained, never repaired.
+    valid_record_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    rejected_record_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    validation_summary: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default="{}"
+    )
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
 
 class MarketDataRecord(Base):
     """Exact OHLC source row with original sequence label and raw values for auditing."""
@@ -124,6 +132,7 @@ class GameStockMarketData(Base):
     dataset_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("market_data_sets.id"), nullable=False)
     historical_record_count: Mapped[int] = mapped_column(Integer, nullable=False, default=80)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    assigned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class MarketCandle(Base):
@@ -147,4 +156,12 @@ class MarketCandle(Base):
     is_final: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     source_sequence_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Immutable source OHLC. Provisional formation never overwrites these, so a
+    # candle can always be audited against its Excel row or seeded scenario bar.
+    source_open: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    source_high: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    source_low: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    source_close: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    source_volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)

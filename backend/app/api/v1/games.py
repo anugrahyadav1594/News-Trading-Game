@@ -7,7 +7,7 @@ from sqlalchemy import asc, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_active_participant_seat, get_current_user, require_admin
-from app.core.decimal_utils import HUNDRED, ZERO, to_dec
+from app.core.decimal_utils import HUNDRED, ZERO, round_to_tick, to_dec
 from app.core.exceptions import ResourceNotFoundError
 from app.core.redis_bus import redis_bus
 from app.db.session import atomic_tx, get_db_session
@@ -29,7 +29,11 @@ from app.models.stock import CompanyProfile, Stock
 from app.models.user import User
 from app.modules.accounting.service import compute_participant_valuation
 from app.modules.matching.service import get_order_book_depth, serialize_order
-from app.modules.market_data.playback import get_market_candle_series, market_elapsed_seconds
+from app.modules.market_data.playback import (
+    get_market_candle_series,
+    market_elapsed_seconds,
+    market_snapshot_for,
+)
 from app.modules.settlement.service import build_and_persist_leaderboard
 from app.modules.shorting.service import compute_short_position_metrics
 from app.modules.tournament.service import (
@@ -76,7 +80,15 @@ def _serialize_game_summary(game: Game, participant_count: int, joined: bool = F
     }
 
 
-async def build_stocks_watchlist(session: AsyncSession, game_id: uuid.UUID) -> list[dict[str, Any]]:
+async def build_stocks_watchlist(
+    session: AsyncSession, game_id: uuid.UUID, *, now: datetime | None = None
+) -> list[dict[str, Any]]:
+    game = (
+        await session.execute(select(Game).where(Game.id == game_id))
+    ).scalar_one_or_none()
+    if game is None:
+        return []
+    now = now or datetime.now(timezone.utc)
     rows = (
         await session.execute(
             select(Stock, MarketReferencePrice, BorrowingPoolInventory, CompanyProfile)
@@ -94,18 +106,43 @@ async def build_stocks_watchlist(session: AsyncSession, game_id: uuid.UUID) -> l
         )
     ).all()
 
+    started_for_candles = game.trading_started_at is not None and game.status in (
+        GameStatus.MAIN_TRADING.value,
+        GameStatus.PAUSED.value,
+        GameStatus.SHORT_SETTLEMENT.value,
+    )
     out: list[dict[str, Any]] = []
     for st, ref, pool, prof in rows:
         open_px = to_dec(st.opening_price)
-        ltp = to_dec(ref.last_traded_price)
+        # The official mark is the candle price published by the market-data engine
+        # once per second by the worker; the read path never rewrites it.
         mtm = to_dec(ref.official_mtm_price)
-        chg = to_dec(mtm - open_px)
+        # The traded price shown to players is the authoritative market mark
+        # (candle close / live formation price). The last traded price is a
+        # separate field and is only present after a real execution.
+        market_px = mtm
+        chg = to_dec(market_px - open_px)
         chg_pct = to_dec((chg / open_px) * HUNDRED) if open_px > ZERO else ZERO
-        spread = (
-            to_dec(ref.best_ask - ref.best_bid)
-            if (ref.best_bid is not None and ref.best_ask is not None)
-            else None
+        candle_state = await market_snapshot_for(
+            session,
+            game=game,
+            stock=st,
+            now=now,
+            reference_row=ref,
+            persist_progress=started_for_candles,
         )
+        # Publish the executable quote pair for exactly the price being displayed.
+        # The worker settles the stored book once per second; deriving the displayed
+        # pair from the same candle price removes any visible lag between the chart,
+        # the price strip and the order book.
+        shown_px = to_dec(candle_state["market_price"])
+        spread_bps = Decimal("12")
+        half_spread = shown_px * spread_bps / Decimal("20000")
+        shown_bid = round_to_tick(max(to_dec(st.tick_size), shown_px - half_spread), st.tick_size)
+        shown_ask = round_to_tick(shown_px + half_spread, st.tick_size)
+        if shown_ask <= shown_bid:
+            shown_ask = shown_bid + to_dec(st.tick_size)
+        spread = to_dec(shown_ask - shown_bid)
         out.append(
             {
                 "stock_id": str(st.id),
@@ -116,10 +153,20 @@ async def build_stocks_watchlist(session: AsyncSession, game_id: uuid.UUID) -> l
                 "opening_price": str(open_px),
                 "initial_allocation_shares": st.initial_allocation_shares,
                 "fundamental_ref_price": str(to_dec(ref.fundamental_ref_price)),
-                "last_traded_price": str(ltp),
+                "market_price": str(candle_state["market_price"]),
+                "candle_open": str(candle_state["candle_open"]),
+                "last_price": str(candle_state["market_price"]),
+                "candle_sequence_no": candle_state["sequence_no"],
+                "candle_formation_sec": candle_state["formation_elapsed_sec"],
+                "historical_record_count": candle_state["historical_record_count"],
+                "candle_interval_sec": candle_state["candle_interval_sec"],
+                "market_elapsed_sec": candle_state["market_elapsed_sec"],
+                "last_traded_price": (
+                    str(to_dec(ref.last_traded_price)) if ref.has_trades else None
+                ),
                 "has_trades": ref.has_trades,
-                "best_bid": str(to_dec(ref.best_bid)) if ref.best_bid is not None else None,
-                "best_ask": str(to_dec(ref.best_ask)) if ref.best_ask is not None else None,
+                "best_bid": str(shown_bid),
+                "best_ask": str(shown_ask),
                 "spread": str(spread) if spread is not None else None,
                 "official_mtm_price": str(mtm),
                 "final_settlement_price": (
@@ -300,6 +347,7 @@ async def api_stock_detail(
         raise ResourceNotFoundError(f"Stock '{sym}' not found.")
 
     st, prof, ref, pool = row
+    now = datetime.now(timezone.utc)
     game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one()
     book = await get_order_book_depth(session, game_id=game_id, stock_id=st.id, levels=20)
 
@@ -384,6 +432,11 @@ async def api_stock_detail(
             ).scalar_one()
             total_l = holding.available_shares + holding.reserved_shares
             mtm = to_dec(ref.official_mtm_price)
+            if game.status in (GameStatus.MAIN_TRADING.value, GameStatus.SHORT_SETTLEMENT.value):
+                snapshot = await market_snapshot_for(
+                    session, game=game, stock=st, now=now, reference_row=ref
+                )
+                mtm = to_dec(snapshot["market_price"])
             player_position = {
                 "long_available_shares": holding.available_shares,
                 "long_reserved_shares": holding.reserved_shares,
@@ -395,7 +448,7 @@ async def api_stock_detail(
                 "short": compute_short_position_metrics(sp, mtm, game.maintenance_margin_ratio),
             }
 
-    watchlist = await build_stocks_watchlist(session, game_id)
+    watchlist = await build_stocks_watchlist(session, game_id, now=now)
     quote = next(x for x in watchlist if x["symbol"] == sym)
 
     return {
@@ -628,7 +681,7 @@ async def api_full_resync_state(
         ).scalar_one()
     )
     now = datetime.now(timezone.utc)
-    stocks = await build_stocks_watchlist(session, game_id)
+    stocks = await build_stocks_watchlist(session, game_id, now=now)
     stock_rows = (await session.execute(select(Stock).where(Stock.game_id == game_id).order_by(Stock.symbol))).scalars().all()
     market_candles = {stock.symbol: await get_market_candle_series(
         session, game=game, stock=stock, now=now, limit=2000
@@ -674,6 +727,8 @@ async def api_full_resync_state(
         "game": _serialize_game_summary(game, cnt, gp is not None and gp.allocation_initialized),
         "server_time": now.isoformat(),
         "market_elapsed_sec": market_elapsed_seconds(game, now),
+        "candle_interval_sec": 10,
+        "candle_update_sec": 2,
         "market_candles": market_candles,
         "stocks": stocks,
         "portfolio": portfolio_snapshot,

@@ -83,8 +83,18 @@ export interface StockMarketItem {
   shortable: boolean;
   short_position_limit: number;
   exposure_profile?: Record<string, number>;
+  /** Last traded price — present only after a real execution. */
   last_traded_price: string | null;
   has_trades?: boolean;
+  /** Live market price (candle formation price / last completed candle close). */
+  market_price?: string;
+  /** Opening price of the candle currently on the tape. */
+  candle_open?: string;
+  candle_sequence_no?: number;
+  candle_formation_sec?: number;
+  historical_record_count?: number;
+  candle_interval_sec?: number;
+  market_elapsed_sec?: number;
   fundamental_ref_price: string;
   official_mtm_price: string;
   best_bid: string | null;
@@ -118,21 +128,34 @@ export interface OrderBookDepth {
   liquidity_mode?: string;
 }
 
+/** Chart window selectors. `candles` shows the full 10-second candle series. */
+export type CandleWindow = "candles" | "1m" | "5m" | "session";
+
 export interface CandleBar {
   time: number;
-  bucket_start: string;
+  bucket_start: string | null;
   open: number;
   high: number;
   low: number;
   close: number;
   volume: number;
+  /** 1-based chart record ordinal; unique across history and live playback. */
+  sequence_no?: number;
+  /** Live candle index (0 = first live candle after the historical block). */
+  candle_index?: number;
+  historical_record_count?: number;
+  direction?: "BULLISH" | "BEARISH" | "NEUTRAL";
+  formation_pct?: number;
+  source_label?: string | null;
+  source_final_ohlc?: { open: number; high: number; low: number; close: number } | null;
+  market_price?: number;
+  source_volume?: number | null;
   ref_price?: number;
   mtm_price?: number;
   is_pre_session?: boolean;
   is_final?: boolean;
   is_synthetic?: boolean;
   source_sequence_no?: number | null;
-  sequence_no?: number;
   formation_elapsed_sec?: number;
   event_markers?: Array<{ event_id: string; time: number; headline: string; news_type: string; symbol: string }>;
 }
@@ -140,6 +163,7 @@ export interface CandleBar {
 export interface LongHoldingItem {
   stock_id: string;
   symbol: string;
+  company_name?: string;
   available_quantity: number;
   reserved_sell_quantity: number;
   total_quantity: number;
@@ -154,6 +178,7 @@ export interface LongHoldingItem {
 export interface ShortPositionItem {
   stock_id: string;
   symbol: string;
+  company_name?: string;
   borrowed_quantity: number;
   reserved_cover_quantity: number;
   avg_short_price: string;
@@ -182,6 +207,7 @@ export interface PortfolioValuation {
   unrealized_short_pnl: string;
   long_market_value: string;
   short_buyback_liability: string;
+  short_liability?: string;
   net_worth: string;
   starting_net_worth: string;
   total_return_pct: string;
@@ -346,4 +372,78 @@ export interface AuditEntry {
   entry_hash: string;
   prev_hash: string | null;
   created_at: string;
+}
+
+/** Live wall-clock view of the authoritative game clock. */
+export interface ServerAnchoredClock {
+  /** Server ISO timestamp the countdown is anchored to. */
+  server_time: string;
+  /** Authoritative remaining seconds for the active phase. */
+  remaining_phase_sec: number;
+  status: GameStatus;
+}
+
+/** Result of the administrator market-data import scan. */
+export interface MarketDataImportResult {
+  directory: string;
+  files_found: string[];
+  files_missing: string[];
+  datasets: Array<Record<string, unknown>>;
+  errors: Array<Record<string, unknown>>;
+}
+
+/** Imported OHLC dataset with its validation audit summary. */
+export interface MarketDataSetSummary {
+  id: string;
+  filename: string;
+  format: string;
+  record_count: number;
+  valid_record_count: number;
+  rejected_record_count: number;
+  sha256: string;
+  imported_at: string;
+  last_seen_at: string | null;
+  validation: Record<string, unknown>;
+  first_record: { sequence_no: number; sequence_label: string; open: string; high: string; low: string; close: string } | null;
+  last_record: { sequence_no: number; sequence_label: string; open: string; high: string; low: string; close: string } | null;
+}
+
+/** Current dataset-to-equity assignment for one tournament game. */
+export interface MarketDataAssignment {
+  game_id: string;
+  game_status: string;
+  locked: boolean;
+  mappings: Array<{
+    symbol: string;
+    company_name: string;
+    dataset_id: string;
+    dataset_filename: string;
+    record_count: number;
+    rejected_record_count: number;
+    historical_record_count: number;
+    playback_records: number;
+    assigned_at: string | null;
+  }>;
+}
+
+/** Dataset listing envelope returned by the administrator market-data endpoint. */
+export interface MarketDatasetListing {
+  directory: string;
+  files_on_disk: string[];
+  workbook_present: boolean;
+  datasets: MarketDataSetSummary[];
+}
+
+/** Complete authoritative state used to resume after a refresh/reconnect. */
+export interface MarketReconnectState {
+  server_time: string;
+  market_elapsed_sec: number;
+  candle_interval_sec: number;
+  candle_update_sec: number;
+  stocks: StockMarketItem[];
+  candlesBySymbol: Record<string, CandleBar[]>;
+  open_orders: OrderRecord[];
+  portfolio: Record<string, unknown> | null;
+  news: ReleasedNewsItem[];
+  game: Record<string, unknown> | null;
 }

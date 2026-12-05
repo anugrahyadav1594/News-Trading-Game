@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "NEWS TRADING — MTT | Mumbai Trading Tournament (Quantrelic Analytics)",
   description:
-    "Peer-to-peer continuous double auction stock-market simulation platform for Round 1 of the Mumbai Trading Tournament.",
+    "Simulated equity trading terminal with 10-second OHLC candlestick playback, order book, positions and account summary for the Mumbai Trading Tournament.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

@@ -15,13 +15,18 @@ export function WatchlistPanel() {
         <span className="text-xs font-bold uppercase tracking-wider text-white">
           MTT Market Watch (5)
         </span>
-        <span className="text-[10px] font-mono text-terminal-muted">LIVE SIM REFS</span>
+        <span className="text-[10px] font-mono text-terminal-muted">10s OHLC · LIVE</span>
       </div>
 
       <div className="divide-y divide-terminal-border/60">
         {stocks.map((st) => {
           const active = st.symbol === selectedSymbol;
           const chg = toNum(st.change_pct_from_open, 0);
+          // Market price is the candle price on the tape. LTP is a separate,
+          // real-execution-only value and is labelled explicitly.
+          const marketPrice = st.market_price ?? st.official_mtm_price;
+          const ltp = st.has_trades ? st.last_traded_price : null;
+          const forming = Number(st.candle_formation_sec ?? 0);
           return (
             <button
               key={st.symbol}
@@ -40,17 +45,17 @@ export function WatchlistPanel() {
                 </div>
                 <div className="text-[10px] font-mono text-terminal-muted mt-0.5">
                   BID {st.best_bid ? Number(st.best_bid).toFixed(2) : "—"} × ASK{" "}
-                  {st.best_ask ? Number(st.best_ask).toFixed(2) : "—"}
+                  {st.best_ask ? Number(st.best_ask).toFixed(2) : "—"} · {forming}/10s
                 </div>
               </div>
 
               <div className="text-right font-mono shrink-0">
                 <div className="text-xs font-bold text-white tabular-nums">
-                  {formatPrice(st.last_traded_price || st.official_mtm_price)}
+                  {formatPrice(marketPrice)}
                 </div>
                 <div className="flex items-center justify-end gap-1.5 text-[10px] mt-0.5 tabular-nums">
-                  <span className="text-terminal-orange" title="Fundamental Reference Price">
-                    Ref {Number(st.fundamental_ref_price).toFixed(1)}
+                  <span className={ltp ? "text-slate-300" : "text-terminal-muted"} title="Last traded price (real executions only)">
+                    LTP {ltp ? Number(ltp).toFixed(2) : "—"}
                   </span>
                   <span
                     className={`font-semibold ${

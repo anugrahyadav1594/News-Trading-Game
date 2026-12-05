@@ -6,6 +6,11 @@ import type {
   ClockInfo,
   GameStatus,
   GameSummary,
+  MarketDataAssignment,
+  MarketDatasetListing,
+  MarketDataSetSummary,
+  MarketDataImportResult,
+  MarketReconnectState,
   OrderBookDepth,
   OrderIntent,
   OrderPriceType,
@@ -134,7 +139,9 @@ export function normalizeStock(
   exposureOverride?: Record<string, number>
 ): StockMarketItem {
   const pool = (st.borrowing_pool as Record<string, unknown> | undefined) || {};
-  const hasTrades = Boolean(st.has_trades ?? st.last_traded_price != null);
+  // LTP is only a traded price: an untraded instrument must never borrow a
+  // reference/mark value and present it as a transaction.
+  const hasTrades = Boolean(st.has_trades);
   return {
     stock_id: String(st.stock_id ?? ""),
     symbol: String(st.symbol ?? ""),
@@ -146,7 +153,15 @@ export function normalizeStock(
     shortable: Boolean(st.trading_enabled ?? true),
     short_position_limit: Number(st.short_limit_per_player ?? 500),
     exposure_profile: exposureOverride,
-    last_traded_price: hasTrades ? String(st.last_traded_price) : null,
+    last_traded_price: hasTrades && st.last_traded_price != null ? String(st.last_traded_price) : null,
+    market_price: String(st.market_price ?? st.official_mtm_price ?? "1000.0000"),
+    candle_open: st.candle_open != null ? String(st.candle_open) : undefined,
+    candle_sequence_no: st.candle_sequence_no != null ? Number(st.candle_sequence_no) : undefined,
+    candle_formation_sec: st.candle_formation_sec != null ? Number(st.candle_formation_sec) : undefined,
+    historical_record_count:
+      st.historical_record_count != null ? Number(st.historical_record_count) : undefined,
+    candle_interval_sec: st.candle_interval_sec != null ? Number(st.candle_interval_sec) : undefined,
+    market_elapsed_sec: st.market_elapsed_sec != null ? Number(st.market_elapsed_sec) : undefined,
     fundamental_ref_price: String(st.fundamental_ref_price ?? "1000.0000"),
     official_mtm_price: String(st.official_mtm_price ?? "1000.0000"),
     best_bid: st.best_bid != null ? String(st.best_bid) : null,
@@ -223,6 +238,42 @@ function normalizeOrder(o: Record<string, unknown>): OrderRecord {
     submitted_at: String(o.created_at ?? new Date().toISOString()),
     updated_at: String(o.updated_at ?? new Date().toISOString()),
   };
+}
+
+function normalizeCandles(raw: unknown): CandleBar[] {
+  if (!Array.isArray(raw)) return [];
+  const byTime = new Map<number, CandleBar>();
+  for (const item of raw as Array<Record<string, unknown>>) {
+    const time = Number(item.time);
+    if (!Number.isFinite(time)) continue;
+    byTime.set(time, {
+      time,
+      bucket_start: item.bucket_start == null ? null : String(item.bucket_start),
+      open: Number(item.open),
+      high: Number(item.high),
+      low: Number(item.low),
+      close: Number(item.close),
+      volume: Number(item.volume ?? 0),
+      sequence_no: item.sequence_no != null ? Number(item.sequence_no) : undefined,
+      candle_index: item.candle_index != null ? Number(item.candle_index) : undefined,
+      historical_record_count:
+        item.historical_record_count != null ? Number(item.historical_record_count) : undefined,
+      direction: item.direction as CandleBar["direction"],
+      formation_pct: item.formation_pct != null ? Number(item.formation_pct) : undefined,
+      source_label: item.source_label == null ? null : String(item.source_label),
+      source_final_ohlc:
+        (item.source_final_ohlc as CandleBar["source_final_ohlc"]) ?? null,
+      market_price: item.market_price != null ? Number(item.market_price) : undefined,
+      source_volume: item.source_volume != null ? Number(item.source_volume) : null,
+      is_pre_session: Boolean(item.is_pre_session),
+      is_final: Boolean(item.is_final),
+      is_synthetic: Boolean(item.is_synthetic),
+      formation_elapsed_sec:
+        item.formation_elapsed_sec != null ? Number(item.formation_elapsed_sec) : undefined,
+      event_markers: (item.event_markers as CandleBar["event_markers"]) || [],
+    });
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
 }
 
 export const exchangeApi = {
@@ -373,11 +424,42 @@ export const exchangeApi = {
     return book;
   },
 
-  getCandles: async (gameId: string, symbol: string, window: "1m" | "5m" | "session" = "session") => {
-    const arr = await request<CandleBar[]>(
-      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=10&window=${window}&limit=2000`
+  getCandles: async (
+    gameId: string,
+    symbol: string,
+    window: "candles" | "1m" | "5m" | "session" = "session"
+  ) => {
+    const requested = window === "candles" ? "session" : window;
+    const arr = await request<unknown>(
+      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=10&window=${requested}&limit=2000`
     );
-    return { symbol, window, candles: arr };
+    return { symbol, window, candles: normalizeCandles(arr) };
+  },
+
+  getFullState: async (gameId: string): Promise<MarketReconnectState> => {
+    const raw = await request<Record<string, unknown>>(`/api/v1/games/${gameId}/state`);
+    const stocksRaw = Array.isArray(raw.stocks) ? raw.stocks : [];
+    const candleMap = (raw.market_candles as Record<string, unknown> | undefined) || {};
+    const candlesBySymbol: Record<string, CandleBar[]> = {};
+    for (const [symbol, series] of Object.entries(candleMap)) {
+      candlesBySymbol[symbol] = normalizeCandles(series);
+    }
+    return {
+      server_time: String(raw.server_time ?? new Date().toISOString()),
+      market_elapsed_sec: Number(raw.market_elapsed_sec ?? 0),
+      candle_interval_sec: Number(raw.candle_interval_sec ?? 10),
+      candle_update_sec: Number(raw.candle_update_sec ?? 2),
+      stocks: stocksRaw.map((item) => normalizeStock(item as Record<string, unknown>)),
+      candlesBySymbol,
+      open_orders: Array.isArray(raw.open_orders)
+        ? (raw.open_orders as Array<Record<string, unknown>>).map(normalizeOrder)
+        : [],
+      portfolio: (raw.portfolio as Record<string, unknown>) || null,
+      news: Array.isArray(raw.news)
+        ? (raw.news as Array<Record<string, unknown>>).map(normalizeNewsItem)
+        : [],
+      game: (raw.game as Record<string, unknown>) || null,
+    };
   },
 
   getNewsFeed: async (gameId: string) => {
@@ -529,15 +611,56 @@ export const exchangeApi = {
   adminListScenarios: async (): Promise<Array<Record<string, unknown>>> =>
     request<Array<Record<string, unknown>>>("/api/v1/admin/scenarios"),
 
-  adminListMarketDatasets: async (): Promise<Array<Record<string, unknown>>> =>
-    request<Array<Record<string, unknown>>>("/api/v1/admin/market-data/datasets"),
+  adminListMarketDatasets: async (): Promise<MarketDatasetListing> => {
+    const raw = await request<Record<string, unknown>>("/api/v1/admin/market-data/datasets");
+    return {
+      directory: String(raw.directory ?? ""),
+      files_on_disk: Array.isArray(raw.files_on_disk) ? (raw.files_on_disk as string[]).map(String) : [],
+      workbook_present: Boolean(raw.workbook_present),
+      datasets: Array.isArray(raw.datasets)
+        ? (raw.datasets as MarketDataSetSummary[])
+        : [],
+    };
+  },
 
-  adminImportMarketDatasets: async (): Promise<Record<string, unknown>> =>
-    request<Record<string, unknown>>("/api/v1/admin/market-data/import", { method: "POST" }),
+  adminImportMarketDatasets: async (): Promise<MarketDataImportResult> => {
+    const raw = await request<Record<string, unknown>>("/api/v1/admin/market-data/import", {
+      method: "POST",
+    });
+    return {
+      directory: String(raw.directory ?? ""),
+      files_found: Array.isArray(raw.files_found) ? (raw.files_found as string[]).map(String) : [],
+      files_missing: Array.isArray(raw.files_missing)
+        ? (raw.files_missing as string[]).map(String)
+        : [],
+      datasets: Array.isArray(raw.datasets) ? (raw.datasets as Array<Record<string, unknown>>) : [],
+      errors: Array.isArray(raw.errors) ? (raw.errors as Array<Record<string, unknown>>) : [],
+    };
+  },
+
+  adminGameMarketData: async (gameId: string): Promise<MarketDataAssignment> => {
+    const raw = await request<Record<string, unknown>>(`/api/v1/admin/games/${gameId}/market-data`);
+    return {
+      game_id: String(raw.game_id ?? gameId),
+      game_status: String(raw.game_status ?? ""),
+      locked: Boolean(raw.locked),
+      mappings: Array.isArray(raw.mappings)
+        ? (raw.mappings as MarketDataAssignment["mappings"])
+        : [],
+    };
+  },
 
   adminMapMarketDataset: async (gameId: string, payload: Record<string, unknown>) =>
     request<Record<string, unknown>>(`/api/v1/admin/games/${gameId}/market-data`, {
       method: "PUT", body: JSON.stringify(payload),
+    }),
+
+  adminClearMarketDataset: async (
+    gameId: string,
+    payload: { symbol?: string | null; reason: string }
+  ) =>
+    request<Record<string, unknown>>(`/api/v1/admin/games/${gameId}/market-data`, {
+      method: "DELETE", body: JSON.stringify(payload),
     }),
 
   adminPreviewScenario: async (scenarioId: string, seed?: number): Promise<Record<string, unknown>> =>

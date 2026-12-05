@@ -1,215 +1,1028 @@
+"""Authoritative 10-second OHLC candle playback.
+
+Timeline model
+--------------
+Every instrument has one continuous candle timeline for the whole game:
+
+``candle_index = floor(market_elapsed_seconds / 10)``
+
+* ``candle_index < 0`` does not exist; candle 0 always starts at market open.
+* For the dataset-backed stock, ``historical_record_count`` source rows are shown
+  as **fully formed** candles *before* live playback starts (``sequence_no`` 1..N).
+  Because the historical candles and the live candles share the same chart clock
+  (``sequence_no = candle_index + 1`` for the mapped stock), the last historical
+  candle sits immediately to the left of live candle 0 with no gap: the close of
+  historical record *N* is the price at which live playback begins.
+* Live candle ``i`` is source record ``N + i + 1``. The source OHLC is persisted
+  once, so no candle is skipped, duplicated or regenerated, and every process and
+  every reconnect reads identical values.
+
+The provisional (forming) candle is never stored as the candle's real OHLC:
+the source OHLC lives in ``source_*`` columns and the visible evolving values are
+recomputed deterministically from the authoritative clock. That makes playback
+idempotent even if the worker restarts mid-candle.
+"""
+
 from __future__ import annotations
 
-import hashlib
+import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.decimal_utils import round_to_tick, to_dec
+from app.core.decimal_utils import to_dec
 from app.models.game import Game
-from app.models.market import GameStockMarketData, MarketCandle, MarketDataRecord, MarketDataSet, MarketPriceHistory
-from app.models.scenario import MarketTrajectoryPoint
-from app.models.stock import Stock
+from app.models.market import (
+    GameStockMarketData,
+    MarketCandle,
+    MarketDataRecord,
+    MarketPriceHistory,
+    MarketReferencePrice,
+)
+from app.models.news import NewsEvent
+from app.models.scenario import MarketScenario, MarketTrajectoryPoint
+from app.models.stock import CompanyProfile, Stock
+from app.modules.market_data.ohlc import (
+    CANDLE_INTERVAL_SEC,
+    CANDLE_UPDATE_SEC,
+    Ohlc,
+    SyntheticProfile,
+    formation_ohlc,
+    formation_volume,
+    stable_unit,
+    synthetic_source_candle,
+)
 from app.modules.scenarios.engine import scenario_elapsed_seconds
 
-CHART_EPOCH = 946684800  # Private chart coordinate origin (2000-01-01); UI formats these as record numbers.
-CANDLE_INTERVAL_SEC = 10
-CANDLE_UPDATE_SEC = 2
+logger = logging.getLogger(__name__)
+
+# Private chart coordinate origin (2000-01-01). Chart times are synthetic record
+# ordinals, never calendar dates; the UI formats them as "REC <n>".
+CHART_EPOCH = 946684800
+
+DEFAULT_HISTORICAL_RECORDS = 80
+DEFAULT_VOLUME = 120_000
+MAX_CATCHUP_CANDLES = 3_000
+
+
+# ---------------------------------------------------------------------------
+# Clock helpers
+# ---------------------------------------------------------------------------
 
 
 def market_elapsed_seconds(game: Game, now: datetime) -> int:
+    """Authoritative simulated market clock for candle playback."""
     if game.trading_started_at is None:
         return 0
-    return scenario_elapsed_seconds(game, now)
+    return max(0, scenario_elapsed_seconds(game, now))
 
 
-def _provisional(open_px: Decimal, high: Decimal, low: Decimal, close_px: Decimal,
-                 elapsed_in_candle: int, key: str) -> dict[str, Decimal]:
-    """Deterministic synthetic two-second path contained strictly within source OHLC."""
-    if elapsed_in_candle >= CANDLE_INTERVAL_SEC:
-        return {"open": open_px, "high": high, "low": low, "close": close_px}
-    digest = hashlib.sha256(key.encode()).digest()
-    first_extreme = high if digest[0] % 2 == 0 else low
-    second_extreme = low if first_extreme == high else high
-    points = [open_px, first_extreme, second_extreme, close_px]
-    segment = min(2, max(0, elapsed_in_candle // CANDLE_UPDATE_SEC - 1))
-    progress = Decimal(elapsed_in_candle % CANDLE_UPDATE_SEC) / Decimal(CANDLE_UPDATE_SEC)
-    if elapsed_in_candle in (2, 4, 6):
-        segment = elapsed_in_candle // CANDLE_UPDATE_SEC - 1
-        progress = Decimal(1)
-    elif elapsed_in_candle == 8:
-        segment, progress = 2, Decimal("0.85")
-    left, right = points[segment], points[segment + 1]
-    provisional_close = left + (right - left) * progress
-    seen = points[:segment + 1] + [provisional_close]
-    return {"open": open_px, "high": max(seen), "low": min(seen), "close": provisional_close}
+def candle_index_for(elapsed_sec: int) -> int:
+    return max(0, elapsed_sec // CANDLE_INTERVAL_SEC)
 
 
-async def _mapping(session: AsyncSession, game_id, stock_id):
-    return (await session.execute(select(GameStockMarketData).where(
-        GameStockMarketData.game_id == game_id, GameStockMarketData.stock_id == stock_id
-    ))).scalar_one_or_none()
+def formation_elapsed_sec(elapsed_sec: int) -> int:
+    return max(0, elapsed_sec % CANDLE_INTERVAL_SEC)
 
 
-async def _source_record(session: AsyncSession, dataset_id, sequence_no: int):
-    return (await session.execute(select(MarketDataRecord).where(
-        MarketDataRecord.dataset_id == dataset_id, MarketDataRecord.sequence_no == sequence_no
-    ))).scalar_one_or_none()
+def chart_time(sequence_no: int) -> int:
+    """Chart coordinate for a 1-based candle sequence number."""
+    return CHART_EPOCH + max(0, sequence_no - 1) * CANDLE_INTERVAL_SEC
 
 
-async def _scenario_ref(session: AsyncSession, game: Game, stock: Stock, elapsed: int) -> Decimal:
-    value = (await session.execute(select(MarketTrajectoryPoint.reference_price).where(
-        MarketTrajectoryPoint.game_id == game.id, MarketTrajectoryPoint.stock_id == stock.id,
-        MarketTrajectoryPoint.elapsed_sec <= max(0, elapsed),
-    ).order_by(MarketTrajectoryPoint.elapsed_sec.desc()).limit(1))).scalar_one_or_none()
-    return to_dec(value if value is not None else stock.opening_price)
+# ---------------------------------------------------------------------------
+# Context loading
+# ---------------------------------------------------------------------------
 
 
-async def _synthetic_ohlc(session: AsyncSession, game: Game, stock: Stock, candle_index: int):
-    start = candle_index * CANDLE_INTERVAL_SEC
-    opening = await _scenario_ref(session, game, stock, start)
-    closing = await _scenario_ref(session, game, stock, start + CANDLE_INTERVAL_SEC)
-    delta = abs(closing - opening)
-    tick = to_dec(stock.tick_size)
-    seed = hashlib.sha256(f"{game.scenario_seed}:{stock.symbol}:{candle_index}".encode()).digest()
-    wick = max(tick, delta * Decimal("0.30"))
-    high = max(opening, closing) + (wick if seed[0] & 1 else tick)
-    low = max(tick, min(opening, closing) - (wick if seed[1] & 1 else tick))
-    return opening, high, low, closing
+@dataclass
+class InstrumentContext:
+    game: Game
+    stock: Stock
+    mapping: GameStockMarketData | None
+    historical_record_count: int
+    historical_candles: list[dict[str, Any]]
+    profile: SyntheticProfile
+    seed: int
+    dataset_record_count: int = 0
+    final_source_close: Decimal | None = None
+
+    @property
+    def history_offset(self) -> int:
+        """Number of historical candles that occupy the left of the chart.
+
+        Live candle ``i`` is chart sequence ``history_offset + i + 1`` for every
+        instrument, so history and live playback share one continuous timeline.
+        """
+        return self.historical_record_count
+
+    @property
+    def uses_dataset(self) -> bool:
+        return self.mapping is not None
 
 
-def _serialize_candle(row: MarketCandle, history_count: int = 0) -> dict[str, Any]:
-    chart_seq = history_count + row.candle_index
-    return {"time": CHART_EPOCH + chart_seq * CANDLE_INTERVAL_SEC,
-        "bucket_start": None, "sequence_no": chart_seq + 1,
-        "open": float(row.open_price), "high": float(row.high_price),
-        "low": float(row.low_price), "close": float(row.close_price),
-        "volume": row.volume, "ref_price": float(row.close_price),
-        "mtm_price": float(row.close_price), "is_pre_session": False,
-        "is_final": row.is_final, "is_synthetic": row.is_synthetic,
-        "source_sequence_no": row.source_sequence_no, "event_markers": []}
+def synthetic_profile_for(stock: Stock, profile_row: CompanyProfile | None) -> SyntheticProfile:
+    """Per-instrument candle personality derived from persisted stock data.
+
+    Wick length, volume and volatility differ per instrument, so the four
+    synthetic stocks cannot look like copies of each other.
+    """
+    base_vol = float(getattr(profile_row, "base_volatility", 0.012) or 0.012)
+    tick = to_dec(stock.tick_size) or Decimal("0.05")
+    symbol = stock.symbol
+    wick = 0.0006 + min(0.0040, base_vol * 0.34)
+    volume = 60_000 + int(stable_unit("volume-base", symbol) * 260_000)
+    swing = 0.18 + stable_unit("volume-swing", symbol) * 0.32
+    return SyntheticProfile(
+        symbol=symbol,
+        tick_size=tick,
+        wick_ratio=wick,
+        base_volume=volume,
+        volume_swing=swing,
+    )
 
 
-async def playback_market_second(session: AsyncSession, *, game: Game, stock: Stock,
-                                 elapsed_sec: int, now: datetime) -> dict[str, Any]:
-    """Catch up and persist every due candle, then persist deterministic current provisional state."""
-    mapping = await _mapping(session, game.id, stock.id)
-    if mapping:
-        history_count = mapping.historical_record_count
+async def load_context(session: AsyncSession, game: Game, stock: Stock) -> InstrumentContext:
+    mapping = (
+        await session.execute(
+            select(GameStockMarketData).where(
+                GameStockMarketData.game_id == game.id,
+                GameStockMarketData.stock_id == stock.id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    profile_row = (
+        await session.execute(
+            select(CompanyProfile).where(CompanyProfile.stock_id == stock.id)
+        )
+    ).scalar_one_or_none()
+
+    historical_rows: list[MarketDataRecord] = []
+    history_count = 0
+    dataset_record_count = 0
+    final_source_close: Decimal | None = None
+    if mapping is not None:
+        history_count = max(0, int(mapping.historical_record_count or 0))
+        historical_rows = list(
+            (
+                await session.execute(
+                    select(MarketDataRecord)
+                    .where(
+                        MarketDataRecord.dataset_id == mapping.dataset_id,
+                        MarketDataRecord.sequence_no <= history_count,
+                    )
+                    .order_by(MarketDataRecord.sequence_no)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        dataset_record_count = int(
+            (
+                await session.execute(
+                    select(func.count(MarketDataRecord.id)).where(
+                        MarketDataRecord.dataset_id == mapping.dataset_id
+                    )
+                )
+            ).scalar_one()
+        )
+        last_row = (
+            await session.execute(
+                select(MarketDataRecord.close_price)
+                .where(MarketDataRecord.dataset_id == mapping.dataset_id)
+                .order_by(MarketDataRecord.sequence_no.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        final_source_close = to_dec(last_row) if last_row is not None else None
     else:
-        history_count = int((await session.execute(select(func.count(MarketPriceHistory.id)).where(
-            MarketPriceHistory.game_id == game.id, MarketPriceHistory.stock_id == stock.id,
-            MarketPriceHistory.is_pre_session.is_(True), MarketPriceHistory.interval_sec == 60,
-        ))).scalar_one())
-    candle_index = max(0, elapsed_sec // CANDLE_INTERVAL_SEC)
-    within = elapsed_sec % CANDLE_INTERVAL_SEC
-    prior_rows = (await session.execute(select(MarketCandle).where(
-        MarketCandle.game_id == game.id, MarketCandle.stock_id == stock.id,
-        MarketCandle.candle_index < candle_index,
-    ).order_by(MarketCandle.candle_index).with_for_update())).scalars().all()
-    prior_by_index = {item.candle_index: item for item in prior_rows}
+        # Legacy/synthetic instruments show their persisted pre-session reference
+        # history, converted into candles on the same ten-second chart clock.
+        pre_session = list(
+            (
+                await session.execute(
+                    select(MarketPriceHistory)
+                    .where(
+                        MarketPriceHistory.game_id == game.id,
+                        MarketPriceHistory.stock_id == stock.id,
+                        MarketPriceHistory.is_pre_session.is_(True),
+                        MarketPriceHistory.interval_sec == 60,
+                    )
+                    .order_by(MarketPriceHistory.bucket_start)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        history_count = len(pre_session)
 
-    completed = []
-    for idx in range(candle_index):
-        row = prior_by_index.get(idx)
+    seed = int(game.scenario_seed or 0)
+    ctx = InstrumentContext(
+        game=game,
+        stock=stock,
+        mapping=mapping,
+        historical_record_count=history_count,
+        historical_candles=[],
+        profile=synthetic_profile_for(stock, profile_row),
+        seed=seed,
+        dataset_record_count=int(dataset_record_count),
+        final_source_close=final_source_close,
+    )
+    if mapping is not None:
+        payloads: list[dict[str, Any]] = []
+        for row in historical_rows:
+            ohlc = Ohlc(
+                to_dec(row.open_price), to_dec(row.high_price),
+                to_dec(row.low_price), to_dec(row.close_price),
+            )
+            payloads.append(
+                _candle_payload(
+                    ctx=ctx, candle=ohlc, sequence_no=row.sequence_no,
+                    volume=_dataset_volume(ctx, row.sequence_no),
+                    formation_elapsed=CANDLE_INTERVAL_SEC, source_ohlc=ohlc,
+                    source_sequence_no=row.sequence_no,
+                    source_label=row.source_date_value,
+                    is_final=True, is_synthetic=False,
+                )
+            )
+        ctx.historical_candles = payloads
+    elif history_count:
+        ctx.historical_candles = _synthetic_history_payloads(ctx, pre_session)
+        # The synthetic history yields one bar per consecutive reference pair, so
+        # the timeline offset is the number of bars actually produced. That keeps
+        # the last historical bar adjacent to live candle 0 with no chart gap.
+        ctx.historical_record_count = len(ctx.historical_candles)
+    return ctx
+
+
+def _synthetic_history_payloads(
+    ctx: InstrumentContext, pre_session: list[MarketPriceHistory]
+) -> list[dict[str, Any]]:
+    """Fully formed pre-game candles for a synthetic instrument.
+
+    Consecutive persisted reference prices become validated OHLC bars, and the
+    final historical close is exactly the instrument's opening price, so the last
+    historical candle connects to the first live candle.
+    """
+    payloads: list[dict[str, Any]] = []
+    prices = [to_dec(row.ref_price_close or row.close_price) for row in pre_session]
+    for index in range(1, len(prices)):
+        ohlc, volume = synthetic_source_candle(
+            profile=ctx.profile,
+            candle_index=index,
+            start_price=prices[index - 1],
+            end_price=prices[index],
+            seed=ctx.seed,
+            regime="PRE_SESSION",
+        )
+        payloads.append(
+            _candle_payload(
+                ctx=ctx, candle=ohlc, sequence_no=index, volume=volume,
+                formation_elapsed=CANDLE_INTERVAL_SEC, source_ohlc=ohlc,
+                source_sequence_no=None, source_label=None,
+                is_final=True, is_synthetic=True,
+            )
+        )
+    return payloads
+
+
+# ---------------------------------------------------------------------------
+# Source candle resolution
+# ---------------------------------------------------------------------------
+
+
+async def _trajectory_price(
+    session: AsyncSession, game: Game, stock: Stock, elapsed_sec: int
+) -> Decimal:
+    value = (
+        await session.execute(
+            select(MarketTrajectoryPoint.reference_price)
+            .where(
+                MarketTrajectoryPoint.game_id == game.id,
+                MarketTrajectoryPoint.stock_id == stock.id,
+                MarketTrajectoryPoint.elapsed_sec <= max(0, elapsed_sec),
+            )
+            .order_by(MarketTrajectoryPoint.elapsed_sec.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if value is None:
+        value = (
+            await session.execute(
+                select(MarketTrajectoryPoint.reference_price)
+                .where(
+                    MarketTrajectoryPoint.game_id == game.id,
+                    MarketTrajectoryPoint.stock_id == stock.id,
+                )
+                .order_by(MarketTrajectoryPoint.elapsed_sec)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    if value is None:
+        return to_dec(stock.opening_price)
+    return to_dec(value)
+
+
+async def _trajectory_regime(
+    session: AsyncSession, game: Game, stock: Stock, elapsed_sec: int
+) -> str:
+    regime = (
+        await session.execute(
+            select(MarketTrajectoryPoint.volatility_regime)
+            .where(
+                MarketTrajectoryPoint.game_id == game.id,
+                MarketTrajectoryPoint.stock_id == stock.id,
+                MarketTrajectoryPoint.elapsed_sec <= max(0, elapsed_sec),
+            )
+            .order_by(MarketTrajectoryPoint.elapsed_sec.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return str(regime or "BASE")
+
+
+async def source_for_candle(
+    session: AsyncSession, ctx: InstrumentContext, candle_index: int
+) -> tuple[Ohlc, int, str | None, str | None]:
+    """Resolve the immutable source OHLC for one live candle index.
+
+    Returns ``(ohlc, volume, source_sequence_no, source_label)``.
+    """
+    if ctx.uses_dataset:
+        row = (
+            await session.execute(
+                select(MarketDataRecord).where(
+                    MarketDataRecord.dataset_id == ctx.mapping.dataset_id,
+                    MarketDataRecord.sequence_no
+                    == ctx.historical_record_count + candle_index + 1,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is not None:
+            ohlc = Ohlc(
+                to_dec(row.open_price),
+                to_dec(row.high_price),
+                to_dec(row.low_price),
+                to_dec(row.close_price),
+            )
+            volume = _dataset_volume(ctx, row.sequence_no)
+            return ohlc, volume, row.sequence_no, row.source_date_value
+        # The dataset is exhausted: continue from its exact final close with a
+        # seeded walk so playback never stalls, repeats a row or jumps price.
+        if ctx.final_source_close is not None:
+            ohlc, volume = _continuation_candle(ctx, candle_index)
+            return ohlc, volume, None, None
+        logger.error("Dataset exhausted with no final close for %s", ctx.stock.symbol)
+
+    start_price = await _trajectory_price(
+        session, ctx.game, ctx.stock, candle_index * CANDLE_INTERVAL_SEC
+    )
+    end_price = await _trajectory_price(
+        session, ctx.game, ctx.stock, (candle_index + 1) * CANDLE_INTERVAL_SEC
+    )
+    if ctx.uses_dataset and not ctx.historical_candles:
+        pass
+    regime = await _trajectory_regime(
+        session, ctx.game, ctx.stock, candle_index * CANDLE_INTERVAL_SEC
+    )
+    ohlc, volume = synthetic_source_candle(
+        profile=ctx.profile,
+        candle_index=candle_index,
+        start_price=start_price,
+        end_price=end_price,
+        seed=ctx.seed,
+        regime=regime,
+    )
+    return ohlc, volume, None, None
+
+
+def _continuation_candle(ctx: InstrumentContext, candle_index: int) -> tuple[Ohlc, int]:
+    """Seeded continuation of the dataset after its final source row.
+
+    The walk starts at the dataset's exact final close, so the chart stays
+    continuous. It is a safety net: a 398-row live window already covers the
+    default session length.
+    """
+    final_close = ctx.final_source_close or to_dec(ctx.stock.opening_price)
+    live_rows = max(0, ctx.dataset_record_count - ctx.historical_record_count)
+    steps = max(0, candle_index - live_rows)
+    price = final_close
+    for step in range(steps):
+        rng = stable_rng("dataset-continuation", ctx.seed, ctx.stock.symbol, step)
+        shock = max(-0.012, min(0.012, rng.gauss(0.0, 0.0035)))
+        price = max(ctx.profile.tick_size, to_dec(price * Decimal(str(1.0 + shock))))
+    next_price = price
+    rng_next = stable_rng("dataset-continuation", ctx.seed, ctx.stock.symbol, steps)
+    shock_next = max(-0.012, min(0.012, rng_next.gauss(0.0, 0.0035)))
+    next_price = max(ctx.profile.tick_size, to_dec(price * Decimal(str(1.0 + shock_next))))
+    ohlc, volume = synthetic_source_candle(
+        profile=ctx.profile,
+        candle_index=candle_index,
+        start_price=price,
+        end_price=next_price,
+        seed=ctx.seed,
+        regime="CONTINUATION",
+    )
+    return ohlc, volume
+
+
+def _dataset_volume(ctx: InstrumentContext, sequence_no: int) -> int:
+    """Deterministic simulated volume for a source row (the workbook has no volume)."""
+    unit = stable_unit("dataset-volume", ctx.seed, ctx.stock.symbol, sequence_no)
+    return int(40_000 + unit * 260_000)
+
+
+# ---------------------------------------------------------------------------
+# Synthetic continuation from the dataset's last close
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Candle persistence
+# ---------------------------------------------------------------------------
+
+
+def _candle_payload(
+    *,
+    ctx: InstrumentContext,
+    candle: Ohlc,
+    sequence_no: int,
+    volume: int,
+    formation_elapsed: int,
+    source_ohlc: Ohlc,
+    source_sequence_no: int | None,
+    source_label: str | None,
+    is_final: bool,
+    is_synthetic: bool,
+) -> dict[str, Any]:
+    return {
+        "time": chart_time(sequence_no),
+        "sequence_no": sequence_no,
+        # Raw live candle index (0 = the first candle after the historical block).
+        "candle_index": sequence_no - ctx.history_offset - 1,
+        "historical_record_count": ctx.history_offset,
+        "bucket_start": None,
+        "open": float(candle.open),
+        "high": float(candle.high),
+        "low": float(candle.low),
+        "close": float(candle.close),
+        "volume": volume,
+        "volume_final": None,
+        "ref_price": float(candle.close),
+        "mtm_price": float(candle.close),
+        "is_pre_session": False,
+        "is_final": is_final,
+        "is_synthetic": is_synthetic,
+        "direction": candle.direction(),
+        "source_sequence_no": source_sequence_no,
+        "source_label": source_label,
+        "formation_elapsed_sec": formation_elapsed,
+        "formation_pct": round(min(100.0, formation_elapsed / CANDLE_INTERVAL_SEC * 100.0), 1),
+        "source_final_ohlc": {
+            "open": float(source_ohlc.open),
+            "high": float(source_ohlc.high),
+            "low": float(source_ohlc.low),
+            "close": float(source_ohlc.close),
+        },
+        "event_markers": [],
+    }
+
+
+async def _existing_candle(
+    session: AsyncSession, game_id, stock_id, candle_index: int, *, lock: bool = False
+) -> MarketCandle | None:
+    stmt = select(MarketCandle).where(
+        MarketCandle.game_id == game_id,
+        MarketCandle.stock_id == stock_id,
+        MarketCandle.candle_index == candle_index,
+    )
+    if lock:
+        stmt = stmt.with_for_update()
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def _resolve_source(
+    session: AsyncSession,
+    ctx: InstrumentContext,
+    candle_index: int,
+    row: MarketCandle | None,
+) -> tuple[Ohlc, int, int | None, str | None]:
+    """Reuse a persisted source OHLC, otherwise resolve it exactly once."""
+    if row is not None and row.source_open is not None:
+        return (
+            Ohlc(
+                to_dec(row.source_open),
+                to_dec(row.source_high),
+                to_dec(row.source_low),
+                to_dec(row.source_close),
+            ),
+            int(row.source_volume or 0),
+            row.source_sequence_no,
+            None,
+        )
+    ohlc, volume, source_seq, source_label = await source_for_candle(session, ctx, candle_index)
+    return ohlc, volume, source_seq, source_label
+
+
+async def _persist_source(
+    session: AsyncSession,
+    *,
+    ctx: InstrumentContext,
+    candle_index: int,
+    ohlc: Ohlc,
+    volume: int,
+    source_sequence_no: int | None,
+    now: datetime,
+) -> None:
+    """Finalise one candle with a single atomic, monotonic upsert.
+
+    Relying on the database instead of a read-modify-write row lock means a
+    browser resync, the worker tick and an order flow can all resolve candles
+    concurrently without deadlocking, and the source OHLC of an already resolved
+    candle can never be rewritten or regenerated.
+    """
+    stmt = pg_insert(MarketCandle).values(
+        game_id=ctx.game.id,
+        stock_id=ctx.stock.id,
+        candle_index=candle_index,
+        elapsed_start_sec=candle_index * CANDLE_INTERVAL_SEC,
+        open_price=ohlc.open,
+        high_price=ohlc.high,
+        low_price=ohlc.low,
+        close_price=ohlc.close,
+        volume=volume,
+        is_final=True,
+        is_synthetic=source_sequence_no is None,
+        source_sequence_no=source_sequence_no,
+        source_open=ohlc.open,
+        source_high=ohlc.high,
+        source_low=ohlc.low,
+        source_close=ohlc.close,
+        source_volume=volume,
+        finalized_at=now,
+        updated_at=now,
+    )
+    # COALESCE keeps the originally written source values: a replay never mutates
+    # a candle that is already on the tape.
+    stmt = stmt.on_conflict_do_update(
+        constraint="uq_market_candle_game_stock_index",
+        set_={
+            "open_price": MarketCandle.__table__.c.source_open,
+            "high_price": MarketCandle.__table__.c.source_high,
+            "low_price": MarketCandle.__table__.c.source_low,
+            "close_price": MarketCandle.__table__.c.source_close,
+            "volume": func.coalesce(MarketCandle.__table__.c.source_volume, stmt.excluded.volume),
+            "is_final": True,
+            "finalized_at": func.coalesce(MarketCandle.__table__.c.finalized_at, stmt.excluded.finalized_at),
+            "updated_at": stmt.excluded.updated_at,
+        },
+        where=MarketCandle.__table__.c.is_final.is_(False),
+    )
+    await session.execute(stmt)
+    # Re-read so callers always work with the durable, first-writer-wins values.
+    return await _existing_candle(session, ctx.game.id, ctx.stock.id, candle_index)
+
+
+# ---------------------------------------------------------------------------
+# Main playback entry point
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PlaybackResult:
+    symbol: str
+    current: dict[str, Any]
+    completed: list[dict[str, Any]]
+    historical: list[dict[str, Any]]
+    market_price: Decimal
+    last_traded_price: Decimal | None
+    has_trades: bool
+    sequence_no: int
+    formation_elapsed_sec: int
+    market_elapsed_sec: int
+    historical_record_count: int
+
+
+def historical_candles_payload(ctx: InstrumentContext) -> list[dict[str, Any]]:
+    """Fully formed historical candles, identical for every participant."""
+    return [{**item, "is_pre_session": True} for item in ctx.historical_candles]
+
+
+async def playback_stock(
+    session: AsyncSession,
+    *,
+    game: Game,
+    stock: Stock,
+    elapsed_sec: int,
+    now: datetime,
+    reference_row: MarketReferencePrice | None = None,
+    persist: bool = True,
+) -> PlaybackResult:
+    """Resolve every due candle, persist it, and return the provisional candle.
+
+    The function is idempotent: calling it twice for the same ``elapsed_sec``
+    produces the same database state and the same payload.
+
+    ``persist=False`` is the read-only mode used by HTTP state/chart/resync
+    requests. The background worker is the single writer of candle progression,
+    so a browser refresh can neither advance the tape nor contend with the worker
+    (which previously allowed lock-order deadlocks between the two writers).
+    """
+    ctx = await load_context(session, game, stock)
+    index = candle_index_for(elapsed_sec)
+    within = formation_elapsed_sec(elapsed_sec)
+
+    historical_payload = historical_candles_payload(ctx)
+
+    existing = {
+        row.candle_index: row
+        for row in (
+            await session.execute(
+                select(MarketCandle)
+                .where(
+                    MarketCandle.game_id == game.id,
+                    MarketCandle.stock_id == stock.id,
+                    MarketCandle.candle_index <= index,
+                )
+                .order_by(MarketCandle.candle_index)
+            )
+        )
+        .scalars()
+        .all()
+    }
+
+    completed: list[dict[str, Any]] = []
+    # Catch up every completed candle that is due. Bounded so a long disconnect
+    # cannot stall a worker tick; the next tick continues the catch-up.
+    first_missing = index
+    for candidate in range(index - 1, -1, -1):
+        row = existing.get(candidate)
+        if row is not None and row.is_final:
+            break
+        first_missing = candidate
+    catchup_from = max(0, max(first_missing, index - MAX_CATCHUP_CANDLES))
+
+    for candidate in range(catchup_from, index):
+        row = existing.get(candidate)
         if row is not None and row.is_final:
             continue
-        source_seq = history_count + idx + 1
-        source = await _source_record(session, mapping.dataset_id, source_seq) if mapping else None
-        if source is not None:
-            o, h, l, c = map(to_dec, (source.open_price, source.high_price, source.low_price, source.close_price))
-            synthetic, source_no = False, source.sequence_no
-        else:
-            o, h, l, c = await _synthetic_ohlc(session, game, stock, idx)
-            synthetic, source_no = True, None
-        if row is None:
-            row = MarketCandle(game_id=game.id, stock_id=stock.id, candle_index=idx,
-                elapsed_start_sec=idx*CANDLE_INTERVAL_SEC, volume=0)
-            session.add(row)
-        row.open_price, row.high_price, row.low_price, row.close_price = o, h, l, c
-        row.is_final, row.is_synthetic, row.source_sequence_no, row.updated_at = True, synthetic, source_no, now
-        await session.flush()
-        completed.append(_serialize_candle(row, history_count))
+        source_ohlc, source_volume, source_seq, source_label = await _resolve_source(
+            session, ctx, candidate, row
+        )
+        if not persist:
+            # Read-only mode: report the candle without writing it. The worker
+            # will persist the same values on its next tick.
+            completed.append(
+                _candle_payload(
+                    ctx=ctx,
+                    candle=source_ohlc,
+                    sequence_no=ctx.history_offset + candidate + 1,
+                    volume=source_volume,
+                    formation_elapsed=CANDLE_INTERVAL_SEC,
+                    source_ohlc=source_ohlc,
+                    source_sequence_no=source_seq,
+                    source_label=source_label,
+                    is_final=True,
+                    is_synthetic=source_seq is None,
+                )
+            )
+            continue
+        row = await _persist_source(
+            session,
+            ctx=ctx,
+            candle_index=candidate,
+            ohlc=source_ohlc,
+            volume=source_volume,
+            source_sequence_no=source_seq,
+            now=now,
+        )
+        existing[candidate] = row
+        completed.append(
+            _candle_payload(
+                ctx=ctx,
+                candle=Ohlc(
+                    to_dec(row.source_open),
+                    to_dec(row.source_high),
+                    to_dec(row.source_low),
+                    to_dec(row.source_close),
+                ),
+                sequence_no=ctx.history_offset + candidate + 1,
+                volume=row.volume,
+                formation_elapsed=CANDLE_INTERVAL_SEC,
+                source_ohlc=Ohlc(
+                    to_dec(row.source_open),
+                    to_dec(row.source_high),
+                    to_dec(row.source_low),
+                    to_dec(row.source_close),
+                ),
+                source_sequence_no=row.source_sequence_no,
+                source_label=source_label,
+                is_final=True,
+                is_synthetic=bool(row.is_synthetic),
+            )
+        )
 
-    source_seq = history_count + candle_index + 1
-    source = await _source_record(session, mapping.dataset_id, source_seq) if mapping else None
-    if source is not None:
-        o, h, l, c = map(to_dec, (source.open_price, source.high_price, source.low_price, source.close_price))
-        synthetic, source_no = False, source.sequence_no
+    # Provisional candle for the current ten-second window. The source OHLC is
+    # resolved once and persisted, then reused on every replay of this window.
+    live_row = existing.get(index)
+    source_ohlc, source_volume, source_seq, source_label = await _resolve_source(
+        session, ctx, index, live_row
+    )
+    if persist:
+        live_row = await _persist_source(
+            session,
+            ctx=ctx,
+            candle_index=index,
+            ohlc=source_ohlc,
+            volume=source_volume,
+            source_sequence_no=source_seq,
+            now=now,
+        )
+        existing[index] = live_row
+        source_ohlc = Ohlc(
+            to_dec(live_row.source_open),
+            to_dec(live_row.source_high),
+            to_dec(live_row.source_low),
+            to_dec(live_row.source_close),
+        )
+        live_row.is_final = False
+        live_row.finalized_at = None
+    source_volume_value = (
+        (live_row.source_volume if live_row is not None else None) or source_volume
+    )
+
+    key = f"{game.id}:{stock.symbol}:{game.scenario_seed}:{index}"
+    provision = formation_ohlc(source_ohlc, elapsed_in_candle=within, key=key)
+    provisional_volume = formation_volume(source_volume_value or 0, elapsed_in_candle=within)
+
+    sequence_no = ctx.history_offset + index + 1
+    current = _candle_payload(
+        ctx=ctx,
+        candle=provision,
+        sequence_no=sequence_no,
+        volume=provisional_volume,
+        formation_elapsed=within,
+        source_ohlc=source_ohlc,
+        source_sequence_no=(
+            live_row.source_sequence_no if live_row is not None else source_seq
+        ),
+        source_label=source_label,
+        is_final=False,
+        is_synthetic=bool(
+            live_row.is_synthetic if live_row is not None else source_seq is None
+        ),
+    )
+    current["source_volume"] = source_volume_value
+
+    # Market price = the price currently on the tape: the provisional close while
+    # a candle is forming, and the exact source close once it has finalised.
+    if within == 0 and index > 0:
+        prev = existing.get(index - 1)
+        if prev is None:
+            prev = await _existing_candle(session, game.id, stock.id, index - 1)
+        market_price = to_dec(prev.close_price) if prev is not None else source_ohlc.open
     else:
-        o, h, l, c = await _synthetic_ohlc(session, game, stock, candle_index)
-        synthetic, source_no = True, None
-    live = (await session.execute(select(MarketCandle).where(
-        MarketCandle.game_id == game.id, MarketCandle.stock_id == stock.id,
-        MarketCandle.candle_index == candle_index,
-    ).with_for_update())).scalar_one_or_none()
-    partial = _provisional(o, h, l, c, within, f"{game.scenario_seed}:{stock.symbol}:{candle_index}")
-    if live is None:
-        live = MarketCandle(game_id=game.id, stock_id=stock.id, candle_index=candle_index,
-            elapsed_start_sec=candle_index*CANDLE_INTERVAL_SEC, volume=0)
-        session.add(live)
-    live.open_price, live.high_price, live.low_price, live.close_price = (
-        partial["open"], partial["high"], partial["low"], partial["close"])
-    live.is_final = within == 0 and elapsed_sec > 0
-    live.is_synthetic = synthetic
-    live.source_sequence_no = source_no
-    live.updated_at = now
-    await session.flush()
-    current = _serialize_candle(live, history_count)
-    current["is_final"] = False
-    current["formation_elapsed_sec"] = within
-    current["source_final_ohlc"] = ({"open": str(o), "high": str(h), "low": str(l), "close": str(c)}
-                                     if source is not None else None)
-    current["server_time"] = now.isoformat()
-    return {"current": current, "completed": completed, "history_count": history_count,
-            "market_elapsed_sec": elapsed_sec}
+        market_price = provision.close
+    current["market_price"] = float(market_price)
+
+    has_trades = bool(reference_row.has_trades) if reference_row is not None else False
+    ltp = (
+        to_dec(reference_row.last_traded_price)
+        if has_trades and reference_row is not None
+        else None
+    )
+
+    if persist:
+        await session.flush()
+    return PlaybackResult(
+        symbol=stock.symbol,
+        current=current,
+        completed=completed,
+        historical=historical_payload,
+        market_price=market_price,
+        last_traded_price=ltp,
+        has_trades=has_trades,
+        sequence_no=sequence_no,
+        formation_elapsed_sec=within,
+        market_elapsed_sec=elapsed_sec,
+        historical_record_count=ctx.historical_record_count,
+    )
 
 
-async def get_market_candle_series(session: AsyncSession, *, game: Game, stock: Stock,
-                                   now: datetime, limit: int = 2000) -> list[dict[str, Any]]:
-    mapping = await _mapping(session, game.id, stock.id)
-    rows: list[dict[str, Any]] = []
-    history_count = 0
-    if not mapping:
-        legacy_history = (await session.execute(select(MarketPriceHistory).where(
-            MarketPriceHistory.game_id == game.id, MarketPriceHistory.stock_id == stock.id,
-            MarketPriceHistory.is_pre_session.is_(True), MarketPriceHistory.interval_sec == 60,
-        ).order_by(MarketPriceHistory.bucket_start).limit(1000))).scalars().all()
-        history_count = len(legacy_history)
-        for index, item in enumerate(legacy_history):
-            rows.append({"time": CHART_EPOCH + index*CANDLE_INTERVAL_SEC,
-                "bucket_start": None, "sequence_no": index+1,
-                "open": float(item.open_price), "high": float(item.high_price),
-                "low": float(item.low_price), "close": float(item.close_price),
-                "volume": 0, "ref_price": float(item.ref_price_close), "mtm_price": float(item.mtm_price_close),
-                "is_pre_session": True, "is_final": True, "is_synthetic": True,
-                "source_sequence_no": None, "event_markers": []})
-    if mapping:
-        history_count = mapping.historical_record_count
-        source_rows = (await session.execute(select(MarketDataRecord).where(
-            MarketDataRecord.dataset_id == mapping.dataset_id,
-            MarketDataRecord.sequence_no <= history_count,
-        ).order_by(MarketDataRecord.sequence_no).limit(limit))).scalars().all()
-        for source in source_rows:
-            rows.append({"time": CHART_EPOCH + (source.sequence_no - 1)*CANDLE_INTERVAL_SEC,
-                "bucket_start": None, "sequence_no": source.sequence_no,
-                "open": float(source.open_price), "high": float(source.high_price),
-                "low": float(source.low_price), "close": float(source.close_price),
-                "volume": 0, "ref_price": float(source.close_price), "mtm_price": float(source.close_price),
-                "is_pre_session": True, "is_final": True, "is_synthetic": False,
-                "source_sequence_no": source.sequence_no, "source_date_value": source.source_date_value,
-                "event_markers": []})
-    existing = (await session.execute(select(MarketCandle).where(
-        MarketCandle.game_id == game.id, MarketCandle.stock_id == stock.id
-    ).order_by(MarketCandle.candle_index).limit(limit))).scalars().all()
-    rows.extend(_serialize_candle(row, history_count) for row in existing)
-    if game.trading_started_at is not None and game.status not in ("LOBBY", "DRAFT", "COMPLETED", "ARCHIVED"):
+# ---------------------------------------------------------------------------
+# Series/state readers
+# ---------------------------------------------------------------------------
+
+
+async def get_market_candle_series(
+    session: AsyncSession,
+    *,
+    game: Game,
+    stock: Stock,
+    now: datetime,
+    limit: int = 2000,
+    include_provisional: bool = True,
+) -> list[dict[str, Any]]:
+    """Complete candle series for a chart load or a reconnection.
+
+    Returns historical candles + every completed live candle + the current
+    provisional candle. It runs the same catch-up as the worker so a browser
+    refresh can never observe a hole; because production is idempotent, repeated
+    calls return identical data.
+    """
+    ctx = await load_context(session, game, stock)
+    rows: dict[int, dict[str, Any]] = {}
+    for payload in historical_candles_payload(ctx):
+        rows[int(payload["sequence_no"])] = payload
+
+    started = game.trading_started_at is not None and game.status not in (
+        "DRAFT",
+        "LOBBY",
+        "COMPLETED",
+        "ARCHIVED",
+    )
+    current: dict[str, Any] | None = None
+    if include_provisional and started:
         elapsed = market_elapsed_seconds(game, now)
-        state = await playback_market_second(session, game=game, stock=stock, elapsed_sec=elapsed, now=now)
-        rows = [r for r in rows if r.get("sequence_no") != state["current"].get("sequence_no")]
-        rows.extend(state["completed"])
-        rows.append(state["current"])
-    return rows[-limit:]
+        result = await playback_stock(
+            session, game=game, stock=stock, elapsed_sec=elapsed, now=now, persist=False
+        )
+        current = result.current
+        for payload in result.completed:
+            rows[int(payload["sequence_no"])] = payload
+
+    live_rows = (
+        await session.execute(
+            select(MarketCandle)
+            .where(MarketCandle.game_id == game.id, MarketCandle.stock_id == stock.id)
+            .order_by(MarketCandle.candle_index)
+            .limit(limit)
+        )
+    ).scalars().all()
+    for row in live_rows:
+        if row.source_open is None:
+            continue
+        ohlc = Ohlc(
+            to_dec(row.source_open),
+            to_dec(row.source_high),
+            to_dec(row.source_low),
+            to_dec(row.source_close),
+        )
+        sequence_no = ctx.history_offset + row.candle_index + 1
+        rows[sequence_no] = _candle_payload(
+            ctx=ctx,
+            candle=ohlc,
+            sequence_no=sequence_no,
+            volume=row.volume,
+            formation_elapsed=CANDLE_INTERVAL_SEC,
+            source_ohlc=ohlc,
+            source_sequence_no=row.source_sequence_no,
+            source_label=None,
+            is_final=True,
+            is_synthetic=bool(row.is_synthetic),
+        )
+    if current is not None:
+        rows[int(current["sequence_no"])] = current
+    return [rows[key] for key in sorted(rows)][-limit:]
+
+
+async def market_snapshot_for(
+    session: AsyncSession,
+    *,
+    game: Game,
+    stock: Stock,
+    now: datetime,
+    reference_row: MarketReferencePrice | None = None,
+    persist_progress: bool = False,
+) -> dict[str, Any]:
+    """One-second market row for a single instrument.
+
+    This function is always a pure read. Candle progression has exactly one writer,
+    ``playback_stock(persist=True)`` on the authoritative clock loop; a second
+    writer (the conflation loop or a browser resync) caused PostgreSQL tuple-level
+    deadlocks between overlapping insert batches. ``persist_progress`` is accepted
+    for backwards compatibility and no longer writes.
+    """
+    elapsed = market_elapsed_seconds(game, now)
+    # Same computation as the worker, but without writing: a chart load, a price
+    # poll or a reconnection must reproduce the tape, never advance it.
+    result = await playback_stock(
+        session,
+        game=game,
+        stock=stock,
+        elapsed_sec=elapsed,
+        now=now,
+        reference_row=reference_row,
+        persist=False,
+    )
+    current = result.current
+    completed = result.completed
+    market_price = result.market_price
+    historical_count = result.historical_record_count
+
+    prior = await _previous_close(session, game.id, stock.id, index=current["candle_index"])
+    open_reference = prior if prior is not None else current["source_final_ohlc"]["open"]
+    change = Decimal(str(current["market_price"])) - Decimal(str(open_reference))
+    change_pct = (change / Decimal(str(open_reference)) * 100) if Decimal(str(open_reference)) > 0 else Decimal("0")
+
+    has_trades = bool(reference_row.has_trades) if reference_row is not None else False
+    return {
+        "candle": current,
+        "completed": completed,
+        "market_price": str(current["market_price"]),
+        "last_price": str(current["market_price"]),
+        "candle_open": str(open_reference),
+        "change": str(change.quantize(Decimal("0.0001"))),
+        "change_pct": str(change_pct.quantize(Decimal("0.0001"))),
+        "sequence_no": current["sequence_no"],
+        "formation_elapsed_sec": current["formation_elapsed_sec"],
+        "last_traded_price": str(reference_row.last_traded_price) if has_trades and reference_row is not None else None,
+        "has_trades": has_trades,
+        "official_mtm_price": str(current["market_price"]),
+        "historical_record_count": historical_count,
+        "market_elapsed_sec": elapsed,
+        "candle_interval_sec": CANDLE_INTERVAL_SEC,
+        "candle_update_sec": CANDLE_UPDATE_SEC,
+    }
+
+
+async def _previous_close(
+    session: AsyncSession, game_id, stock_id, *, index: int
+) -> Decimal | None:
+    if index <= 0:
+        return None
+    row = await _existing_candle(session, game_id, stock_id, index - 1)
+    if row is not None and row.source_close is not None:
+        return to_dec(row.source_close)
+    return None
+
+
+async def candle_open_price(
+    session: AsyncSession, *, game: Game, stock: Stock, elapsed_sec: int
+) -> Decimal:
+    """Opening price of the candle currently forming (or the session open)."""
+    ctx = await load_context(session, game, stock)
+    index = candle_index_for(elapsed_sec)
+    ohlc, _, _, _ = await source_for_candle(session, ctx, index)
+    return ohlc.open
+
+
+async def news_markers_for(
+    session: AsyncSession, game: Game, stock: Stock
+) -> list[dict[str, Any]]:
+    """Scheduled news mapped onto chart record coordinates (display only)."""
+    rows = (
+        await session.execute(
+            select(NewsEvent).where(NewsEvent.game_id == game.id, NewsEvent.is_released.is_(True))
+            .order_by(NewsEvent.scheduled_for)
+            .limit(50)
+        )
+    ).scalars().all()
+    markers: list[dict[str, Any]] = []
+    for item in rows:
+        if game.trading_started_at is None:
+            continue
+        offset = max(0, int((item.scheduled_for - game.trading_started_at).total_seconds()))
+        markers.append(
+            {
+                "event_id": str(item.id),
+                "time": chart_time(offset // CANDLE_INTERVAL_SEC + 1),
+                "headline": item.headline,
+                "news_type": item.severity_band or "NEWS",
+                "symbol": stock.symbol,
+            }
+        )
+    return markers
+
+
+__all__ = [
+    "CANDLE_INTERVAL_SEC",
+    "CANDLE_UPDATE_SEC",
+    "CHART_EPOCH",
+    "DEFAULT_HISTORICAL_RECORDS",
+    "HistoricalPlaybackError",
+    "InstrumentContext",
+    "PlaybackResult",
+    "candle_index_for",
+    "candle_open_price",
+    "chart_time",
+    "formation_elapsed_sec",
+    "get_market_candle_series",
+    "historical_candles_payload",
+    "load_context",
+    "market_elapsed_seconds",
+    "market_snapshot_for",
+    "news_markers_for",
+    "playback_stock",
+    "source_for_candle",
+]
+
+
+class HistoricalPlaybackError(RuntimeError):
+    """Raised when the historical/live split cannot be honoured."""

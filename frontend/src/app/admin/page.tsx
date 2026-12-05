@@ -27,6 +27,8 @@ import type {
   AdminNewsEvent,
   AuditEntry,
   GameSummary,
+  MarketDataAssignment,
+  MarketDataSetSummary,
   SurveillanceDashboard,
 } from "@/types/exchange";
 
@@ -63,7 +65,10 @@ export default function AdminControlRoomPage() {
   const [newMaintMargin, setNewMaintMargin] = useState("0.25");
   const [newInitialCash, setNewInitialCash] = useState("500000");
   const [scenarios, setScenarios] = useState<Array<Record<string, unknown>>>([]);
-  const [marketDatasets, setMarketDatasets] = useState<Array<Record<string, unknown>>>([]);
+  const [marketDatasets, setMarketDatasets] = useState<MarketDataSetSummary[]>([]);
+  const [datasetDirectory, setDatasetDirectory] = useState("");
+  const [datasetFilesOnDisk, setDatasetFilesOnDisk] = useState<string[]>([]);
+  const [datasetAssignment, setDatasetAssignment] = useState<MarketDataAssignment | null>(null);
   const [datasetSymbol, setDatasetSymbol] = useState("RELIANCE");
   const [datasetId, setDatasetId] = useState("");
   const [historicalRecordCount, setHistoricalRecordCount] = useState("80");
@@ -119,16 +124,18 @@ export default function AdminControlRoomPage() {
   const refreshAdminWorkspace = useCallback(async (gid: string) => {
     if (!gid) return;
     try {
-      const [surv, nRes, cRes, aRes] = await Promise.all([
+      const [surv, nRes, cRes, aRes, assignment] = await Promise.all([
         exchangeApi.adminSurveillance(gid),
         exchangeApi.adminListNewsEvents(gid),
         exchangeApi.adminListCategories(),
         exchangeApi.adminAuditLogs(gid, 120),
+        exchangeApi.adminGameMarketData(gid).catch(() => null),
       ]);
       setSurveillance(surv);
       setNewsEvents(nRes.events);
       setCategories(cRes.categories);
       setAuditLogs(aRes.audit_logs);
+      setDatasetAssignment(assignment);
     } catch (err) {
       notify("err", err instanceof Error ? err.message : "Failed to load surveillance data");
     }
@@ -160,18 +167,22 @@ export default function AdminControlRoomPage() {
 
   useEffect(() => {
     if (!hydrated || user?.role !== "ADMIN") return;
-    exchangeApi.adminListMarketDatasets().then((items) => {
-      setMarketDatasets(items);
-      if (!datasetId && items[0]?.id) setDatasetId(String(items[0].id));
+    exchangeApi.adminListMarketDatasets().then((listing) => {
+      setMarketDatasets(listing.datasets);
+      setDatasetDirectory(listing.directory);
+      setDatasetFilesOnDisk(listing.files_on_disk);
+      if (!datasetId && listing.datasets[0]?.id) setDatasetId(String(listing.datasets[0].id));
     }).catch((err) => notify("err", err instanceof Error ? err.message : "Failed to load historical datasets"));
   }, [hydrated, user?.role, datasetId]);
 
   useEffect(() => {
     if (!selectedGameId || user?.role !== "ADMIN") return;
     refreshAdminWorkspace(selectedGameId);
+    // The market clock, prices and portfolio advance once per second; the
+    // control room refreshes on the same cadence instead of a 3s poll.
     const interval = setInterval(() => {
       refreshAdminWorkspace(selectedGameId);
-    }, 3000);
+    }, 1000);
     return () => clearInterval(interval);
   }, [selectedGameId, user?.role, refreshAdminWorkspace]);
 
@@ -905,38 +916,109 @@ export default function AdminControlRoomPage() {
               </div>
 
               <div className="rounded border border-terminal-border p-3 space-y-2">
-                <div className="font-bold text-white uppercase">Historical OHLC dataset mapping</div>
-                <p className="text-[10px] text-terminal-muted">Drop Excel/CSV files into data/market/historical, then import. The workbook sequence is kept as record numbers, not calendar dates.</p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-white uppercase">Historical OHLC dataset mapping</div>
+                  <span className="font-mono text-[10px] text-terminal-muted break-all">
+                    {datasetDirectory || "data/market/historical"}
+                  </span>
+                </div>
+                <p className="text-[10px] text-terminal-muted">
+                  Drop Excel/CSV files into the market-data directory, then import. The workbook sequence is kept as
+                  record numbers, never as calendar dates. One workbook drives exactly one equity.
+                </p>
+                <div className="text-[10px] font-mono text-terminal-muted">
+                  {datasetFilesOnDisk.length === 0
+                    ? "No source file found in the directory."
+                    : `On disk: ${datasetFilesOnDisk.join(", ")}`}
+                </div>
                 <div className="flex flex-wrap gap-2">
                   <button disabled={busy} type="button" onClick={() => runAction(async () => {
                     const res = await exchangeApi.adminImportMarketDatasets();
-                    const items = await exchangeApi.adminListMarketDatasets(); setMarketDatasets(items);
-                    if (items[0]?.id) setDatasetId(String(items[0].id));
-                    const failures = Array.isArray(res.errors) ? res.errors.length : 0;
-                    notify(failures ? "err" : "ok", `Dataset import complete; ${failures} source file validation error(s).`);
+                    const listing = await exchangeApi.adminListMarketDatasets();
+                    setMarketDatasets(listing.datasets);
+                    setDatasetDirectory(listing.directory);
+                    setDatasetFilesOnDisk(listing.files_on_disk);
+                    if (listing.datasets[0]?.id) setDatasetId(String(listing.datasets[0].id));
+                    const failures = res.errors.length;
+                    const rejected = listing.datasets.reduce((sum, d) => sum + d.rejected_record_count, 0);
+                    notify(failures || rejected ? "err" : "ok",
+                      `Import complete: ${listing.datasets.length} dataset(s), ${rejected} rejected record(s), ${failures} file error(s).`);
                   })} className="px-3 py-1.5 rounded border border-terminal-orange text-terminal-orange font-bold">SCAN / IMPORT FILES</button>
                   <select aria-label="Dataset to assign" value={datasetId} onChange={(e) => setDatasetId(e.target.value)}
                     className="min-w-40 flex-1 bg-[#070A10] border border-terminal-border rounded px-2 py-1 text-white">
                     <option value="">No imported dataset</option>
-                    {marketDatasets.map((d) => <option key={String(d.id)} value={String(d.id)}>{String(d.filename)} ({String(d.record_count)} rows)</option>)}
+                    {marketDatasets.map((d) => <option key={d.id} value={d.id}>
+                      {d.filename} ({d.record_count} rows{d.rejected_record_count ? `, ${d.rejected_record_count} rejected` : ""})
+                    </option>)}
                   </select>
                   <select aria-label="Equity for historical OHLC mapping" value={datasetSymbol} onChange={(e) => setDatasetSymbol(e.target.value)}
                     className="bg-[#070A10] border border-terminal-border rounded px-2 py-1 text-white">
                     {["RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"].map((s) => <option key={s}>{s}</option>)}
                   </select>
-                  <input aria-label="Historical record count" type="number" min="1" max="477" value={historicalRecordCount}
-                    onChange={(e) => setHistoricalRecordCount(e.target.value)} className="w-24 bg-[#070A10] border border-terminal-border rounded px-2 py-1 text-white" />
+                  <input aria-label="Historical record count" type="number" min="1"
+                    max={Math.max(1, (marketDatasets.find((d) => d.id === datasetId)?.record_count ?? 478) - 1)}
+                    value={historicalRecordCount}
+                    onChange={(e) => setHistoricalRecordCount(e.target.value)}
+                    className="w-24 bg-[#070A10] border border-terminal-border rounded px-2 py-1 text-white" />
                   <button type="button" disabled={busy || !datasetId || !["DRAFT", "LOBBY"].includes(activeGame?.status ?? "")}
                     onClick={() => runAction(async () => {
+                      const selected = marketDatasets.find((d) => d.id === datasetId);
+                      const recordCount = selected?.record_count ?? 478;
                       const mapped = await exchangeApi.adminMapMarketDataset(selectedGameId, {
                         symbol: datasetSymbol, dataset_id: datasetId,
-                        historical_record_count: Math.max(1, Math.min(477, Math.trunc(toNum(historicalRecordCount, 80)))),
+                        historical_record_count: Math.max(1, Math.min(recordCount - 1, Math.trunc(toNum(historicalRecordCount, 80)))),
                         reason: actionReason,
                       });
-                      notify("ok", `${String(mapped.dataset_filename)} mapped to ${datasetSymbol}; selection saved to audit log.`);
+                      notify("ok", `${String(mapped.dataset_filename)} mapped to ${datasetSymbol}: ${String(mapped.historical_record_count)} historical + ${String(mapped.playback_records)} live rows.`);
                     })} className="px-3 py-1.5 rounded bg-terminal-orange text-black font-bold">MAP TO STOCK</button>
+                  <button type="button" disabled={busy || !datasetAssignment?.mappings.length || !["DRAFT", "LOBBY"].includes(activeGame?.status ?? "")}
+                    onClick={() => runAction(async () => {
+                      await exchangeApi.adminClearMarketDataset(selectedGameId, {
+                        symbol: datasetSymbol, reason: actionReason,
+                      });
+                      notify("ok", `${datasetSymbol} returned to the independent synthetic generator.`);
+                    })} className="px-3 py-1.5 rounded border border-rose-500 text-rose-300 font-bold">RESET</button>
                 </div>
-                <div className="text-[10px] text-terminal-muted">History split default 80 • Remaining source rows replay one per 10-second candle. Changes lock when playback starts.</div>
+                {datasetAssignment?.mappings.length ? (
+                  <div className="rounded border border-terminal-border bg-[#070A10] p-2 font-mono text-[10px] text-slate-300 space-y-1">
+                    {datasetAssignment.mappings.map((m) => <div key={m.symbol} className="flex flex-wrap gap-x-3">
+                      <span className="text-terminal-orange font-bold">{m.symbol}</span>
+                      <span>{m.dataset_filename}</span>
+                      <span>{m.record_count} source rows</span>
+                      <span>history {m.historical_record_count}</span>
+                      <span>live {m.playback_records} × 10s</span>
+                      {m.rejected_record_count > 0 && <span className="text-rose-300">{m.rejected_record_count} rejected</span>}
+                    </div>)}
+                    <div className="text-terminal-muted">
+                      {datasetAssignment.locked
+                        ? "Mapping locked: authoritative playback has started."
+                        : "Mapping editable while the game is in drafting/lobby."}
+                      {" "}Other four equities use the seeded synthetic OHLC generator.
+                    </div>
+                  </div>
+                ) : <div className="text-[10px] text-terminal-muted">
+                  No workbook assigned: all five equities use the independent synthetic OHLC generator.
+                </div>}
+                {(() => {
+                  const selected = marketDatasets.find((d) => d.id === datasetId);
+                  if (!selected) return null;
+                  const bullish = Number(selected.validation?.bullish_candles ?? 0);
+                  const bearish = Number(selected.validation?.bearish_candles ?? 0);
+                  const neutral = Number(selected.validation?.neutral_candles ?? 0);
+                  const failures = Array.isArray(selected.validation?.ohlc_failures)
+                    ? (selected.validation.ohlc_failures as unknown[]).length : 0;
+                  return <div className="rounded border border-terminal-border bg-[#070A10] p-2 font-mono text-[10px] text-slate-300 space-y-1">
+                    <div className="text-white font-bold">{selected.filename} • SHA-256 {selected.sha256.slice(0, 12)}…</div>
+                    <div>{selected.record_count} accepted / {selected.rejected_record_count} rejected • {bullish} bullish, {bearish} bearish, {neutral} neutral candles • {failures} OHLC invariant failures</div>
+                    <div>First: REC {selected.first_record?.sequence_label} O {selected.first_record?.open} H {selected.first_record?.high} L {selected.first_record?.low} C {selected.first_record?.close}</div>
+                    <div>Last: REC {selected.last_record?.sequence_label} O {selected.last_record?.open} H {selected.last_record?.high} L {selected.last_record?.low} C {selected.last_record?.close}</div>
+                    <div className="text-terminal-muted">Source values are persisted exactly; invalid rows are flagged, never repaired.</div>
+                  </div>;
+                })()}
+                <div className="text-[10px] text-terminal-muted">
+                  History split default 80 • Remaining source rows replay one per 10-second candle
+                  ({(478 - 80) * 10}s of coverage by default). Changes lock when playback starts.
+                </div>
               </div>
 
               <div>

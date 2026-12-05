@@ -30,7 +30,17 @@ from app.modules.audit.service import record_audit_event
 from app.modules.auth.schemas import RegisterPlayerRequest
 from app.modules.auth.service import get_user_by_id, register_player
 from app.modules.matching.service import cancel_order, get_order_book_depth
-from app.modules.market_data.ingestion import import_market_data_directory
+from app.modules.market_data.configure import (
+    MarketDataConfigurationError,
+    assign_dataset,
+    clear_dataset_assignment,
+    describe_assignment,
+)
+from app.modules.market_data.ingestion import (
+    DEFAULT_HISTORICAL_DIR,
+    describe_dataset,
+    import_market_data_directory,
+)
 from app.modules.news.schemas import (
     ApproveNewsRequest,
     CreateCustomNewsRequest,
@@ -90,7 +100,13 @@ class ScenarioVariationRequest(BaseModel):
 class MarketDataMappingRequest(BaseModel):
     symbol: str = Field(min_length=1, max_length=20)
     dataset_id: uuid.UUID
-    historical_record_count: int = Field(default=80, ge=1, le=477)
+    # Upper bound is validated against the dataset's own row count, not a constant.
+    historical_record_count: int = Field(default=80, ge=1)
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class MarketDataResetRequest(BaseModel):
+    symbol: str | None = Field(default=None, max_length=20)
     reason: str = Field(min_length=3, max_length=300)
 
 
@@ -174,11 +190,23 @@ async def _serialize_news_event_admin(
 @router.get("/market-data/datasets")
 async def api_admin_list_market_datasets(
     admin: User = Depends(require_admin), session: AsyncSession = Depends(get_db_session),
-) -> list[dict[str, Any]]:
-    datasets = (await session.execute(select(MarketDataSet).order_by(desc(MarketDataSet.imported_at)))).scalars().all()
-    return [{"id": str(d.id), "filename": d.source_filename, "format": d.source_format,
-        "record_count": d.record_count, "sha256": d.sha256, "imported_at": d.imported_at.isoformat()}
-        for d in datasets]
+) -> dict[str, Any]:
+    """Imported datasets with record counts, validation results and source extremes."""
+    datasets = (
+        await session.execute(select(MarketDataSet).order_by(desc(MarketDataSet.imported_at)))
+    ).scalars().all()
+    settings = get_settings()
+    directory = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else DEFAULT_HISTORICAL_DIR
+    present = sorted(
+        p.name for p in Path(directory).glob("*")
+        if p.is_file() and p.suffix.lower() in {".xlsx", ".xlsm", ".xls", ".csv"}
+    ) if Path(directory).exists() else []
+    return {
+        "directory": str(directory),
+        "files_on_disk": present,
+        "workbook_present": any(name.lower().startswith("mtt beta data") for name in present),
+        "datasets": [await describe_dataset(session, item) for item in datasets],
+    }
 
 
 @router.post("/market-data/import")
@@ -186,10 +214,23 @@ async def api_admin_import_market_datasets(
     admin: User = Depends(require_admin), session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     settings = get_settings()
-    data_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else Path(__file__).resolve().parents[4] / "data" / "market" / "historical"
+    data_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else DEFAULT_HISTORICAL_DIR
     async with atomic_tx(session):
         result = await import_market_data_directory(session, data_dir)
     return result
+
+
+@router.get("/games/{game_id}/market-data")
+async def api_admin_game_market_data(
+    game_id: uuid.UUID,
+    admin: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Current dataset-to-equity assignment for a game."""
+    game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one_or_none()
+    if game is None:
+        raise ResourceNotFoundError("Game not found.")
+    return await describe_assignment(session, game)
 
 
 @router.put("/games/{game_id}/market-data")
@@ -202,39 +243,49 @@ async def api_admin_map_market_dataset(
         game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
         if game is None:
             raise ResourceNotFoundError("Game not found.")
-        if game.status not in ("DRAFT", "LOBBY") or game.trajectory_generated_at is not None:
-            raise InvalidGamePhaseError("Market data mapping is locked after game market initialization.")
-        stock = (await session.execute(select(Stock).where(
-            Stock.game_id == game_id, Stock.symbol == req.symbol.strip().upper()
-        ))).scalar_one_or_none()
-        if stock is None:
-            raise ResourceNotFoundError("Selected equity does not exist in this game.")
-        dataset = (await session.execute(select(MarketDataSet).where(
-            MarketDataSet.id == req.dataset_id
-        ))).scalar_one_or_none()
-        if dataset is None:
-            raise ResourceNotFoundError("Imported market dataset not found.")
-        if req.historical_record_count >= dataset.record_count:
-            raise InvalidGamePhaseError("Historical split must leave at least one source row for live playback.")
-        mapping = (await session.execute(select(GameStockMarketData).where(
-            GameStockMarketData.game_id == game_id, GameStockMarketData.stock_id == stock.id
-        ).with_for_update())).scalar_one_or_none()
-        before = {"dataset_id": str(mapping.dataset_id), "historical_record_count": mapping.historical_record_count} if mapping else None
-        if mapping is None:
-            mapping = GameStockMarketData(game_id=game_id, stock_id=stock.id,
-                dataset_id=dataset.id, historical_record_count=req.historical_record_count)
-            session.add(mapping)
-        else:
-            mapping.dataset_id = dataset.id
-            mapping.historical_record_count = req.historical_record_count
-        await record_audit_event(session, actor_user_id=admin.id, actor_role=admin.role,
-            action_type="MARKET_DATASET_MAPPED", target_type="GAME_STOCK", target_id=f"{game_id}:{stock.symbol}",
-            game_id=game_id, before_state=before,
-            after_state={"symbol": stock.symbol, "dataset_id": str(dataset.id),
-                         "historical_record_count": req.historical_record_count}, reason=req.reason)
-        return {"game_id": str(game_id), "symbol": stock.symbol, "dataset_id": str(dataset.id),
-            "dataset_filename": dataset.source_filename, "historical_record_count": req.historical_record_count,
-            "playback_records": dataset.record_count-req.historical_record_count}
+        before = await describe_assignment(session, game)
+        try:
+            result = await assign_dataset(
+                session,
+                game=game,
+                symbol=req.symbol,
+                dataset_id=req.dataset_id,
+                historical_record_count=req.historical_record_count,
+            )
+        except MarketDataConfigurationError as exc:
+            raise InvalidGamePhaseError(str(exc)) from exc
+        await record_audit_event(
+            session, actor_user_id=admin.id, actor_role=admin.role,
+            action_type="MARKET_DATASET_MAPPED", target_type="GAME_STOCK",
+            target_id=f"{game_id}:{result['symbol']}", game_id=game_id,
+            before_state=before, after_state=result, reason=req.reason,
+        )
+        return result
+
+
+@router.delete("/games/{game_id}/market-data")
+async def api_admin_clear_market_dataset(
+    game_id: uuid.UUID, req: MarketDataResetRequest,
+    admin: User = Depends(require_admin), session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Detach an Excel mapping so the equity returns to synthetic generation."""
+    async with atomic_tx(session):
+        await acquire_game_lifecycle_lock(session, game_id)
+        game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
+        if game is None:
+            raise ResourceNotFoundError("Game not found.")
+        before = await describe_assignment(session, game)
+        try:
+            result = await clear_dataset_assignment(session, game=game, symbol=req.symbol)
+        except MarketDataConfigurationError as exc:
+            raise InvalidGamePhaseError(str(exc)) from exc
+        await record_audit_event(
+            session, actor_user_id=admin.id, actor_role=admin.role,
+            action_type="MARKET_DATASET_CLEARED", target_type="GAME",
+            target_id=str(game_id), game_id=game_id,
+            before_state=before, after_state=result, reason=req.reason,
+        )
+        return result
 
 
 @router.get("/scenarios")
