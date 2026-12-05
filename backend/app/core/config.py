@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+asyncpg://mtt_user:mtt_password@localhost:5432/mtt_exchange"
     USE_EMBEDDED_POSTGRES: bool = True
     EMBEDDED_POSTGRES_DIR: str = str(Path.home() / ".cache" / "mtt_pgdata")
+    MARKET_DATA_DIR: str | None = None
 
     REDIS_URL: str = "redis://localhost:6379/0"
     USE_FAKE_REDIS_FALLBACK: bool = True

@@ -66,7 +66,7 @@ async def _notify_after_order_change(
         await ws_hub.broadcast_public(
             game_id=game_id,
             channel=f"public:trades:{symbol}",
-            event="TRADE_PRINT",
+            event="TRADE_EXECUTED",
             phase=game.status,
             game_elapsed_ms=clock.trading_elapsed_ms,
             payload={
@@ -274,6 +274,8 @@ async def api_my_portfolio(
                 "total_shares": total_l,
                 "avg_entry_price": str(to_dec(h.avg_entry_price)),
                 "mark_price": str(mark_px),
+                "last_traded_price": str(to_dec(ref.last_traded_price)) if ref.has_trades else None,
+                "has_trades": ref.has_trades,
                 "market_value": str(mkt_val),
                 "unrealized_pnl": str(unrl),
                 "realized_pnl": str(to_dec(h.realized_pnl)),
@@ -282,6 +284,8 @@ async def api_my_portfolio(
         short_info = compute_short_position_metrics(sp, mark_px, game.maintenance_margin_ratio)
         short_info["symbol"] = st.symbol
         short_info["company_name"] = st.company_name
+        short_info["last_traded_price"] = str(to_dec(ref.last_traded_price)) if ref.has_trades else None
+        short_info["has_trades"] = ref.has_trades
         short_positions.append(short_info)
 
     return {

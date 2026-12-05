@@ -76,12 +76,17 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 export function normalizeClock(raw: Record<string, unknown>, tradingSec = 2700, settleSec = 300): ClockInfo {
   const status = (raw?.status as GameStatus) || "LOBBY";
   const remMs = Number(raw?.phase_remaining_ms ?? 0);
+  const serverTime = String(raw?.server_ts ?? new Date().toISOString());
+  const serverEpoch = Date.parse(serverTime);
+  const phaseEnd = Number.isFinite(serverEpoch) ? new Date(serverEpoch + Math.max(0, remMs)).toISOString() : null;
+  const elapsedMs = status === "SHORT_SETTLEMENT" ? Number(raw?.settlement_elapsed_ms ?? 0) : Number(raw?.trading_elapsed_ms ?? 0);
+  const phaseStart = Number.isFinite(serverEpoch) ? new Date(serverEpoch - Math.max(0, elapsedMs)).toISOString() : null;
   return {
     game_id: String(raw?.game_id ?? ""),
     status,
-    server_time: String(raw?.server_ts ?? new Date().toISOString()),
-    phase_started_at: null,
-    phase_ends_at: null,
+    server_time: serverTime,
+    phase_started_at: phaseStart,
+    phase_ends_at: phaseEnd,
     remaining_phase_sec: Math.max(0, Math.ceil(remMs / 1000)),
     trading_duration_sec: tradingSec,
     settlement_duration_sec: settleSec,
@@ -370,7 +375,7 @@ export const exchangeApi = {
 
   getCandles: async (gameId: string, symbol: string, window: "1m" | "5m" | "session" = "session") => {
     const arr = await request<CandleBar[]>(
-      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=60&window=${window}&limit=1000`
+      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=10&window=${window}&limit=2000`
     );
     return { symbol, window, candles: arr };
   },
@@ -411,6 +416,8 @@ export const exchangeApi = {
         total_quantity: Number(h.total_shares ?? 0),
         avg_entry_price: String(h.avg_entry_price ?? "1000"),
         mtm_price: String(h.mark_price ?? "1000"),
+        last_traded_price: h.last_traded_price == null ? null : String(h.last_traded_price),
+        has_trades: Boolean(h.has_trades),
         market_value: String(h.market_value ?? "0"),
         unrealized_pnl: String(h.unrealized_pnl ?? "0"),
       })),
@@ -421,6 +428,8 @@ export const exchangeApi = {
         reserved_cover_quantity: Number(sp.pending_cover_shares ?? 0),
         avg_short_price: String(sp.opening_price ?? "0"),
         mtm_price: String(sp.current_market_price ?? "1000"),
+        last_traded_price: sp.last_traded_price == null ? null : String(sp.last_traded_price),
+        has_trades: Boolean(sp.has_trades),
         short_liability: String(sp.current_liability ?? "0"),
         sale_proceeds_locked: String(sp.sale_proceeds ?? "0"),
         margin_collateral_locked: String(sp.margin_collateral ?? "0"),
@@ -503,12 +512,12 @@ export const exchangeApi = {
       trades: arr.map(
         (t): TradeRecord => ({
           trade_id: String(t.id ?? t.trade_id ?? ""),
+          order_id: t.order_id == null ? null : String(t.order_id),
           symbol: String(t.symbol ?? ""),
-          role: String(t.side) === "BUY" ? "BUYER" : "SELLER",
+          side: String(t.side) === "BUY" ? "BUY" : "SELL",
           price: String(t.price ?? "0"),
           quantity: Number(t.quantity ?? 0),
           notional: String(t.gross_amount ?? "0"),
-          counterparty_code: String(t.counterparty_code ?? "MTT-PEER"),
           is_forced_liquidation: String(t.execution_kind ?? "").includes("LIQUIDATION"),
           executed_at: String(t.executed_at ?? new Date().toISOString()),
         })
@@ -519,6 +528,17 @@ export const exchangeApi = {
   // Admin Control Room Endpoints
   adminListScenarios: async (): Promise<Array<Record<string, unknown>>> =>
     request<Array<Record<string, unknown>>>("/api/v1/admin/scenarios"),
+
+  adminListMarketDatasets: async (): Promise<Array<Record<string, unknown>>> =>
+    request<Array<Record<string, unknown>>>("/api/v1/admin/market-data/datasets"),
+
+  adminImportMarketDatasets: async (): Promise<Record<string, unknown>> =>
+    request<Record<string, unknown>>("/api/v1/admin/market-data/import", { method: "POST" }),
+
+  adminMapMarketDataset: async (gameId: string, payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>(`/api/v1/admin/games/${gameId}/market-data`, {
+      method: "PUT", body: JSON.stringify(payload),
+    }),
 
   adminPreviewScenario: async (scenarioId: string, seed?: number): Promise<Record<string, unknown>> =>
     request<Record<string, unknown>>(`/api/v1/admin/scenarios/${scenarioId}/preview${seed != null ? `?seed=${seed}` : ""}`),

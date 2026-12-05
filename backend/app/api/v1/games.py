@@ -29,6 +29,7 @@ from app.models.stock import CompanyProfile, Stock
 from app.models.user import User
 from app.modules.accounting.service import compute_participant_valuation
 from app.modules.matching.service import get_order_book_depth, serialize_order
+from app.modules.market_data.playback import get_market_candle_series, market_elapsed_seconds
 from app.modules.settlement.service import build_and_persist_leaderboard
 from app.modules.shorting.service import compute_short_position_metrics
 from app.modules.tournament.service import (
@@ -425,6 +426,17 @@ async def api_stock_candles(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[dict[str, Any]]:
+    if interval_sec == 10:
+        async with atomic_tx(session):
+            game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one_or_none()
+            stock = (await session.execute(select(Stock).where(
+                Stock.game_id == game_id, Stock.symbol == symbol.strip().upper()
+            ))).scalar_one_or_none()
+            if game is None or stock is None:
+                raise ResourceNotFoundError("Game or stock not found.")
+            return await get_market_candle_series(session, game=game, stock=stock,
+                now=datetime.now(timezone.utc), limit=limit)
+
     iv = 5 if window in ("1m", "5m") else 60
     stock = (
         await session.execute(
@@ -615,7 +627,12 @@ async def api_full_resync_state(
             )
         ).scalar_one()
     )
+    now = datetime.now(timezone.utc)
     stocks = await build_stocks_watchlist(session, game_id)
+    stock_rows = (await session.execute(select(Stock).where(Stock.game_id == game_id).order_by(Stock.symbol))).scalars().all()
+    market_candles = {stock.symbol: await get_market_candle_series(
+        session, game=game, stock=stock, now=now, limit=2000
+    ) for stock in stock_rows}
     news = await api_released_news(game_id, user, session)
     seq = await redis_bus.current_game_seq(game_id)
 
@@ -643,10 +660,23 @@ async def api_full_resync_state(
             for o in ords
         ]
 
+    portfolio_snapshot = None
+    if gp and gp.allocation_initialized:
+        valuation = await compute_participant_valuation(session, game_id=game_id,
+            game_participant_id=gp.id, initial_net_worth=game.initial_net_worth,
+            use_final_settlement_price=game.status == GameStatus.COMPLETED.value)
+        portfolio_snapshot = {"available_cash": str(valuation.available_cash),
+            "order_reserved_cash": str(valuation.order_reserved_cash),
+            "net_worth": str(valuation.net_worth), "starting_net_worth": str(game.initial_net_worth)}
+    await session.commit()
     return {
         "last_seq": seq,
         "game": _serialize_game_summary(game, cnt, gp is not None and gp.allocation_initialized),
+        "server_time": now.isoformat(),
+        "market_elapsed_sec": market_elapsed_seconds(game, now),
+        "market_candles": market_candles,
         "stocks": stocks,
+        "portfolio": portfolio_snapshot,
         "news": news[:40],
         "open_orders": open_orders_out,
     }

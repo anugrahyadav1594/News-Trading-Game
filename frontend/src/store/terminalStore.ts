@@ -77,6 +77,12 @@ let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let fallbackSyncInterval: ReturnType<typeof setInterval> | null = null;
 let currentStreamGameId: string | null = null;
 
+function mergeCandle(existing: CandleBar[], incoming: CandleBar): CandleBar[] {
+  const byTime = new Map(existing.map((item) => [item.time, item]));
+  byTime.set(incoming.time, { ...byTime.get(incoming.time), ...incoming });
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
+
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   games: [],
   activeGameId: null,
@@ -309,7 +315,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
           const eventName: string = msg.event || msg.type || "";
           const payload = (msg.payload || msg.data || {}) as Record<string, unknown>;
 
-          if (eventName === "CLOCK_SYNC") {
+          if (eventName === "CLOCK_SYNC" || eventName === "GAME_TIME_UPDATE") {
             const gm = get().activeGame;
             const nextClock = normalizeClock(
               payload,
@@ -326,7 +332,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             if (prevStatus && prevStatus !== nextClock.status) {
               get().refreshAllData();
             }
-          } else if (eventName === "MARKET_TICK" && Array.isArray(payload.stocks)) {
+          } else if ((eventName === "MARKET_TICK" || eventName === "MARKET_PRICE_UPDATE") && Array.isArray(payload.stocks)) {
             set((s) => {
               const incomingMap = new Map<string, StockMarketItem>();
               for (const rawSt of payload.stocks as Array<Record<string, unknown>>) {
@@ -342,12 +348,13 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
                 }),
               };
             });
-            get().refreshPrivateData();
-            exchangeApi
-              .getCandles(gameId, get().selectedSymbol, get().candleWindow)
-              .then((r) => set({ candles: r.candles }))
-              .catch(() => {});
-          } else if (eventName === "ORDERBOOK_SNAPSHOT" || eventName === "ORDERBOOK_L2") {
+          } else if (eventName === "CANDLE_UPDATE" || eventName === "CANDLE_COMPLETED") {
+            const symbol = String(payload.symbol ?? "");
+            const candle = payload.candle as unknown as CandleBar | undefined;
+            if (symbol === get().selectedSymbol && candle && Number.isFinite(candle.time)) {
+              set((state) => ({ candles: mergeCandle(state.candles, candle) }));
+            }
+          } else if (eventName === "ORDER_BOOK_UPDATED" || eventName === "ORDERBOOK_SNAPSHOT" || eventName === "ORDERBOOK_L2") {
             if (payload.symbol === get().selectedSymbol) {
               set({
                 orderBook: {
@@ -392,6 +399,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
                   : `Game entered ${newSt}`,
             });
             get().refreshAllData();
+          } else if (eventName === "TRADE_EXECUTED") {
+            get().refreshPrivateData();
+            if (payload.symbol === get().selectedSymbol) get().refreshSymbolData();
           } else if (eventName === "ORDER_UPDATED" || eventName === "PORTFOLIO_SYNC") {
             get().refreshPrivateData();
             get().refreshSymbolData();
@@ -431,7 +441,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       } else {
         state.refreshPrivateData();
       }
-    }, 4500);
+    }, 1000);
   },
 
   disconnectStream: () => {

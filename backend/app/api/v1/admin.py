@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from decimal import Decimal
 from typing import Any
 from fastapi import APIRouter, Depends, Query
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
 from app.api.v1.games import _serialize_game_summary, build_stocks_watchlist
+from app.core.config import get_settings
 from app.core.decimal_utils import to_dec
 from app.core.exceptions import InvalidGamePhaseError, ResourceNotFoundError
 from app.db.locks import acquire_game_lifecycle_lock, acquire_stock_matching_lock
@@ -16,7 +18,7 @@ from app.db.session import atomic_tx, get_db_session
 from app.models.audit import AuditLog
 from app.models.enums import OrderStatus, UserRole
 from app.models.game import Game, GameParticipant
-from app.models.market import MarketReferencePrice
+from app.models.market import GameStockMarketData, MarketDataRecord, MarketDataSet, MarketReferencePrice
 from app.models.scenario import MarketScenario
 from app.models.news import EventImpactMapping, NewsCategoryRecord, NewsEvent
 from app.models.order import Order, Trade
@@ -28,6 +30,7 @@ from app.modules.audit.service import record_audit_event
 from app.modules.auth.schemas import RegisterPlayerRequest
 from app.modules.auth.service import get_user_by_id, register_player
 from app.modules.matching.service import cancel_order, get_order_book_depth
+from app.modules.market_data.ingestion import import_market_data_directory
 from app.modules.news.schemas import (
     ApproveNewsRequest,
     CreateCustomNewsRequest,
@@ -82,6 +85,13 @@ class ScenarioVariationRequest(BaseModel):
     seed: int = Field(ge=0, le=9223372036854775807)
     market_sentiment: float | None = Field(default=None, ge=-2.0, le=2.0)
     volatility_scale: float | None = Field(default=None, ge=0.1, le=5.0)
+
+
+class MarketDataMappingRequest(BaseModel):
+    symbol: str = Field(min_length=1, max_length=20)
+    dataset_id: uuid.UUID
+    historical_record_count: int = Field(default=80, ge=1, le=477)
+    reason: str = Field(min_length=3, max_length=300)
 
 
 class ScenarioSelectionRequest(BaseModel):
@@ -159,6 +169,72 @@ async def _serialize_news_event_admin(
             for m in mappings
         ],
     }
+
+
+@router.get("/market-data/datasets")
+async def api_admin_list_market_datasets(
+    admin: User = Depends(require_admin), session: AsyncSession = Depends(get_db_session),
+) -> list[dict[str, Any]]:
+    datasets = (await session.execute(select(MarketDataSet).order_by(desc(MarketDataSet.imported_at)))).scalars().all()
+    return [{"id": str(d.id), "filename": d.source_filename, "format": d.source_format,
+        "record_count": d.record_count, "sha256": d.sha256, "imported_at": d.imported_at.isoformat()}
+        for d in datasets]
+
+
+@router.post("/market-data/import")
+async def api_admin_import_market_datasets(
+    admin: User = Depends(require_admin), session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    settings = get_settings()
+    data_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else Path(__file__).resolve().parents[4] / "data" / "market" / "historical"
+    async with atomic_tx(session):
+        result = await import_market_data_directory(session, data_dir)
+    return result
+
+
+@router.put("/games/{game_id}/market-data")
+async def api_admin_map_market_dataset(
+    game_id: uuid.UUID, req: MarketDataMappingRequest,
+    admin: User = Depends(require_admin), session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    async with atomic_tx(session):
+        await acquire_game_lifecycle_lock(session, game_id)
+        game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
+        if game is None:
+            raise ResourceNotFoundError("Game not found.")
+        if game.status not in ("DRAFT", "LOBBY") or game.trajectory_generated_at is not None:
+            raise InvalidGamePhaseError("Market data mapping is locked after game market initialization.")
+        stock = (await session.execute(select(Stock).where(
+            Stock.game_id == game_id, Stock.symbol == req.symbol.strip().upper()
+        ))).scalar_one_or_none()
+        if stock is None:
+            raise ResourceNotFoundError("Selected equity does not exist in this game.")
+        dataset = (await session.execute(select(MarketDataSet).where(
+            MarketDataSet.id == req.dataset_id
+        ))).scalar_one_or_none()
+        if dataset is None:
+            raise ResourceNotFoundError("Imported market dataset not found.")
+        if req.historical_record_count >= dataset.record_count:
+            raise InvalidGamePhaseError("Historical split must leave at least one source row for live playback.")
+        mapping = (await session.execute(select(GameStockMarketData).where(
+            GameStockMarketData.game_id == game_id, GameStockMarketData.stock_id == stock.id
+        ).with_for_update())).scalar_one_or_none()
+        before = {"dataset_id": str(mapping.dataset_id), "historical_record_count": mapping.historical_record_count} if mapping else None
+        if mapping is None:
+            mapping = GameStockMarketData(game_id=game_id, stock_id=stock.id,
+                dataset_id=dataset.id, historical_record_count=req.historical_record_count)
+            session.add(mapping)
+        else:
+            mapping.dataset_id = dataset.id
+            mapping.historical_record_count = req.historical_record_count
+        await record_audit_event(session, actor_user_id=admin.id, actor_role=admin.role,
+            action_type="MARKET_DATASET_MAPPED", target_type="GAME_STOCK", target_id=f"{game_id}:{stock.symbol}",
+            game_id=game_id, before_state=before,
+            after_state={"symbol": stock.symbol, "dataset_id": str(dataset.id),
+                         "historical_record_count": req.historical_record_count}, reason=req.reason)
+        return {"game_id": str(game_id), "symbol": stock.symbol, "dataset_id": str(dataset.id),
+            "dataset_filename": dataset.source_filename, "historical_record_count": req.historical_record_count,
+            "playback_records": dataset.record_count-req.historical_record_count}
 
 
 @router.get("/scenarios")

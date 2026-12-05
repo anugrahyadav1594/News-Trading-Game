@@ -63,6 +63,10 @@ export default function AdminControlRoomPage() {
   const [newMaintMargin, setNewMaintMargin] = useState("0.25");
   const [newInitialCash, setNewInitialCash] = useState("500000");
   const [scenarios, setScenarios] = useState<Array<Record<string, unknown>>>([]);
+  const [marketDatasets, setMarketDatasets] = useState<Array<Record<string, unknown>>>([]);
+  const [datasetSymbol, setDatasetSymbol] = useState("RELIANCE");
+  const [datasetId, setDatasetId] = useState("");
+  const [historicalRecordCount, setHistoricalRecordCount] = useState("80");
   const [newScenarioId, setNewScenarioId] = useState("");
   const [newScenarioSeed, setNewScenarioSeed] = useState("81357");
   const [scenarioPreview, setScenarioPreview] = useState<Record<string, unknown> | null>(null);
@@ -153,6 +157,14 @@ export default function AdminControlRoomPage() {
       }
     }).catch((err) => notify("err", err instanceof Error ? err.message : "Failed to load market scenarios"));
   }, [hydrated, user?.role, newScenarioId]);
+
+  useEffect(() => {
+    if (!hydrated || user?.role !== "ADMIN") return;
+    exchangeApi.adminListMarketDatasets().then((items) => {
+      setMarketDatasets(items);
+      if (!datasetId && items[0]?.id) setDatasetId(String(items[0].id));
+    }).catch((err) => notify("err", err instanceof Error ? err.message : "Failed to load historical datasets"));
+  }, [hydrated, user?.role, datasetId]);
 
   useEffect(() => {
     if (!selectedGameId || user?.role !== "ADMIN") return;
@@ -890,6 +902,41 @@ export default function AdminControlRoomPage() {
                     className="px-3 py-1.5 rounded bg-terminal-orange text-black font-bold">SAVE SCENARIO</button>
                 </div>
                 <p className="text-[10px] text-terminal-muted">Scenario changes are locked when authoritative trajectory playback begins. Replay seed and override reason are audited.</p>
+              </div>
+
+              <div className="rounded border border-terminal-border p-3 space-y-2">
+                <div className="font-bold text-white uppercase">Historical OHLC dataset mapping</div>
+                <p className="text-[10px] text-terminal-muted">Drop Excel/CSV files into data/market/historical, then import. The workbook sequence is kept as record numbers, not calendar dates.</p>
+                <div className="flex flex-wrap gap-2">
+                  <button disabled={busy} type="button" onClick={() => runAction(async () => {
+                    const res = await exchangeApi.adminImportMarketDatasets();
+                    const items = await exchangeApi.adminListMarketDatasets(); setMarketDatasets(items);
+                    if (items[0]?.id) setDatasetId(String(items[0].id));
+                    const failures = Array.isArray(res.errors) ? res.errors.length : 0;
+                    notify(failures ? "err" : "ok", `Dataset import complete; ${failures} source file validation error(s).`);
+                  })} className="px-3 py-1.5 rounded border border-terminal-orange text-terminal-orange font-bold">SCAN / IMPORT FILES</button>
+                  <select aria-label="Dataset to assign" value={datasetId} onChange={(e) => setDatasetId(e.target.value)}
+                    className="min-w-40 flex-1 bg-[#070A10] border border-terminal-border rounded px-2 py-1 text-white">
+                    <option value="">No imported dataset</option>
+                    {marketDatasets.map((d) => <option key={String(d.id)} value={String(d.id)}>{String(d.filename)} ({String(d.record_count)} rows)</option>)}
+                  </select>
+                  <select aria-label="Equity for historical OHLC mapping" value={datasetSymbol} onChange={(e) => setDatasetSymbol(e.target.value)}
+                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1 text-white">
+                    {["RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"].map((s) => <option key={s}>{s}</option>)}
+                  </select>
+                  <input aria-label="Historical record count" type="number" min="1" max="477" value={historicalRecordCount}
+                    onChange={(e) => setHistoricalRecordCount(e.target.value)} className="w-24 bg-[#070A10] border border-terminal-border rounded px-2 py-1 text-white" />
+                  <button type="button" disabled={busy || !datasetId || !["DRAFT", "LOBBY"].includes(activeGame?.status ?? "")}
+                    onClick={() => runAction(async () => {
+                      const mapped = await exchangeApi.adminMapMarketDataset(selectedGameId, {
+                        symbol: datasetSymbol, dataset_id: datasetId,
+                        historical_record_count: Math.max(1, Math.min(477, Math.trunc(toNum(historicalRecordCount, 80)))),
+                        reason: actionReason,
+                      });
+                      notify("ok", `${String(mapped.dataset_filename)} mapped to ${datasetSymbol}; selection saved to audit log.`);
+                    })} className="px-3 py-1.5 rounded bg-terminal-orange text-black font-bold">MAP TO STOCK</button>
+                </div>
+                <div className="text-[10px] text-terminal-muted">History split default 80 • Remaining source rows replay one per 10-second candle. Changes lock when playback starts.</div>
               </div>
 
               <div>

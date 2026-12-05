@@ -84,6 +84,7 @@ export interface StockMarketItem {
   short_position_limit: number;
   exposure_profile?: Record<string, number>;
   last_traded_price: string | null;
+  has_trades?: boolean;
   fundamental_ref_price: string;
   official_mtm_price: string;
   best_bid: string | null;
@@ -128,6 +129,11 @@ export interface CandleBar {
   ref_price?: number;
   mtm_price?: number;
   is_pre_session?: boolean;
+  is_final?: boolean;
+  is_synthetic?: boolean;
+  source_sequence_no?: number | null;
+  sequence_no?: number;
+  formation_elapsed_sec?: number;
   event_markers?: Array<{ event_id: string; time: number; headline: string; news_type: string; symbol: string }>;
 }
 
@@ -139,6 +145,8 @@ export interface LongHoldingItem {
   total_quantity: number;
   avg_entry_price: string;
   mtm_price: string;
+  last_traded_price?: string | null;
+  has_trades?: boolean;
   market_value: string;
   unrealized_pnl: string;
 }
@@ -150,6 +158,8 @@ export interface ShortPositionItem {
   reserved_cover_quantity: number;
   avg_short_price: string;
   mtm_price: string;
+  last_traded_price?: string | null;
+  has_trades?: boolean;
   short_liability: string;
   sale_proceeds_locked: string;
   margin_collateral_locked: string;
@@ -204,12 +214,12 @@ export interface OrderRecord {
 
 export interface TradeRecord {
   trade_id: string;
+  order_id: string | null;
   symbol: string;
-  role: "BUYER" | "SELLER";
+  side: "BUY" | "SELL";
   price: string;
   quantity: number;
   notional: string;
-  counterparty_code: string;
   is_forced_liquidation: boolean;
   executed_at: string;
 }

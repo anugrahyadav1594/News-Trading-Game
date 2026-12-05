@@ -10,6 +10,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    String,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -76,3 +77,74 @@ class MarketPriceHistory(Base):
     trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_pre_session: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     event_markers: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+
+
+class MarketDataSet(Base):
+    """Imported source file identity and validation summary; source rows remain immutable."""
+    __tablename__ = "market_data_sets"
+    __table_args__ = (UniqueConstraint("sha256", name="uq_market_data_sets_sha256"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    source_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_format: Mapped[str] = mapped_column(String(16), nullable=False)
+    record_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    sequence_column: Mapped[str] = mapped_column(String(64), nullable=False)
+    imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class MarketDataRecord(Base):
+    """Exact OHLC source row with original sequence label and raw values for auditing."""
+    __tablename__ = "market_data_records"
+    __table_args__ = (
+        UniqueConstraint("dataset_id", "sequence_no", name="uq_market_data_record_sequence"),
+        Index("ix_market_data_records_dataset_sequence", "dataset_id", "sequence_no"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    dataset_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("market_data_sets.id", ondelete="CASCADE"), nullable=False)
+    sequence_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_date_value: Mapped[str] = mapped_column(String(128), nullable=False)
+    open_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    high_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    low_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    close_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    source_values: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
+class GameStockMarketData(Base):
+    """Admin-controlled dataset-to-instrument assignment for a particular game."""
+    __tablename__ = "game_stock_market_data"
+    __table_args__ = (UniqueConstraint("game_id", "stock_id", name="uq_game_stock_market_data"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    game_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("games.id", ondelete="CASCADE"), nullable=False)
+    stock_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("stocks.id", ondelete="CASCADE"), nullable=False)
+    dataset_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("market_data_sets.id"), nullable=False)
+    historical_record_count: Mapped[int] = mapped_column(Integer, nullable=False, default=80)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class MarketCandle(Base):
+    """Durable 10-second candles; completed records are immutable after commit."""
+    __tablename__ = "market_candles"
+    __table_args__ = (
+        UniqueConstraint("game_id", "stock_id", "candle_index", name="uq_market_candle_game_stock_index"),
+        Index("ix_market_candles_playback", "game_id", "stock_id", "candle_index"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    game_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("games.id", ondelete="CASCADE"), nullable=False)
+    stock_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("stocks.id", ondelete="CASCADE"), nullable=False)
+    candle_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    elapsed_start_sec: Mapped[int] = mapped_column(Integer, nullable=False)
+    open_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    high_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    low_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    close_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    volume: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    is_final: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    source_sequence_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)

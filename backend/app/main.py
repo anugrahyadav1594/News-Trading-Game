@@ -19,6 +19,7 @@ from app.core.logging import configure_logging, correlation_id_ctx
 from app.core.redis_bus import redis_bus
 from app.db.session import close_db_engine, get_active_database_url, get_session_factory, init_db_engine
 from app.modules.auth.service import ensure_admin_user
+from app.modules.market_data.ingestion import import_market_data_directory
 from app.modules.scenarios.engine import ensure_default_scenarios
 from app.modules.tournament.seed_demo import ensure_demo_tournament_seeded
 from app.modules.tournament.service import ensure_legacy_market_histories
@@ -76,6 +77,13 @@ async def lifespan(app: FastAPI):
     async with factory() as session:
         async with session.begin():
             await ensure_default_scenarios(session)
+            historical_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else Path(__file__).resolve().parents[2] / "data" / "market" / "historical"
+            try:
+                results = await import_market_data_directory(session, historical_dir)
+                for result in results:
+                    logger.info("Historical market data import checked", extra={"structured": result})
+            except Exception:
+                logger.exception("Historical market data ingestion rejected one or more files")
 
     await _bootstrap_admin_account(settings.BOOTSTRAP_ADMIN_EMAIL, settings.BOOTSTRAP_ADMIN_PASSWORD)
 

@@ -28,8 +28,8 @@ const NAV_ITEMS: Array<{ id: PlayerTab; label: string; icon: React.ComponentType
   { id: "LOBBY", label: "Lobby", icon: LayoutGrid },
   { id: "TERMINAL", label: "Trading Floor", icon: Activity },
   { id: "STOCK_DETAIL", label: "Stock Profile", icon: BarChart3 },
-  { id: "PORTFOLIO", label: "Portfolio & Risk", icon: Wallet },
-  { id: "HISTORY", label: "Orders & Fills", icon: History },
+  { id: "PORTFOLIO", label: "Account Summary", icon: Wallet },
+  { id: "HISTORY", label: "Order History", icon: History },
 ];
 
 export function TopCommandBar() {
@@ -54,12 +54,21 @@ export function TopCommandBar() {
 
   useEffect(() => {
     if (!clock) return;
+    const updateFromServerDeadline = () => {
+      if (!clock.phase_ends_at) {
+        setDisplaySec(clock.remaining_phase_sec);
+        return;
+      }
+      const serverEpoch = Date.parse(clock.server_time);
+      const deadline = Date.parse(clock.phase_ends_at);
+      const offset = Number.isFinite(serverEpoch) ? serverEpoch - Date.now() : 0;
+      setDisplaySec(Math.max(0, Math.ceil((deadline - (Date.now() + offset)) / 1000)));
+    };
+    updateFromServerDeadline();
     if (clock.status !== "MAIN_TRADING" && clock.status !== "SHORT_SETTLEMENT") return;
-    const t = setInterval(() => {
-      setDisplaySec((prev) => Math.max(0, prev - 1));
-    }, 1000);
-    return () => clearInterval(t);
-  }, [clock?.status]);
+    const timer = setInterval(updateFromServerDeadline, 250);
+    return () => clearInterval(timer);
+  }, [clock?.status, clock?.server_time, clock?.phase_ends_at, clock?.remaining_phase_sec]);
 
   const netWorth = toNum(portfolio?.net_worth, 500000);
   const netPnl = netWorth - toNum(portfolio?.starting_net_worth, 500000);

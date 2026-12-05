@@ -12,6 +12,7 @@ from app.models.game import Game
 from app.models.market import MarketReferencePrice
 from app.models.stock import Stock
 from app.modules.matching.service import get_order_book_depth
+from app.modules.market_data.playback import market_elapsed_seconds, playback_market_second
 from app.modules.pricing.service import apply_stochastic_market_tick, recompute_stock_market_metrics
 from app.modules.scenarios.exchange import process_scenario_open_orders
 from app.modules.realtime.hub import ws_hub
@@ -67,6 +68,9 @@ class BackgroundEngineLoops:
                 for gid in active_games:
                     changed_market_symbols: list[str] = []
                     scenario_fills = []
+                    candle_updates: list[tuple[str, dict]] = []
+                    completed_candles: list[tuple[str, dict]] = []
+                    market_snapshot: list[dict] = []
                     async with factory() as session:
                         async with session.begin():
                             triggered = await tick_authoritative_game_clock(session, gid)
@@ -105,11 +109,19 @@ class BackgroundEngineLoops:
                                         if fills:
                                             scenario_fills.extend((st.symbol, fill) for fill in fills)
                                             changed_market_symbols.append(st.symbol)
+                                    market_sec = market_elapsed_seconds(game, now)
+                                    candle_state = await playback_market_second(
+                                        session, game=game, stock=st, elapsed_sec=market_sec, now=now
+                                    )
+                                    completed_candles.extend((st.symbol, candle) for candle in candle_state["completed"])
+                                    if market_sec % 2 == 0:
+                                        candle_updates.append((st.symbol, candle_state["current"]))
                                 margin_events = await evaluate_and_enforce_margins(session, gid, now=now)
                             else:
                                 margin_events = []
 
                             clock = compute_clock_state(game, now)
+                            market_snapshot = await build_stocks_watchlist(session, gid)
 
                     for symbol in changed_market_symbols:
                         ws_hub.mark_stock_dirty(gid, symbol)
@@ -125,7 +137,7 @@ class BackgroundEngineLoops:
                         }
                         await ws_hub.broadcast_public(
                             game_id=gid, channel=f"public:trades:{symbol}",
-                            event="TRADE_PRINT", phase=game.status,
+                            event="TRADE_EXECUTED", phase=game.status,
                             game_elapsed_ms=clock.trading_elapsed_ms, payload=trade_payload,
                         )
                         await ws_hub.send_private_to_participant(
@@ -141,15 +153,39 @@ class BackgroundEngineLoops:
                             payload={"execution_id": str(fill.id)},
                         )
 
+                    elapsed_ms = clock.trading_elapsed_ms + clock.settlement_elapsed_ms
+                    clock_payload = clock.model_dump(mode="json")
+                    await ws_hub.broadcast_public(game_id=gid, channel="public:clock",
+                        event="GAME_TIME_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,
+                        payload=clock_payload)
+                    await ws_hub.broadcast_public(game_id=gid, channel="public:clock",
+                        event="CLOCK_SYNC", phase=game.status, game_elapsed_ms=elapsed_ms,
+                        payload=clock_payload)
+                    await ws_hub.broadcast_public(game_id=gid, channel="public:market",
+                        event="MARKET_PRICE_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,
+                        payload={"server_time": now.isoformat(), "stocks": market_snapshot})
+                    for symbol, candle in candle_updates:
+                        await ws_hub.broadcast_public(game_id=gid, channel=f"public:candles:{symbol}",
+                            event="CANDLE_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,
+                            payload={"symbol": symbol, "candle": candle})
+                    for symbol, candle in completed_candles:
+                        await ws_hub.broadcast_public(game_id=gid, channel=f"public:candles:{symbol}",
+                            event="CANDLE_COMPLETED", phase=game.status, game_elapsed_ms=elapsed_ms,
+                            payload={"symbol": symbol, "candle": candle})
+
                     for ev in triggered:
                         if ev["event"] == "PHASE_CHANGED":
                             await ws_hub.broadcast_public(
                                 game_id=gid,
                                 channel="public:clock",
-                                event="PHASE_CHANGED",
+                                event="GAME_PHASE_CHANGED",
                                 phase=ev["new_phase"],
-                                game_elapsed_ms=clock.trading_elapsed_ms,
+                                game_elapsed_ms=elapsed_ms,
                                 payload=ev,
+                            )
+                            await ws_hub.broadcast_public(
+                                game_id=gid, channel="public:clock", event="PHASE_CHANGED",
+                                phase=ev["new_phase"], game_elapsed_ms=elapsed_ms, payload=ev,
                             )
                         elif ev["event"] == "NEWS_RELEASED":
                             for sym in ("RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"):
@@ -173,15 +209,6 @@ class BackgroundEngineLoops:
                             payload=mev,
                         )
 
-                    if gid in ws_hub.active_games_with_clients():
-                        await ws_hub.broadcast_public(
-                            game_id=gid,
-                            channel="public:clock",
-                            event="CLOCK_SYNC",
-                            phase=game.status,
-                            game_elapsed_ms=clock.trading_elapsed_ms,
-                            payload=clock.model_dump(mode="json"),
-                        )
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -227,7 +254,7 @@ class BackgroundEngineLoops:
                             await ws_hub.broadcast_public(
                                 game_id=gid,
                                 channel=f"public:book:{q['symbol']}",
-                                event="ORDERBOOK_SNAPSHOT",
+                                event="ORDER_BOOK_UPDATED",
                                 phase=game.status,
                                 game_elapsed_ms=clock.trading_elapsed_ms,
                                 payload={"symbol": q["symbol"], **book},

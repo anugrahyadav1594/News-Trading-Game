@@ -47,6 +47,7 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       SECRET_KEY: ${SECRET_KEY:-mtt-production-override-secret-key-quantrelic}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-mtt_user}:${POSTGRES_PASSWORD:-mtt_password}@postgres:5432/${POSTGRES_DB:-mtt_exchange}
+      MARKET_DATA_DIR: /app/data/market/historical
       SYNC_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-mtt_user}:${POSTGRES_PASSWORD:-mtt_password}@postgres:5432/${POSTGRES_DB:-mtt_exchange}
       REDIS_URL: redis://redis:6379/0
       USE_EMBEDDED_POSTGRES: "false"
@@ -60,6 +61,8 @@ services:
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       ORDER_RATE_LIMIT_PER_10S: ${ORDER_RATE_LIMIT_PER_10S:-60}
       WS_MARKET_TICK_MS: ${WS_MARKET_TICK_MS:-150}
+    volumes:
+      - ./data/market:/app/data/market
     ports:
       - "8000:8000"
     healthcheck:

@@ -2,7 +2,8 @@ from app.models.audit import AuditLog
 from app.models.game import Game, GameParticipant, GamePhase, InitialAllocation
 from app.models.leaderboard import LeaderboardSnapshot
 from app.models.ledger import CashLedgerEntry, ShareLedgerEntry
-from app.models.market import MarketPriceHistory, MarketReferencePrice
+from app.models.market import (GameStockMarketData, MarketCandle, MarketDataRecord, MarketDataSet,
+    MarketPriceHistory, MarketReferencePrice)
 from app.models.news import EventImpactMapping, NewsCategoryRecord, NewsEvent, NewsRelease
 from app.models.order import Order, OrderBookSnapshot, OrderExecution, Trade
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
@@ -38,6 +39,10 @@ __all__ = [
     "NewsRelease",
     "MarketReferencePrice",
     "MarketPriceHistory",
+    "MarketDataSet",
+    "MarketDataRecord",
+    "GameStockMarketData",
+    "MarketCandle",
     "MarketScenario",
     "MarketTrajectoryPoint",
     "ScenarioNewsSchedule",
