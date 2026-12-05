@@ -42,3 +42,9 @@ next-env.d.ts
 .DS_Store
 *.swp
 *.swo
+
+# Administrator-supplied market workbooks are environment data, not source.
+data/market/historical/*.xls
+data/market/historical/*.xlsx
+data/market/historical/*.xlsm
+data/market/historical/*.xlsb
