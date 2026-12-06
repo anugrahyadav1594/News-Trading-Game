@@ -804,7 +804,14 @@ async def build_and_persist_leaderboard(
     return created_snaps
 
 
-async def tick_authoritative_game_clock(session: AsyncSession, game_id: uuid.UUID) -> list[dict]:
+async def tick_authoritative_game_clock(
+    session: AsyncSession,
+    game_id: uuid.UUID,
+    *,
+    game_row: Game | None = None,
+    scenario_pending: bool = True,
+    legacy_pending: bool = True,
+) -> list[dict]:
     """
     Server clock tick:
       - Automatically transitions MAIN_TRADING -> SHORT_SETTLEMENT at 45:00.
@@ -812,7 +819,9 @@ async def tick_authoritative_game_clock(session: AsyncSession, game_id: uuid.UUI
       - Automatically releases any SCHEDULED news events whose scheduled_game_sec <= trading_elapsed_sec.
     """
     events_triggered: list[dict] = []
-    game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one_or_none()
+    game = game_row or (
+        await session.execute(select(Game).where(Game.id == game_id))
+    ).scalar_one_or_none()
     if game is None or game.status in (
         GameStatus.DRAFT.value,
         GameStatus.LOBBY.value,
@@ -841,7 +850,7 @@ async def tick_authoritative_game_clock(session: AsyncSession, game_id: uuid.UUI
 
         # Release scenario-authored events on the same authoritative clock as the
         # precomputed trajectory. Runtime headlines never create price shocks.
-        if not game.news_halted and game.scenario_id is not None:
+        if not game.news_halted and game.scenario_id is not None and scenario_pending:
             elapsed_sec = clock.trading_elapsed_ms // 1000
             schedules = (await session.execute(
                 select(ScenarioNewsSchedule).where(
@@ -850,7 +859,10 @@ async def tick_authoritative_game_clock(session: AsyncSession, game_id: uuid.UUI
                     ScenarioNewsSchedule.scheduled_game_sec <= elapsed_sec,
                 ).order_by(asc(ScenarioNewsSchedule.scheduled_game_sec)).with_for_update()
             )).scalars().all()
-            await ensure_builtin_news_categories(session)
+            if schedules:
+                # Three statements per tick just to learn nothing is due; the
+                # categories are only needed when an event actually releases.
+                await ensure_builtin_news_categories(session)
             category_aliases = {
                 "CONTRACTS": "CONTRACTS_TENDERS", "RBI_POLICY": "RBI_MONETARY_POLICY",
                 "MACROECONOMIC": "GOVT_POLICIES", "MARKET_SENTIMENT": "GOVT_POLICIES",
@@ -897,7 +909,7 @@ async def tick_authoritative_game_clock(session: AsyncSession, game_id: uuid.UUI
                     })
 
         # Release any legacy administrator-scheduled headlines due by current game time.
-        if not game.news_halted:
+        if not game.news_halted and legacy_pending:
             elapsed_sec = clock.trading_elapsed_ms // 1000
             due_events = (
                 await session.execute(

@@ -192,3 +192,31 @@ and de-duplicated envelopes. Full evidence and before/after numbers:
 Monitoring is exposed at `GET /api/v1/health/metrics` (tick period vs target,
 per-phase cost, overruns, broadcast latency, WS queue depth, candle completions,
 process CPU/RSS).
+
+### Round 2 — browser smoothness, payload size, clean shutdown (2026-12-06)
+
+The clock was already exact after round 1; what was still wrong was everything the
+browser had to chew on every second, plus an ugly Ctrl+C.
+
+* **Re-render storm fixed.** Nine components subscribed to the whole `stocks` array,
+  which the store recreated on every tick, so the terminal re-rendered wholesale 1×/s.
+  `useStableStocks()` plus `stockQuotesEqual()` now keep unchanged rows (and the
+  array) referentially stable. Admin console: 5 polls/s → 1 surveillance call per
+  5 s + 4 reference calls per 10 s (248 ms/s of server work → 0 at idle).
+* **Payload slimmed** (series reads only, websocket contract untouched):
+  one candle 472 B → ~380 B, a 451-candle series 321 KB → **167 KB**, `/state`
+  1 236 KB → 1 023 KB.
+* **Tick cost roughly halved**: work p50 99–101 → **51–57 ms**, p95 145 → **79–86**,
+  SQL statements 132 → **60**, `playback` 62–70 → **36 ms**, `history` every tick →
+  bucket-gated, idle CPU **4.7 % of a core**, 0 overruns, 0 skipped, 0 duplicate
+  frames at 300 sockets.
+* **Shutdown is quiet**: SIGINT now stops the loop, closes websockets, the bus and the
+  DB engine under bounded waits. The old `capture_signals` /
+  `Task exception was never retrieved` wall is gone (0 tracebacks, "Shutdown
+  complete").
+* Verified on the live stack: 53 backend tests, 15 frontend tests, `tsc` and
+  `next build` clean, fill price = displayed ask (ratio 1.000), candle times step
+  exactly 10 s, `server_time` matches wall clock.
+
+Numbers, method and the fixed code paths: §6b of
+`docs/SIMULATION_PERFORMANCE_DIAGNOSTIC.md`.

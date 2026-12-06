@@ -3,11 +3,12 @@
 import React, { useMemo } from "react";
 import { ShieldCheck } from "lucide-react";
 import { formatINR, formatPrice, formatQty, formatSignedINR, toNum } from "@/lib/format";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
 export function PortfolioView() {
   const portfolio = useTerminalStore((s) => s.portfolio);
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const setSelectedSymbol = useTerminalStore((s) => s.setSelectedSymbol);
   const setActiveTab = useTerminalStore((s) => s.setActiveTab);
 

@@ -4,6 +4,7 @@ import React, { useMemo, useState } from "react";
 import { Check, Edit3, Trash2, X } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
 import { formatINR, formatPrice, formatQty, formatSignedINR, toNum } from "@/lib/format";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
 type BlotterTab = "ORDER_BOOK" | "POSITIONS" | "TRADE_BOOK";
@@ -34,7 +35,7 @@ export function BottomBlotter() {
   const orders = useTerminalStore((s) => s.orders);
   const portfolio = useTerminalStore((s) => s.portfolio);
   const trades = useTerminalStore((s) => s.trades);
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const pushToast = useTerminalStore((s) => s.pushToast);
   const refreshPrivateData = useTerminalStore((s) => s.refreshPrivateData);
   const refreshSymbolData = useTerminalStore((s) => s.refreshSymbolData);

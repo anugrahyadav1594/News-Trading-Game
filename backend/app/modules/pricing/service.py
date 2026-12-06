@@ -2,6 +2,7 @@ import hashlib
 import math
 import random
 import uuid
+from typing import Any
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import desc, func, select
@@ -122,6 +123,9 @@ async def apply_stochastic_market_tick(
     stock: Stock,
     ref_row: MarketReferencePrice,
     now: datetime,
+    profile_row: CompanyProfile | None = None,
+    defer_metrics: bool = False,
+    skip_internal_metrics: bool = False,
 ) -> bool:
     """Apply one deterministic, stock-specific simulated reference-price tick.
 
@@ -149,11 +153,12 @@ async def apply_stochastic_market_tick(
             ref_row.fundamental_ref_price = trajectory_price
             ref_row.official_mtm_price = trajectory_price
             ref_row.last_simulation_bucket = bucket
-            await recompute_stock_market_metrics(
-                session, game=game, stock=stock, ref_row=ref_row, now=now
-            )
+            if not defer_metrics and not skip_internal_metrics:
+                await recompute_stock_market_metrics(
+                    session, game=game, stock=stock, ref_row=ref_row, now=now
+                )
             return trajectory_price != previous
-    profile = (await session.execute(
+    profile = profile_row or (await session.execute(
         select(CompanyProfile).where(CompanyProfile.stock_id == stock.id)
     )).scalar_one_or_none()
     if profile is None:
@@ -208,10 +213,78 @@ async def apply_stochastic_market_tick(
         max(-0.85, min(0.85, float(ref_row.permanent_log_shift) + math.log1p(simulated_return))), 6
     )))
     ref_row.last_simulation_bucket = bucket
-    await recompute_stock_market_metrics(
-        session, game=game, stock=stock, ref_row=ref_row, now=now
-    )
+    if not defer_metrics and not skip_internal_metrics:
+        await recompute_stock_market_metrics(
+            session, game=game, stock=stock, ref_row=ref_row, now=now
+        )
     return True
+
+
+async def sync_price_history(
+    session: AsyncSession,
+    *,
+    game: Game,
+    stock: Stock,
+    ref_row: MarketReferencePrice,
+    now: datetime,
+    price: Decimal | None = None,
+    quantity: int = 0,
+) -> None:
+    """Maintain the legacy 5 s / 60 s OHLCV series for one instrument.
+
+    Called once per 5-second bucket by the authoritative loop instead of on every
+    tick, so the series keeps advancing while the tick stays cheap.
+    """
+    for interval_sec in (5, 60):
+        ts = now
+        b_start = _floor_bucket(ts, interval_sec)
+        candle_px = price if price is not None else ref_row.last_traded_price
+        candle = (
+            await session.execute(
+                select(MarketPriceHistory)
+                .where(
+                    MarketPriceHistory.game_id == game.id,
+                    MarketPriceHistory.stock_id == stock.id,
+                    MarketPriceHistory.interval_sec == interval_sec,
+                    MarketPriceHistory.bucket_start == b_start,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if candle is None:
+            session.add(
+                MarketPriceHistory(
+                    game_id=game.id,
+                    stock_id=stock.id,
+                    interval_sec=interval_sec,
+                    bucket_start=b_start,
+                    open_price=candle_px,
+                    high_price=candle_px,
+                    low_price=candle_px,
+                    close_price=candle_px,
+                    ref_price_close=ref_row.fundamental_ref_price,
+                    mtm_price_close=ref_row.official_mtm_price,
+                    volume=quantity,
+                    trade_count=1 if quantity else 0,
+                )
+            )
+        else:
+            if quantity:
+                if candle.trade_count == 0:
+                    candle.open_price = candle_px
+                    candle.high_price = candle_px
+                    candle.low_price = candle_px
+                else:
+                    if candle_px > candle.high_price:
+                        candle.high_price = candle_px
+                    if candle_px < candle.low_price:
+                        candle.low_price = candle_px
+                candle.close_price = candle_px
+                candle.volume += quantity
+                candle.trade_count += 1
+            candle.ref_price_close = ref_row.fundamental_ref_price
+            candle.mtm_price_close = ref_row.official_mtm_price
+    await session.flush()
 
 
 async def apply_released_news_to_market(
@@ -350,6 +423,72 @@ async def apply_released_news_to_market(
     return pre_prices, post_prices
 
 
+async def load_trade_aggregates(
+    session: AsyncSession, *, game: Game, window_sec: int
+) -> dict[uuid.UUID, tuple]:
+    """One pass over the recent trade tape, keyed by instrument.
+
+    Returns ``{stock_id: (window_notional, window_quantity, [recent prices])}``.
+    Two statements for every instrument instead of three per instrument; called
+    once per tick by the authoritative loop.
+    """
+    win_start = datetime.now(timezone.utc) - timedelta(seconds=int(window_sec))
+    window_rows = (
+        await session.execute(
+            select(
+                Trade.stock_id,
+                func.coalesce(func.sum(Trade.notional_value), ZERO),
+                func.coalesce(func.sum(Trade.quantity), 0),
+            )
+            .where(Trade.game_id == game.id, Trade.executed_at >= win_start)
+            .group_by(Trade.stock_id)
+        )
+    ).all()
+    recent_rows = (
+        await session.execute(
+            select(Trade.stock_id, Trade.price)
+            .where(Trade.game_id == game.id)
+            .order_by(Trade.stock_id, desc(Trade.trade_seq))
+        )
+    ).all()
+    aggregates: dict[uuid.UUID, list] = {}
+    for stock_id, notional, qty in window_rows:
+        aggregates[stock_id] = [notional, qty, []]
+    for stock_id, price in recent_rows:
+        bucket = aggregates.setdefault(stock_id, [ZERO, 0, []])
+        if len(bucket[2]) < 25:  # rolling volatility window
+            bucket[2].append(price)
+    return {key: (value[0], value[1], value[2]) for key, value in aggregates.items()}
+
+
+_SCENARIO_CACHE: dict[str, Any] = {}
+
+
+async def _scenario_row(session: AsyncSession, scenario_id) -> MarketScenario | None:
+    """Scenario definitions are immutable, so their rows are cached per id.
+
+    The pricing engine read the same definition row twice per instrument per
+    second; it is a handful of kilobytes of JSON that never changes.
+    """
+    if scenario_id is None:
+        return None
+    key = str(scenario_id)
+    cached = _SCENARIO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    row = (
+        await session.execute(select(MarketScenario).where(MarketScenario.id == scenario_id))
+    ).scalar_one_or_none()
+    if row is not None:
+        session.expunge(row)  # keep the cache detached from any session
+        _SCENARIO_CACHE[key] = row
+    return row
+
+
+def invalidate_scenario_cache() -> None:
+    _SCENARIO_CACHE.clear()
+
+
 async def recompute_stock_market_metrics(
     session: AsyncSession,
     *,
@@ -360,6 +499,8 @@ async def recompute_stock_market_metrics(
     latest_trade_price: Decimal | None = None,
     latest_trade_qty: int = 0,
     quote_anchor: Decimal | None = None,
+    sync_history: bool = True,
+    trade_aggregates: dict[uuid.UUID, tuple] | None = None,
 ) -> MarketReferencePrice:
     """
     Update Fundamental Reference Price, Best Bid/Ask, Trailing Window VWAP,
@@ -402,9 +543,7 @@ async def recompute_stock_market_metrics(
         quote_anchor is not None
         or (game.scenario_id is not None and game.trajectory_generated_at is not None)
     ):
-        scenario = (await session.execute(select(MarketScenario).where(
-            MarketScenario.id == game.scenario_id
-        ))).scalar_one_or_none()
+        scenario = await _scenario_row(session, game.scenario_id)
         market_cfg = (scenario.definition or {}).get("initial_market_conditions", {}) if scenario else {}
         spread_bps = Decimal(str(market_cfg.get("baseline_spread_bps", 12)))
         anchor = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
@@ -439,22 +578,31 @@ async def recompute_stock_market_metrics(
         ref_row.best_bid = to_dec(best_bid) if best_bid is not None else None
         ref_row.best_ask = to_dec(best_ask) if best_ask is not None else None
 
+    # Trade-derived fields (trailing VWAP, realised volatility) come from one
+    # pre-aggregated row instead of three separate queries per instrument per
+    # second. ``load_trade_aggregates`` fills this once for the whole tick.
+    agg = (trade_aggregates or {}).get(stock.id)
+
     # Trailing window VWAP & Official MTM Price (Section 6.3)
     win_start = ts - timedelta(seconds=int(game.settlement_vwap_window_sec))
-    vwap_row = (
-        await session.execute(
-            select(
-                func.coalesce(func.sum(Trade.notional_value), ZERO),
-                func.coalesce(func.sum(Trade.quantity), 0),
-            ).where(
-                Trade.game_id == game.id,
-                Trade.stock_id == stock.id,
-                Trade.executed_at >= win_start,
+    if agg is not None:
+        win_notional = to_dec(agg[0])
+        win_vol = int(agg[1])
+    else:
+        vwap_row = (
+            await session.execute(
+                select(
+                    func.coalesce(func.sum(Trade.notional_value), ZERO),
+                    func.coalesce(func.sum(Trade.quantity), 0),
+                ).where(
+                    Trade.game_id == game.id,
+                    Trade.stock_id == stock.id,
+                    Trade.executed_at >= win_start,
+                )
             )
-        )
-    ).one()
-    win_notional = to_dec(vwap_row[0])
-    win_vol = int(vwap_row[1])
+        ).one()
+        win_notional = to_dec(vwap_row[0])
+        win_vol = int(vwap_row[1])
 
     if win_vol > 0:
         ref_row.rolling_vwap = to_dec(win_notional / Decimal(win_vol))
@@ -483,14 +631,17 @@ async def recompute_stock_market_metrics(
         ref_row.official_mtm_price = cur_ref
 
     # Rolling Realized Volatility across last 25 trades
-    recent_prices = (
-        await session.execute(
-            select(Trade.price)
-            .where(Trade.game_id == game.id, Trade.stock_id == stock.id)
-            .order_by(desc(Trade.trade_seq))
-            .limit(25)
-        )
-    ).scalars().all()
+    if agg is not None:
+        recent_prices = list(agg[2])
+    else:
+        recent_prices = (
+            await session.execute(
+                select(Trade.price)
+                .where(Trade.game_id == game.id, Trade.stock_id == stock.id)
+                .order_by(desc(Trade.trade_seq))
+                .limit(25)
+            )
+        ).scalars().all()
     if len(recent_prices) >= 3:
         ordered = [float(p) for p in reversed(recent_prices)]
         log_rets = [math.log(ordered[i] / ordered[i - 1]) for i in range(1, len(ordered)) if ordered[i - 1] > 0]
@@ -502,7 +653,15 @@ async def recompute_stock_market_metrics(
 
     ref_row.updated_at = ts
 
-    # Upsert 5s and 60s OHLCV + Reference + MTM candles
+    # Upsert 5s and 60s OHLCV + Reference + MTM candles.
+    #
+    # The authoritative one-second tick skips this (``sync_history=False``) and
+    # flushes the same series once per 5 s bucket through ``sync_price_history``:
+    # the chart is drawn from the 10 s candle tape, and these two rows per
+    # instrument were 10 of the ~130 statements a tick issued.
+    if not sync_history:
+        ref_row.updated_at = ts
+        return ref_row
     candle_px = to_dec(latest_trade_price) if latest_trade_price is not None else ref_row.last_traded_price
     for interval_sec in (5, 60):
         b_start = _floor_bucket(ts, interval_sec)

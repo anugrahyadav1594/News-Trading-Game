@@ -564,6 +564,21 @@ def _dataset_volume(ctx: InstrumentContext, sequence_no: int) -> int:
 # ---------------------------------------------------------------------------
 
 
+# Fields of a candle payload that a chart/state read consumes. Redundant mirrors
+# (``mtm_price`` / ``ref_price`` repeat the close, ``bucket_start`` is always null,
+# ``source_final_ohlc`` is the completed OHLC on every final candle) are dropped
+# for series reads only: they are still sent on the per-second live event.
+_SERIES_KEYS = (
+    "time", "sequence_no", "candle_index", "open", "high", "low", "close",
+    "volume", "is_pre_session", "is_final", "source_sequence_no", "source_label",
+    "formation_elapsed_sec", "source_final_ohlc", "event_markers",
+)
+
+
+def _compact_candle(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: payload[key] for key in _SERIES_KEYS if key in payload}
+
+
 def _candle_payload(
     *,
     ctx: InstrumentContext,
@@ -755,8 +770,34 @@ async def _persist_source(
         },
         where=MarketCandle.__table__.c.is_final.is_(False),
     )
-    await session.execute(stmt)
-    # Re-read so callers always work with the durable, first-writer-wins values.
+    result = await session.execute(stmt)
+    if getattr(result, "rowcount", 0):
+        # Our insert won (the common case), so the durable row is exactly what we
+        # just wrote: no re-read needed. A conflict means the candle already existed
+        # and first-writer-wins applies, so only then is it re-read.
+        row = MarketCandle(
+            game_id=ctx.game.id,
+            stock_id=ctx.stock.id,
+            candle_index=candle_index,
+            elapsed_start_sec=candle_index * CANDLE_INTERVAL_SEC,
+            open_price=ohlc.open,
+            high_price=ohlc.high,
+            low_price=ohlc.low,
+            close_price=ohlc.close,
+            volume=volume,
+            is_final=True,
+            is_synthetic=source_sequence_no is None,
+            source_sequence_no=source_sequence_no,
+            source_open=ohlc.open,
+            source_high=ohlc.high,
+            source_low=ohlc.low,
+            source_close=ohlc.close,
+            source_volume=volume,
+            finalized_at=now,
+        )
+        # Detached and read-only from here on: callers only inspect these columns.
+        session.expunge(row) if row in session else None
+        return row
     return await _existing_candle(session, ctx.game.id, ctx.stock.id, candle_index)
 
 
@@ -795,6 +836,7 @@ async def playback_stock(
     now: datetime,
     reference_row: MarketReferencePrice | None = None,
     persist: bool = True,
+    prefetched_candles: dict[int, Any] | None = None,
 ) -> PlaybackResult:
     """Resolve every due candle, persist it, and return the provisional candle.
 
@@ -815,23 +857,28 @@ async def playback_stock(
     # One bounded read instead of the whole tape: finalised candles are contiguous
     # and are only ever written once, so the newest window is all that playback
     # needs. ``_existing_candle`` fills in anything older that is still missing.
-    live_rows = {
-        row.candle_index: row
-        for row in (
-            await session.execute(
-                select(MarketCandle)
-                .where(
-                    MarketCandle.game_id == game.id,
-                    MarketCandle.stock_id == stock.id,
-                    MarketCandle.candle_index <= index,
-                    MarketCandle.candle_index > index - CANDLE_LOOKBACK,
+    # The worker loads the windows of every instrument in a single statement and
+    # hands them over, which removes one query per instrument from each tick.
+    if prefetched_candles is not None:
+        live_rows = dict(prefetched_candles)
+    else:
+        live_rows = {
+            row.candle_index: row
+            for row in (
+                await session.execute(
+                    select(MarketCandle)
+                    .where(
+                        MarketCandle.game_id == game.id,
+                        MarketCandle.stock_id == stock.id,
+                        MarketCandle.candle_index <= index,
+                        MarketCandle.candle_index > index - CANDLE_LOOKBACK,
+                    )
+                    .order_by(MarketCandle.candle_index.desc())
                 )
-                .order_by(MarketCandle.candle_index.desc())
             )
-        )
-        .scalars()
-        .all()
-    }
+            .scalars()
+            .all()
+        }
     existing = _CandleView(session, game.id, stock.id, live_rows)
 
     completed: list[dict[str, Any]] = []
@@ -1002,7 +1049,7 @@ async def get_market_candle_series(
     ctx = await load_context(session, game, stock)
     rows: dict[int, dict[str, Any]] = {}
     for payload in historical_candles_payload(ctx):
-        rows[int(payload["sequence_no"])] = payload
+        rows[int(payload["sequence_no"])] = _compact_candle(payload)
 
     started = game.trading_started_at is not None and game.status not in (
         "DRAFT",
@@ -1016,9 +1063,9 @@ async def get_market_candle_series(
         result = await playback_stock(
             session, game=game, stock=stock, elapsed_sec=elapsed, now=now, persist=False
         )
-        current = result.current
+        current = _compact_candle(result.current)
         for payload in result.completed:
-            rows[int(payload["sequence_no"])] = payload
+            rows[int(payload["sequence_no"])] = _compact_candle(payload)
 
     live_rows = (
         await session.execute(
@@ -1038,7 +1085,7 @@ async def get_market_candle_series(
             to_dec(row.source_close),
         )
         sequence_no = ctx.history_offset + row.candle_index + 1
-        rows[sequence_no] = _candle_payload(
+        rows[sequence_no] = _compact_candle(_candle_payload(
             ctx=ctx,
             candle=ohlc,
             sequence_no=sequence_no,
@@ -1049,7 +1096,7 @@ async def get_market_candle_series(
             source_label=None,
             is_final=True,
             is_synthetic=bool(row.is_synthetic),
-        )
+        ))
     if current is not None:
         rows[int(current["sequence_no"])] = current
     return [rows[key] for key in sorted(rows)][-limit:]

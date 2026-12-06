@@ -5,6 +5,7 @@ import { AlertCircle, Lock, Zap } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
 import { formatINR, formatPrice, formatQty, isIntentPermittedInStatus, snapToTick, toNum } from "@/lib/format";
 import { useAuthStore } from "@/store/authStore";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 import type { OrderIntent, OrderPriceType } from "@/types/exchange";
 
@@ -45,7 +46,7 @@ export function OrderTicket() {
   const activeGame = useTerminalStore((s) => s.activeGame);
   const clock = useTerminalStore((s) => s.clock);
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const portfolio = useTerminalStore((s) => s.portfolio);
   const ticketDraft = useTerminalStore((s) => s.ticketDraft);
   const pushToast = useTerminalStore((s) => s.pushToast);

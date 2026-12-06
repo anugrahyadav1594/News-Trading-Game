@@ -6,6 +6,7 @@ import { NewsWirePanel } from "@/components/NewsWirePanel";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
 import { formatQty } from "@/lib/format";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
 const FACTOR_LABELS: Record<string, string> = {
@@ -22,7 +23,7 @@ const FACTOR_LABELS: Record<string, string> = {
 };
 
 export function StockDetailView() {
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
   const setSelectedSymbol = useTerminalStore((s) => s.setSelectedSymbol);
 

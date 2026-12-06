@@ -34,15 +34,18 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from app.api.v1.games import build_stocks_watchlist
 from app.core.config import get_settings
 from app.db.session import get_session_factory
-from app.models.enums import GameStatus
+from app.models.enums import GameStatus, NewsApprovalStatus
 from app.models.game import Game
 from app.models.market import MarketReferencePrice
-from app.models.stock import Stock
+from app.models.news import NewsEvent
+from app.models.scenario import ScenarioNewsSchedule
+from app.models.shorting import BorrowingPoolInventory
+from app.models.stock import CompanyProfile, Stock
 from app.modules.matching.service import get_order_book_depth
 from app.modules.market_data.playback import (
     CANDLE_INTERVAL_SEC,
@@ -51,7 +54,12 @@ from app.modules.market_data.playback import (
     playback_stock,
     snapshot_payload,
 )
-from app.modules.pricing.service import apply_stochastic_market_tick, recompute_stock_market_metrics
+from app.modules.pricing.service import (
+    apply_stochastic_market_tick,
+    load_trade_aggregates,
+    recompute_stock_market_metrics,
+    sync_price_history,
+)
 from app.modules.scenarios.exchange import process_scenario_open_orders
 from app.modules.realtime.hub import ws_hub
 from app.modules.settlement.service import tick_authoritative_game_clock
@@ -79,6 +87,7 @@ class TickMetrics:
     last_period_ms: float = 0.0
     last_work_ms: float = 0.0
     last_phases: dict[str, float] = field(default_factory=dict)
+    phase_window: dict[str, list[float]] = field(default_factory=dict)
     period_window: list[float] = field(default_factory=list)
     work_window: list[float] = field(default_factory=list)
     overruns: int = 0
@@ -101,6 +110,11 @@ class TickMetrics:
         self.last_tick_at = time.monotonic()
         self.period_window.append(period_ms)
         self.work_window.append(work_ms)
+        for name, value in phases.items():
+            window = self.phase_window.setdefault(name, [])
+            window.append(value)
+            if len(window) > 60:
+                del window[:-60]
         if len(self.period_window) > 60:
             del self.period_window[:-60]
             del self.work_window[:-60]
@@ -135,6 +149,12 @@ class TickMetrics:
                 "p95": self._pct(self.work_window, 0.95),
             },
             "tick_phase_ms": {k: round(v, 1) for k, v in self.last_phases.items()},
+            "tick_phase_p50_ms": {
+                k: self._pct(v, 0.5) for k, v in self.phase_window.items()
+            },
+            "tick_phase_p95_ms": {
+                k: self._pct(v, 0.95) for k, v in self.phase_window.items()
+            },
             "tick_overruns": self.overruns,
             "skipped_ticks": self.skipped_ticks,
             "broadcast_ms_last": round(self.broadcast_ms, 2),
@@ -144,6 +164,64 @@ class TickMetrics:
             "candle_update_sec": CANDLE_UPDATE_SEC,
             "websocket": ws_hub.stats(),
         }
+
+
+_LAST_HISTORY_BUCKET: dict[uuid.UUID, int] = {}
+
+# Whether a game still has unreleased scheduled headlines. Refreshed from one cheap
+# COUNT at most every few seconds, so a quiet game does not scan its news tables on
+# every single tick.
+_NEWS_PENDING: dict[uuid.UUID, tuple[bool, float]] = {}
+_NEWS_PENDING_TTL_SEC = 5.0
+
+
+async def _news_pending(session, game: Game) -> tuple[bool, bool]:
+    """(scenario events pending, administrator events pending) for this game."""
+    cached = _NEWS_PENDING.get(game.id)
+    now_mono = time.monotonic()
+    if cached is not None and now_mono - cached[1] < _NEWS_PENDING_TTL_SEC:
+        return cached[0]
+    total = 0
+    if game.scenario_id is not None:
+        total += int(
+            (
+                await session.execute(
+                    select(func.count(ScenarioNewsSchedule.id)).where(
+                        ScenarioNewsSchedule.game_id == game.id,
+                        ScenarioNewsSchedule.released_at.is_(None),
+                    )
+                )
+            ).scalar_one()
+        )
+    total += int(
+        (
+            await session.execute(
+                select(func.count(NewsEvent.id)).where(
+                    NewsEvent.game_id == game.id,
+                    NewsEvent.approval_status == NewsApprovalStatus.SCHEDULED.value,
+                    NewsEvent.scheduled_game_sec.is_not(None),
+                )
+            )
+        ).scalar_one()
+    )
+    pending = (total > 0, total > 0)
+    _NEWS_PENDING[game.id] = (pending, now_mono)
+    return pending
+
+
+def _history_bucket_changed(now: datetime, *game_ids: uuid.UUID) -> bool:
+    """True once per 5-second bucket, tracked per game.
+
+    The legacy 5 s / 60 s OHLCV series is the finest resolution it has, so it is
+    flushed when the bucket rolls over rather than on every tick.
+    """
+    bucket = int(now.timestamp()) // 5
+    changed = False
+    for gid in game_ids:
+        if _LAST_HISTORY_BUCKET.get(gid) != bucket:
+            _LAST_HISTORY_BUCKET[gid] = bucket
+            changed = True
+    return changed
 
 
 class TickTimer:
@@ -340,26 +418,30 @@ class BackgroundEngineLoops:
     async def _run_tick(self, factory, phases: dict[str, float], mark) -> None:
         t0 = time.monotonic()
         async with factory() as session:
-            active_games = (
-                await session.execute(
-                    select(Game.id).where(
-                        Game.status.in_(
-                            [
-                                GameStatus.LOBBY.value,
-                                GameStatus.MAIN_TRADING.value,
-                                GameStatus.PAUSED.value,
-                                GameStatus.SHORT_SETTLEMENT.value,
-                            ]
+            # Full rows: the tick needs the game anyway, so re-selecting it inside
+            # the per-game transaction would be a wasted statement every second.
+            active_games = list(
+                (
+                    await session.execute(
+                        select(Game).where(
+                            Game.status.in_(
+                                [
+                                    GameStatus.LOBBY.value,
+                                    GameStatus.MAIN_TRADING.value,
+                                    GameStatus.PAUSED.value,
+                                    GameStatus.SHORT_SETTLEMENT.value,
+                                ]
+                            )
                         )
                     )
-                )
-            ).scalars().all()
+                ).scalars().all()
+            )
         t0 = mark("active_games", t0)
 
-        for gid in active_games:
-            await self._tick_game(factory, gid, phases, mark)
+        for game_row in active_games:
+            await self._tick_game(factory, game_row, phases, mark)
 
-    async def _tick_game(self, factory, gid: uuid.UUID, phases: dict[str, float], mark) -> None:
+    async def _tick_game(self, factory, game_row, phases: dict[str, float], mark) -> None:
         changed_market_symbols: list[str] = []
         scenario_fills: list[tuple[str, Any]] = []
         candle_updates: list[tuple[str, dict]] = []
@@ -371,10 +453,17 @@ class BackgroundEngineLoops:
 
         async with factory() as session:
             async with session.begin():
+                gid = game_row.id
                 t = time.monotonic()
-                triggered = await tick_authoritative_game_clock(session, gid)
+                scenario_pending, legacy_pending = await _news_pending(session, game_row)
+                triggered = await tick_authoritative_game_clock(
+                    session, gid, game_row=game_row,
+                    scenario_pending=scenario_pending, legacy_pending=legacy_pending,
+                )
                 t = mark("tick_clock", t)
-                game = (await session.execute(select(Game).where(Game.id == gid))).scalar_one()
+                # The clock may have advanced the phase; refresh just the columns it
+                # can touch instead of selecting the game again.
+                game = await session.get(Game, gid, populate_existing=True)
                 now = datetime.now(timezone.utc)
                 t = mark("load_game", t)
 
@@ -383,6 +472,35 @@ class BackgroundEngineLoops:
                         await session.execute(select(Stock).where(Stock.game_id == gid))
                     ).scalars().all()
                     t = mark("load_stocks", t)
+
+                    # The price strip needs the instrument, its reference row, its
+                    # borrow pool and its profile. Load them in one pass and hand
+                    # them to ``build_stocks_watchlist`` so it does not repeat the
+                    # join it used to run for this tick.
+                    strip_rows = {
+                        st.id: (st, ref, pool, prof)
+                        for st, ref, pool, prof in (
+                            await session.execute(
+                                select(
+                                    Stock, MarketReferencePrice,
+                                    BorrowingPoolInventory, CompanyProfile,
+                                )
+                                .join(
+                                    MarketReferencePrice,
+                                    (MarketReferencePrice.stock_id == Stock.id)
+                                    & (MarketReferencePrice.game_id == gid),
+                                )
+                                .join(
+                                    BorrowingPoolInventory,
+                                    (BorrowingPoolInventory.stock_id == Stock.id)
+                                    & (BorrowingPoolInventory.game_id == gid),
+                                )
+                                .join(CompanyProfile, CompanyProfile.stock_id == Stock.id)
+                                .where(Stock.game_id == gid)
+                                .order_by(Stock.symbol)
+                            )
+                        ).all()
+                    }
 
                     # One statement instead of five sequential ``FOR UPDATE`` reads.
                     # Deterministic ordering keeps overlapping writers from
@@ -401,16 +519,27 @@ class BackgroundEngineLoops:
                     t = mark("lock_refs", t)
 
                     market_sec = market_elapsed_seconds(game, now)
+                    # One pass over the recent trade tape for every instrument,
+                    # instead of three trade queries per instrument below.
+                    trade_aggregates = await load_trade_aggregates(
+                        session, game=game, window_sec=int(game.settlement_vwap_window_sec)
+                    )
+                    t = mark("trade_aggs", t)
                     for st in stocks:
                         ref = refs.get(st.id)
                         if ref is None:
                             continue
                         simulated = await apply_stochastic_market_tick(
-                            session, game=game, stock=st, ref_row=ref, now=now
+                            session, game=game, stock=st, ref_row=ref, now=now,
+                            profile_row=strip_rows.get(st.id, (None, None, None, None))[3],
+                            defer_metrics=True,
+                            skip_internal_metrics=True,
                         )
                         if not simulated:
                             await recompute_stock_market_metrics(
-                                session, game=game, stock=st, ref_row=ref, now=now
+                                session, game=game, stock=st, ref_row=ref, now=now,
+                                quote_anchor=None, sync_history=False,
+                                trade_aggregates=trade_aggregates,
                             )
                         if game.scenario_id is not None and game.trajectory_generated_at is not None:
                             fills = await process_scenario_open_orders(
@@ -442,6 +571,7 @@ class BackgroundEngineLoops:
                         await recompute_stock_market_metrics(
                             session, game=game, stock=st, ref_row=ref,
                             now=now, quote_anchor=candle_state.market_price,
+                            sync_history=False, trade_aggregates=trade_aggregates,
                         )
                         if candle_state.completed:
                             self.metrics.candle_completions += len(candle_state.completed)
@@ -457,13 +587,26 @@ class BackgroundEngineLoops:
                         changed_market_symbols.append(st.symbol)
                     t = mark("playback", t)
 
+                    # Legacy 5 s / 60 s OHLCV series: one flush per bucket instead
+                    # of two row lookups per instrument per second.
+                    if _history_bucket_changed(now, gid):
+                        for st in stocks:
+                            ref = refs.get(st.id)
+                            if ref is None:
+                                continue
+                            await sync_price_history(
+                                session, game=game, stock=st, ref_row=ref,
+                                now=now, price=ref.last_traded_price,
+                            )
+                    t = mark("history", t)
+
                     margin_events = await evaluate_and_enforce_margins(session, gid, now=now)
                     t = mark("margins", t)
                     clock = compute_clock_state(game, now)
                     market_sec_now = market_sec
                     market_snapshot = await build_stocks_watchlist(
                         session, gid, now=now, game=game,
-                        candle_states=candle_states,
+                        candle_states=candle_states, prefetched_rows=strip_rows,
                     )
                     mark("watchlist", t)
                 else:

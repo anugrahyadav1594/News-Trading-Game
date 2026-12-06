@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
 from pathlib import Path
 import uuid
@@ -17,6 +18,7 @@ from app.core.config import get_settings
 from app.core.exceptions import ExchangeError
 from app.core.logging import configure_logging, correlation_id_ctx
 from app.core.redis_bus import redis_bus
+from app.modules.realtime.hub import ws_hub
 from app.db.session import close_db_engine, get_active_database_url, get_session_factory, init_db_engine
 from app.modules.auth.service import ensure_admin_user
 from app.modules.market_data.ingestion import import_market_data_directory
@@ -104,9 +106,31 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await background_loops.stop()
-        await redis_bus.close()
-        await close_db_engine()
+        # Orderly shutdown. Without this, Ctrl+C surfaced as a wall of
+        # "Exception in ASGI application" / CancelledError tracebacks: the DB engine
+        # was closed while the engine loop and open sockets were still using it.
+        # Each step is bounded and reported, and a failure in one never prevents the
+        # others from running.
+        logger.info("Shutting down: stopping the simulation loop")
+        try:
+            await asyncio.wait_for(background_loops.stop(), timeout=10)
+        except Exception:
+            logger.warning("Simulation loop did not stop cleanly", exc_info=True)
+        logger.info("Shutting down: closing realtime sockets")
+        try:
+            await asyncio.wait_for(ws_hub.close_all(), timeout=10)
+        except Exception:
+            logger.warning("Realtime sockets did not close cleanly", exc_info=True)
+        logger.info("Shutting down: closing coordination bus and database")
+        try:
+            await asyncio.wait_for(redis_bus.close(), timeout=5)
+        except Exception:
+            logger.warning("Coordination bus did not close cleanly", exc_info=True)
+        try:
+            await asyncio.wait_for(close_db_engine(), timeout=10)
+        except Exception:
+            logger.warning("Database engine did not close cleanly", exc_info=True)
+        logger.info("Shutdown complete")
 
 
 def create_app() -> FastAPI:

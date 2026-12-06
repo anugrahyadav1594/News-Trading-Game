@@ -259,6 +259,16 @@ class RealtimeGameHub:
                     for s in stale:
                         active.discard(s)
 
+    async def close_all(self) -> None:
+        """Drain and close every socket. Called on application shutdown."""
+        async with self._lock:
+            games = list(self._connections_by_game.items())
+            self._connections_by_game.clear()
+        for _game_id, conns in games:
+            for conn in conns:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(conn.close(), timeout=2)
+
     # -- diagnostics -----------------------------------------------------
     def stats(self) -> dict[str, Any]:
         """Broadcast/queue telemetry for /api/v1/health/metrics."""

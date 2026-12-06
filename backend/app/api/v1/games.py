@@ -33,6 +33,8 @@ from app.modules.market_data.playback import (
     get_market_candle_series,
     market_elapsed_seconds,
     market_snapshot_for,
+    playback_stock,
+    snapshot_payload,
 )
 from app.modules.settlement.service import build_and_persist_leaderboard
 from app.modules.shorting.service import compute_short_position_metrics
@@ -87,6 +89,7 @@ async def build_stocks_watchlist(
     now: datetime | None = None,
     game: Game | None = None,
     candle_states: dict[str, dict[str, Any]] | None = None,
+    prefetched_rows: dict[uuid.UUID, tuple[Any, Any, Any, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Price strip for the terminal.
 
@@ -101,22 +104,27 @@ async def build_stocks_watchlist(
     if game is None:
         return []
     now = now or datetime.now(timezone.utc)
-    rows = (
-        await session.execute(
-            select(Stock, MarketReferencePrice, BorrowingPoolInventory, CompanyProfile)
-            .join(
-                MarketReferencePrice,
-                (MarketReferencePrice.stock_id == Stock.id) & (MarketReferencePrice.game_id == game_id),
+    if prefetched_rows is not None:
+        # The tick already loaded (and locked) these rows; re-reading them was the
+        # second full join of every second.
+        rows = [prefetched_rows[key] for key in sorted(prefetched_rows, key=lambda k: prefetched_rows[k][0].symbol)]
+    else:
+        rows = (
+            await session.execute(
+                select(Stock, MarketReferencePrice, BorrowingPoolInventory, CompanyProfile)
+                .join(
+                    MarketReferencePrice,
+                    (MarketReferencePrice.stock_id == Stock.id) & (MarketReferencePrice.game_id == game_id),
+                )
+                .join(
+                    BorrowingPoolInventory,
+                    (BorrowingPoolInventory.stock_id == Stock.id) & (BorrowingPoolInventory.game_id == game_id),
+                )
+                .join(CompanyProfile, CompanyProfile.stock_id == Stock.id)
+                .where(Stock.game_id == game_id)
+                .order_by(Stock.symbol)
             )
-            .join(
-                BorrowingPoolInventory,
-                (BorrowingPoolInventory.stock_id == Stock.id) & (BorrowingPoolInventory.game_id == game_id),
-            )
-            .join(CompanyProfile, CompanyProfile.stock_id == Stock.id)
-            .where(Stock.game_id == game_id)
-            .order_by(Stock.symbol)
-        )
-    ).all()
+        ).all()
 
     started_for_candles = game.trading_started_at is not None and game.status in (
         GameStatus.MAIN_TRADING.value,
@@ -694,8 +702,24 @@ async def api_full_resync_state(
         ).scalar_one()
     )
     now = datetime.now(timezone.utc)
-    stocks = await build_stocks_watchlist(session, game_id, now=now)
-    stock_rows = (await session.execute(select(Stock).where(Stock.game_id == game_id).order_by(Stock.symbol))).scalars().all()
+    stock_rows = (
+        await session.execute(
+            select(Stock).where(Stock.game_id == game_id).order_by(Stock.symbol)
+        )
+    ).scalars().all()
+    # One replay per instrument serves both the price strip and its chart series;
+    # resolving the candle state twice made this snapshot ~4x more expensive than
+    # it needed to be on every page load and socket reconnect.
+    elapsed = market_elapsed_seconds(game, now)
+    candle_states: dict[str, dict[str, Any]] = {}
+    for stock in stock_rows:
+        result = await playback_stock(
+            session, game=game, stock=stock, elapsed_sec=elapsed, now=now, persist=False
+        )
+        candle_states[stock.symbol] = snapshot_payload(result, elapsed_sec=elapsed)
+    stocks = await build_stocks_watchlist(
+        session, game_id, now=now, game=game, candle_states=candle_states
+    )
     market_candles = {stock.symbol: await get_market_candle_series(
         session, game=game, stock=stock, now=now, limit=2000
     ) for stock in stock_rows}

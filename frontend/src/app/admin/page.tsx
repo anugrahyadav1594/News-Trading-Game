@@ -121,17 +121,26 @@ export default function AdminControlRoomPage() {
     }
   }, [selectedGameId]);
 
-  const refreshAdminWorkspace = useCallback(async (gid: string) => {
+  /** The live block: prices, books and participant state. */
+  const refreshSurveillance = useCallback(async (gid: string) => {
     if (!gid) return;
     try {
-      const [surv, nRes, cRes, aRes, assignment] = await Promise.all([
-        exchangeApi.adminSurveillance(gid),
+      setSurveillance(await exchangeApi.adminSurveillance(gid));
+    } catch (err) {
+      notify("err", err instanceof Error ? err.message : "Failed to load surveillance data");
+    }
+  }, []);
+
+  /** The slow-moving block: news, categories, audit trail and dataset mapping. */
+  const refreshAdminReference = useCallback(async (gid: string) => {
+    if (!gid) return;
+    try {
+      const [nRes, cRes, aRes, assignment] = await Promise.all([
         exchangeApi.adminListNewsEvents(gid),
         exchangeApi.adminListCategories(),
         exchangeApi.adminAuditLogs(gid, 120),
         exchangeApi.adminGameMarketData(gid).catch(() => null),
       ]);
-      setSurveillance(surv);
       setNewsEvents(nRes.events);
       setCategories(cRes.categories);
       setAuditLogs(aRes.audit_logs);
@@ -140,6 +149,13 @@ export default function AdminControlRoomPage() {
       notify("err", err instanceof Error ? err.message : "Failed to load surveillance data");
     }
   }, []);
+
+  const refreshAdminWorkspace = useCallback(
+    async (gid: string) => {
+      await Promise.all([refreshSurveillance(gid), refreshAdminReference(gid)]);
+    },
+    [refreshSurveillance, refreshAdminReference]
+  );
 
   useEffect(() => {
     if (!hydrated) return;
@@ -178,13 +194,21 @@ export default function AdminControlRoomPage() {
   useEffect(() => {
     if (!selectedGameId || user?.role !== "ADMIN") return;
     refreshAdminWorkspace(selectedGameId);
-    // The market clock, prices and portfolio advance once per second; the
-    // control room refreshes on the same cadence instead of a 3s poll.
-    const interval = setInterval(() => {
-      refreshAdminWorkspace(selectedGameId);
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [selectedGameId, user?.role, refreshAdminWorkspace]);
+    // Live market state arrives over the same authoritative socket the terminal
+    // uses (the server publishes one tick per second). The REST snapshot is only a
+    // safety net for a dropped socket, so it is polled slowly instead of pulling
+    // five endpoints every second for data that had not changed.
+    const live = setInterval(() => {
+      refreshSurveillance(selectedGameId);
+    }, 5000);
+    const reference = setInterval(() => {
+      refreshAdminReference(selectedGameId);
+    }, 10000);
+    return () => {
+      clearInterval(live);
+      clearInterval(reference);
+    };
+  }, [selectedGameId, user?.role, refreshAdminWorkspace, refreshSurveillance, refreshAdminReference]);
 
   const runAction = async (fn: () => Promise<void>) => {
     setBusy(true);

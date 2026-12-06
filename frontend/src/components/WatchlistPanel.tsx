@@ -2,10 +2,11 @@
 
 import React from "react";
 import { formatPrice, formatSignedPct, toNum } from "@/lib/format";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
 export function WatchlistPanel() {
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
   const setSelectedSymbol = useTerminalStore((s) => s.setSelectedSymbol);
 

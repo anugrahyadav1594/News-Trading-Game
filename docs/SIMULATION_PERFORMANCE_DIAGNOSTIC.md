@@ -302,16 +302,76 @@ Additional checks performed after the fix:
 * Backend suite: **53 passed** (6 new scheduler/fan-out/leader tests).
   Frontend: **15 passed**, `tsc --noEmit` clean, `next build` OK.
 
+## 6b. Round 2 — the part that was still hurting the browser
+
+Round 1 fixed the clock. Round 2 fixed what the *browser* paid for, and it changed
+the three things a participant actually notices:
+
+| Symptom the participant sees | Cause (measured) | Fix |
+|---|---|---|
+| Whole terminal re-renders every second, typing/toasts stutter | every component subscribed with `useTerminalStore((s) => s.stocks)`; the store replaced the array every tick and each row object with it, so ~10 components deep-compared fresh objects 1×/s | `useStableStocks()` (`frontend/src/lib/selectors.ts`) + `QUOTE_FIELDS`/`stockQuotesEqual()` in the store: unchanged rows keep their object identity and the array is reused when no visible quote moved |
+| Admin console hammers the server | `/admin` polled 5 endpoints every second (248 ms of server work per second, per tab) | split into a 5 s surveillance poll and a 10 s reference poll, "refresh now" still refreshes everything |
+| First paint after opening a chart is heavy | `GET /state` returned 1 022–1 236 KB; each of ~450 candles carried 19 keys including three the chart never reads | `_SERIES_KEYS`/`_compact_candle()` in `playback.get_market_candle_series`: 15 keys, 472 B → ~380 B per candle, full series 321 KB → **167 KB**. The websocket payload is untouched. |
+| Ctrl+C floods the console with tracebacks | shutdown cancelled the engine task and closed nothing, so `capture_signals`' `CancelledError` surfaced as `KeyboardInterrupt` + traceback | bounded `lifespan` teardown: stop loop (10 s) → close sockets (10 s) → close bus (5 s) → close DB engine (10 s), each step guarded; `ws_hub.close_all()` drains connections |
+
+### Tick cost, same game, same workbook, measured on `/health/metrics`
+
+| Phase | Round 1 | Round 2 |
+|---|---|---|
+| Tick work p50 / p95 | 99–101 / 145 ms | **51–57 / 79–86 ms** |
+| `playback` (candles + price strip) | 62–70 ms | **36 ms** |
+| `history` (5 s/60 s series) | 5–8 ms (every tick) | **0.0 ms** (bucket-gated to 1/5 s) |
+| `tick_clock` (settlement + news scan) | 6–9 ms | **2.1 ms** |
+| SQL statements per tick | 132 | **60** for the whole game (was ~30 per instrument) |
+| Idle CPU, 1 game, 5 instruments | not measured | **4.7 % of one core** (6.0 % while polling metrics 1×/s) |
+| Overruns / skipped slots | 0 / 0 | **0 / 0** |
+
+Two structural changes did most of that: the trade tape is read **once per tick for
+all instruments** (`load_trade_aggregates`, replacing three queries per instrument
+for trailing VWAP and 25-trade volatility — 15 statements → 2) and a freshly
+inserted candle is returned from memory instead of being re-read after every insert
+(5 wasted `SELECT`s per second, keeping first-writer-wins on a conflict only). The
+settlement clock also stopped re-reading the game row and stopped bootstrapping news
+categories on ticks where no headline is due.
+
+### Endpoints and websocket, measured on the running stack
+
+| Probe | Value |
+|---|---|
+| `GET /state` | 142 ms / 1 023 KB (5 symbols) |
+| `GET /admin/.../surveillance` | 82 ms / 16.7 KB |
+| `GET /portfolio` | 37 ms / 4.3 KB |
+| 300 concurrent sockets, 20 s | `GAME_TIME_UPDATE` gap mean 945 ms / p95 1 053 / max 1 148, `CANDLE_UPDATE` mean 182 ms, **0 duplicate `seq`**, 22 beats in 19.8 s, 0 overruns |
+| WS queue after the run | `pending_frames_total: 0`, RSS 207 MB |
+
+### Verified contracts (not re-measured by eye — read off the live payload)
+
+* `/state` still carries `server_time`, `market_candles`, `stocks`, `portfolio`,
+  `open_orders`, `game`; every candle still has `time, open, high, low, close,
+  volume, is_final, is_pre_session, formation_elapsed_sec, source_final_ohlc,
+  source_sequence_no, source_label, candle_index, event_markers, sequence_no`.
+  `server_time` matches wall clock to the second.
+* Every field `MarketLineChart` and the price strip read is present; the last three
+  candle `time`s step by exactly 10 s and are monotonically increasing.
+* Trading still agrees with the chart: a market `BUY_LONG 12 INFY` filled at
+  ₹1 251.25 while the tape/quote showed ask ₹1 251.25 (ratio 1.000) and
+  `last_traded_price` became 1 251.25 on the next `/state`.
+* Shutdown: `SIGINT` → stop loop → close sockets → close bus → close engine →
+  "Shutdown complete", **0 tracebacks**, exit inside 2 s.
+* `pytest -q` → **53 passed**; frontend `vitest` → **15 passed**; `tsc --noEmit` and
+  `next build` clean.
+
 ## 7. Remaining, measured and accepted
 
-* Each tick still issues ~130 small statements; median inter-query gap is 0.9 ms, so
-  a tick costs ~100 ms wall clock but only ~15 ms of actual DB time. Moving
-  `recompute_stock_market_metrics` off the tick into a 2 s pass is the next easy win
-  if the participant count grows past a few hundred *per instrument*.
-* Runtime tick work rises to ~150 ms (p95 ~300 ms) with 300 sockets attached,
+* Each tick still issues ~60 small statements and costs ~50 ms wall clock, of which
+  ~29 ms is SQL. Roughly 35 ms of that is the per-instrument candle/quote cycle.
+  If instruments per game grow past ~20, the next step is to move
+  `recompute_stock_market_metrics` to a 2 s cadence and to batch the reference-row
+  reads; at 5 instruments there is no need yet.
+* Runtime tick work rises to ~90–110 ms (p95 ~120 ms) with 300 sockets attached,
   because every frame is serialised once and enqueued 300 times. The period stays at
   1 000 ms; the work would need to exceed 1 000 ms before the clock degrades, so
-  headroom at 300 participants is roughly 6×.
+  headroom at 300 participants is roughly 9×.
 * The old `MarketPriceHistory` 5 s/60 s series is still maintained by the pricing
   engine but is no longer used by the chart (`get_market_candle_series`); it is
   retained for the pre-session history path.

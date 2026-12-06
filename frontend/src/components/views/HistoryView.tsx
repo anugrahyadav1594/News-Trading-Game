@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { formatINR, formatPrice, formatQty } from "@/lib/format";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
 const ORDER_STATUS_LABEL: Record<string, string> = {
@@ -19,7 +20,7 @@ const orderStatusLabel = (status: string) => ORDER_STATUS_LABEL[status] ?? statu
 export function HistoryView() {
   const orders = useTerminalStore((s) => s.orders);
   const trades = useTerminalStore((s) => s.trades);
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const [statusFilter, setStatusFilter] = useState("ALL");
   const filteredOrders = orders.filter((o) => statusFilter === "ALL" || o.status === statusFilter);
   const statusOptions = ["ALL", "OPEN", "PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED"];

@@ -36,6 +36,11 @@ from app.modules.market_data.configure import (
     clear_dataset_assignment,
     describe_assignment,
 )
+from app.modules.market_data.playback import (
+    market_elapsed_seconds,
+    playback_stock,
+    snapshot_payload,
+)
 from app.modules.market_data.ingestion import (
     DEFAULT_HISTORICAL_DIR,
     describe_dataset,
@@ -775,7 +780,22 @@ async def api_admin_surveillance(
     if game is None:
         raise ResourceNotFoundError("Game not found.")
 
-    stocks = await build_stocks_watchlist(session, game_id)
+    # One replay gives both the price strip and the candle state it would
+    # otherwise recompute a second time; the console polls this once per second.
+    game_now = datetime.now(timezone.utc)
+    stock_rows = (
+        await session.execute(select(Stock).where(Stock.game_id == game_id).order_by(Stock.symbol))
+    ).scalars().all()
+    candle_states: dict[str, Any] = {}
+    for stock in stock_rows:
+        result = await playback_stock(
+            session, game=game, stock=stock, elapsed_sec=market_elapsed_seconds(game, game_now),
+            now=game_now, persist=False,
+        )
+        candle_states[stock.symbol] = snapshot_payload(result, elapsed_sec=result.market_elapsed_sec)
+    stocks = await build_stocks_watchlist(
+        session, game_id, now=game_now, game=game, candle_states=candle_states
+    )
     books: dict[str, Any] = {}
     for s in stocks:
         books[s["symbol"]] = await get_order_book_depth(

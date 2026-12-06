@@ -4,13 +4,14 @@ import React from "react";
 import { ArrowRight, CheckCircle2, Clock, ShieldCheck, Users } from "lucide-react";
 import { formatCountdown, formatINR, formatQty, toNum } from "@/lib/format";
 import { useAuthStore } from "@/store/authStore";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
 export function LobbyView() {
   const user = useAuthStore((s) => s.user);
   const activeGame = useTerminalStore((s) => s.activeGame);
   const clock = useTerminalStore((s) => s.clock);
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const joinActiveGame = useTerminalStore((s) => s.joinActiveGame);
   const setActiveTab = useTerminalStore((s) => s.setActiveTab);
 

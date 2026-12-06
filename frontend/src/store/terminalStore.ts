@@ -108,6 +108,28 @@ let flushHandle: number | null = null;
 let privateRefreshHandle: ReturnType<typeof setTimeout> | null = null;
 let privateRefreshAt = 0;
 
+const QUOTE_FIELDS = [
+  "market_price",
+  "last_traded_price",
+  "official_mtm_price",
+  "fundamental_ref_price",
+  "candle_open",
+  "candle_formation_sec",
+  "candle_sequence_no",
+  "best_bid",
+  "best_ask",
+  "has_trades",
+  "shortable",
+  "change_pct_from_open",
+] as const satisfies readonly (keyof StockMarketItem)[];
+
+function stockQuotesEqual(a: StockMarketItem, b: StockMarketItem): boolean {
+  for (const field of QUOTE_FIELDS) {
+    if (a[field] !== b[field]) return false;
+  }
+  return true;
+}
+
 function scheduleFlush(flush: () => void) {
   if (flushHandle !== null) return;
   const run = () => {
@@ -166,9 +188,14 @@ function flushPendingStream() {
         pending.market.meta.market_elapsed_sec ?? state.candleMeta.marketElapsedSec
       ),
     };
+    // Only instruments whose published quote actually moved get a new object.
+    // Preserving the identity of unchanged rows is what lets the watchlist and the
+    // side panels skip a render on a tick that touched one symbol.
     patch.stocks = state.stocks.map((existing) => {
       const updated = incoming.get(existing.symbol);
-      return updated ? { ...updated, exposure_profile: existing.exposure_profile } : existing;
+      if (!updated) return existing;
+      const merged = { ...updated, exposure_profile: existing.exposure_profile };
+      return stockQuotesEqual(existing, merged) ? existing : merged;
     });
   }
 

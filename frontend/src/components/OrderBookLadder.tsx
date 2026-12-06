@@ -2,12 +2,13 @@
 
 import React from "react";
 import { formatPrice, formatQty, toNum } from "@/lib/format";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
 export function OrderBookLadder() {
   const orderBook = useTerminalStore((s) => s.orderBook);
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const setTicketFromBook = useTerminalStore((s) => s.setTicketFromBook);
 
   const stock = stocks.find((s) => s.symbol === selectedSymbol);

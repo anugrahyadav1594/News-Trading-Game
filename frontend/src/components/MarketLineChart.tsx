@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef } from "react";
 import { ColorType, CrosshairMode, type IChartApi, type IPriceLine, type ISeriesApi,
   type CandlestickData, type Time, type UTCTimestamp, createChart } from "lightweight-charts";
 import { candleRecordLabel, formatPrice, formatQty, formatSignedPct, toNum } from "@/lib/format";
+import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 import type { CandleBar, CandleWindow } from "@/types/exchange";
 
@@ -34,7 +35,7 @@ export function MarketLineChart({ height = 320 }: Props) {
   const lastTimeRef = useRef<number | null>(null);
 
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
-  const stocks = useTerminalStore((s) => s.stocks);
+  const stocks = useStableStocks();
   const points = useTerminalStore((s) => s.candles);
   const candleWindow = useTerminalStore((s) => s.candleWindow);
   const setCandleWindow = useTerminalStore((s) => s.setCandleWindow);
