@@ -158,14 +158,22 @@ export function MarketLineChart({ height = 320 }: Props) {
       }
     }
 
-    if (ltpLineRef.current) {
-      series.removePriceLine(ltpLineRef.current);
-      ltpLineRef.current = null;
-    }
     // A price line labelled LTP is drawn ONLY when a trade actually happened.
-    if (stock?.has_trades && stock.last_traded_price) {
+    // It is created once per symbol and then moved with `applyOptions`; recreating
+    // the line on every tick destroyed and rebuilt a chart primitive each second.
+    const ltpPrice = stock?.has_trades && stock.last_traded_price
+      ? toNum(stock.last_traded_price)
+      : null;
+    if (ltpPrice === null) {
+      if (ltpLineRef.current) {
+        series.removePriceLine(ltpLineRef.current);
+        ltpLineRef.current = null;
+      }
+    } else if (ltpLineRef.current) {
+      ltpLineRef.current.applyOptions({ price: ltpPrice });
+    } else {
       ltpLineRef.current = series.createPriceLine({
-        price: toNum(stock.last_traded_price),
+        price: ltpPrice,
         color: "#FF6B00",
         lineWidth: 1,
         lineStyle: 2,

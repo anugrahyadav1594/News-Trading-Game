@@ -63,9 +63,13 @@ async def websocket_game_stream(
         game_participant_id=gp.id if gp else None,
     )
     await ws_hub.register(game_id, conn)
+    # Every frame (welcome included) goes through the connection's own ordered
+    # queue, drained by a dedicated writer task. The engine only ever enqueues, so
+    # one slow browser cannot delay the simulation or the other participants.
+    conn.start_writer()
 
     # Send immediate welcome & clock synchronization envelope
-    await websocket.send_text(
+    conn.offer(
         json.dumps(
             {
                 "seq": cur_seq,
@@ -91,8 +95,9 @@ async def websocket_game_stream(
             except json.JSONDecodeError:
                 continue
             if data.get("action") == "PING":
-                await websocket.send_text(json.dumps({"event": "PONG", "ts": data.get("ts")}))
+                conn.offer(json.dumps({"event": "PONG", "ts": data.get("ts")}))
     except WebSocketDisconnect:
         pass
     finally:
         await ws_hub.unregister(game_id, conn)
+        await conn.close()

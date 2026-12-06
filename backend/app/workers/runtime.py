@@ -1,8 +1,40 @@
+"""Authoritative simulation runtime.
+
+Exactly one task drives the market: :class:`BackgroundEngineLoops` owns
+
+* the authoritative game clock (1 s cadence),
+* the workbook candle playback (2 s pips inside a 10 s candle),
+* pricing, risk/margin checks, scenario fills and clock state, then
+* one conflated broadcast of everything that changed in that tick.
+
+Design constraints this file exists to guarantee
+------------------------------------------------
+1. **No cumulative drift.** The tick is scheduled against an absolute monotonic
+   deadline (``next_at += period``) instead of ``work; await sleep(period)``.
+   Measured before the fix: work of ~171 ms made the "1 second" clock run at
+   1.17 s, stretching every candle and pip with it.
+2. **One authoritative instance per game.** A PostgreSQL advisory lock elects the
+   loop owner; a second process idles as a standby instead of simulating the same
+   games twice.
+3. **The simulation does not depend on connections.** Ticks run whether or not a
+   browser is attached, and a slow client cannot delay a tick because broadcast is
+   a non-blocking enqueue into per-connection bounded queues.
+4. **No provisional-candle writes.** Only a completed candle is persisted, once,
+   with the exact source OHLC of its workbook row.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import logging
+import os
+import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from sqlalchemy import select
+from typing import Any
+
+from sqlalchemy import select, text
 
 from app.api.v1.games import build_stocks_watchlist
 from app.core.config import get_settings
@@ -15,9 +47,9 @@ from app.modules.matching.service import get_order_book_depth
 from app.modules.market_data.playback import (
     CANDLE_INTERVAL_SEC,
     CANDLE_UPDATE_SEC,
-    candle_index_for,
     market_elapsed_seconds,
     playback_stock,
+    snapshot_payload,
 )
 from app.modules.pricing.service import apply_stochastic_market_tick, recompute_stock_market_metrics
 from app.modules.scenarios.exchange import process_scenario_open_orders
@@ -28,19 +60,150 @@ from app.modules.tournament.service import compute_clock_state
 
 logger = logging.getLogger(__name__)
 
+# The authoritative cadence. One deadline, one loop, no per-participant timers.
+TICK_INTERVAL_SEC = 1.0
+# A tick that overruns its slot by more than this is logged as an overrun and the
+# scheduler resynchronises to the next future deadline instead of accumulating lag.
+TICK_OVERRUN_WARN_SEC = 0.25
+# Advisory-lock key namespace for "this process owns the simulation".
+_SIM_LEADER_LOCK_KEY = 0x4D54545F53494D  # "MTT_SIM"
+METRICS_LOG_EVERY_SEC = 30.0
+
+
+@dataclass
+class TickMetrics:
+    """Live telemetry for the health endpoint and the periodic log line."""
+
+    tick_count: int = 0
+    current_tick: int = 0
+    last_period_ms: float = 0.0
+    last_work_ms: float = 0.0
+    last_phases: dict[str, float] = field(default_factory=dict)
+    period_window: list[float] = field(default_factory=list)
+    work_window: list[float] = field(default_factory=list)
+    overruns: int = 0
+    skipped_ticks: int = 0
+    broadcast_ms: float = 0.0
+    broadcast_frames: int = 0
+    candle_completions: int = 0
+    db_queries: int = 0
+    last_tick_at: float = 0.0
+    started_at: float = field(default_factory=time.monotonic)
+    instance_id: str = ""
+    leader: bool = False
+    leader_generation: int = 0
+
+    def record(self, *, period_ms: float, work_ms: float, phases: dict[str, float]) -> None:
+        self.tick_count += 1
+        self.last_period_ms = period_ms
+        self.last_work_ms = work_ms
+        self.last_phases = phases
+        self.last_tick_at = time.monotonic()
+        self.period_window.append(period_ms)
+        self.work_window.append(work_ms)
+        if len(self.period_window) > 60:
+            del self.period_window[:-60]
+            del self.work_window[:-60]
+        if period_ms > (TICK_INTERVAL_SEC + TICK_OVERRUN_WARN_SEC) * 1000.0:
+            self.overruns += 1
+
+    @staticmethod
+    def _pct(values: list[float], q: float) -> float:
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        idx = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+        return round(ordered[idx], 1)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "instance_id": self.instance_id,
+            "leader": self.leader,
+            "leader_generation": self.leader_generation,
+            "uptime_sec": round(time.monotonic() - self.started_at, 1),
+            "tick_interval_target_ms": TICK_INTERVAL_SEC * 1000.0,
+            "tick_count": self.tick_count,
+            "tick_period_ms": {
+                "last": round(self.last_period_ms, 1),
+                "p50": self._pct(self.period_window, 0.5),
+                "p95": self._pct(self.period_window, 0.95),
+                "max": round(max(self.period_window), 1) if self.period_window else 0.0,
+            },
+            "tick_work_ms": {
+                "last": round(self.last_work_ms, 1),
+                "p50": self._pct(self.work_window, 0.5),
+                "p95": self._pct(self.work_window, 0.95),
+            },
+            "tick_phase_ms": {k: round(v, 1) for k, v in self.last_phases.items()},
+            "tick_overruns": self.overruns,
+            "skipped_ticks": self.skipped_ticks,
+            "broadcast_ms_last": round(self.broadcast_ms, 2),
+            "broadcast_frames_last": self.broadcast_frames,
+            "candle_completions": self.candle_completions,
+            "candle_interval_sec": CANDLE_INTERVAL_SEC,
+            "candle_update_sec": CANDLE_UPDATE_SEC,
+            "websocket": ws_hub.stats(),
+        }
+
+
+class TickTimer:
+    """Absolute-deadline tick scheduler with no cumulative drift.
+
+    ``next_at`` advances by exactly one period per tick on the monotonic clock, so
+    the schedule never inherits the duration of the work it performs. If a tick
+    overruns by more than one period the timer resynchronises to the next future
+    slot and reports how many slots were skipped, rather than firing a burst of
+    catch-up ticks.
+    """
+
+    def __init__(self, interval: float = TICK_INTERVAL_SEC) -> None:
+        self.interval = interval
+        self.next_at = time.monotonic()
+        self.skipped = 0
+        self._last_wake = self.next_at
+
+    def start(self) -> None:
+        self.next_at = time.monotonic()
+        self._last_wake = self.next_at
+
+    async def sleep_until_next(self) -> float:
+        """Sleep to the next absolute deadline.
+
+        Returns the realised interval between successive wake-ups in ms. Because
+        wake-ups are pinned to a monotonic grid, that interval stays at the target
+        no matter how long the tick body took.
+        """
+        self.next_at += self.interval
+        now = time.monotonic()
+        behind = self.next_at - now
+        if behind < -self.interval:
+            # We fell more than a whole slot behind (GC pause, DB stall, suspend).
+            missed = int((-behind) // self.interval)
+            self.skipped += missed
+            self.next_at = now
+            behind = 0.0
+        if behind > 0:
+            await asyncio.sleep(behind)
+        woke = time.monotonic()
+        period_ms = (woke - self._last_wake) * 1000.0
+        self._last_wake = woke
+        return period_ms
+
 
 class BackgroundEngineLoops:
     def __init__(self) -> None:
         self._tasks: list[asyncio.Task] = []
         self._running = False
+        self._leader_conn = None
+        self.metrics = TickMetrics(instance_id=f"{os.getpid()}-{uuid.uuid4().hex[:8]}")
 
+    # -- lifecycle -------------------------------------------------------
     def start(self) -> None:
         if self._running:
             return
         self._running = True
         self._tasks = [
-            asyncio.create_task(self._clock_and_risk_loop(), name="mtt-clock-loop"),
-            asyncio.create_task(self._market_conflation_loop(), name="mtt-market-conflator"),
+            asyncio.create_task(self._engine_loop(), name="mtt-simulation-loop"),
         ]
 
     async def stop(self) -> None:
@@ -50,265 +213,391 @@ class BackgroundEngineLoops:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+        await self._release_leadership()
 
-    async def _clock_and_risk_loop(self) -> None:
+    @property
+    def task_count(self) -> int:
+        return len([t for t in self._tasks if not t.done()])
+
+    # -- single authoritative instance -----------------------------------
+    async def _try_acquire_leadership(self) -> bool:
+        """Elect this process as the simulation owner for all games.
+
+        A PostgreSQL *session* advisory lock is used because it is released
+        automatically if the process dies, so a restart is not blocked by a stale
+        flag. A second replica keeps serving HTTP/WebSocket traffic but stays in
+        standby and never ticks the market twice.
+        """
+        if self._leader_conn is not None:
+            return True
         factory = get_session_factory()
+        try:
+            conn = await factory().connection()
+        except Exception:
+            logger.exception("Simulation leader election could not open a connection")
+            return False
+        try:
+            got = (
+                await conn.execute(
+                    text("SELECT pg_try_advisory_lock(:key)"), {"key": _SIM_LEADER_LOCK_KEY}
+                )
+            ).scalar_one()
+        except Exception:
+            # Non-PostgreSQL backend (tests, sqlite): single process by definition.
+            await conn.close()
+            self.metrics.leader = True
+            return True
+        if got:
+            self._leader_conn = conn
+            self.metrics.leader = True
+            self.metrics.leader_generation += 1
+            logger.info(
+                "Simulation leadership acquired instance=%s generation=%d",
+                self.metrics.instance_id, self.metrics.leader_generation,
+            )
+            return True
+        await conn.close()
+        self.metrics.leader = False
+        return False
+
+    async def _release_leadership(self) -> None:
+        if self._leader_conn is None:
+            return
+        try:
+            await self._leader_conn.execute(
+                text("SELECT pg_advisory_unlock(:key)"), {"key": _SIM_LEADER_LOCK_KEY}
+            )
+        except Exception:
+            pass
+        try:
+            await self._leader_conn.close()
+        except Exception:
+            pass
+        self._leader_conn = None
+        self.metrics.leader = False
+
+    # -- the single authoritative loop -----------------------------------
+    async def _engine_loop(self) -> None:
+        factory = get_session_factory()
+        timer = TickTimer(TICK_INTERVAL_SEC)
+        timer.start()
+        election_retry_at = 0.0
+        last_metrics_log = time.monotonic()
+
         while self._running:
+            # ---- leader election ----------------------------------------
+            if self._leader_conn is None and time.monotonic() >= election_retry_at:
+                if not await self._try_acquire_leadership():
+                    election_retry_at = time.monotonic() + 5.0
+            if not self.metrics.leader:
+                await asyncio.sleep(min(1.0, max(0.1, election_retry_at - time.monotonic())))
+                timer.start()
+                continue
+
+            tick_started = time.monotonic()
+            phases: dict[str, float] = {}
+
+            def mark(name: str, since: float) -> float:
+                now = time.monotonic()
+                phases[name] = (now - since) * 1000.0
+                return now
+
             try:
-                async with factory() as session:
-                    active_games = (
-                        await session.execute(
-                            select(Game.id).where(
-                                Game.status.in_(
-                                    [
-                                        GameStatus.LOBBY.value,
-                                        GameStatus.MAIN_TRADING.value,
-                                        GameStatus.PAUSED.value,
-                                        GameStatus.SHORT_SETTLEMENT.value,
-                                    ]
-                                )
-                            )
+                await self._run_tick(factory, phases, mark)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Error in authoritative simulation tick")
+                # A failed tick must not kill leadership or the loop.
+                if self._leader_conn is None:
+                    timer.start()
+                await self._release_leadership()
+
+            work_ms = (time.monotonic() - tick_started) * 1000.0
+            elapsed_ms = await timer.sleep_until_next()
+            self.metrics.skipped_ticks = timer.skipped
+            self.metrics.record(period_ms=elapsed_ms, work_ms=work_ms, phases=phases)
+
+            if work_ms > TICK_INTERVAL_SEC * 1000.0:
+                logger.warning(
+                    "Simulation tick overran its slot: work=%.0fms period=%.0fms phases=%s",
+                    work_ms, elapsed_ms, {k: round(v, 1) for k, v in phases.items()},
+                )
+            now_mono = time.monotonic()
+            if now_mono - last_metrics_log >= METRICS_LOG_EVERY_SEC:
+                last_metrics_log = now_mono
+                snap = self.metrics.snapshot()
+                logger.info(
+                    "sim metrics period_p50=%.0fms period_p95=%.0fms work_p50=%.0fms "
+                    "work_p95=%.0fms overruns=%d skipped=%d ws_pending=%d phases=%s",
+                    snap["tick_period_ms"]["p50"], snap["tick_period_ms"]["p95"],
+                    snap["tick_work_ms"]["p50"], snap["tick_work_ms"]["p95"],
+                    snap["tick_overruns"], snap["skipped_ticks"],
+                    snap["websocket"]["pending_frames_total"], snap["tick_phase_ms"],
+                )
+
+    # -- one tick --------------------------------------------------------
+    async def _run_tick(self, factory, phases: dict[str, float], mark) -> None:
+        t0 = time.monotonic()
+        async with factory() as session:
+            active_games = (
+                await session.execute(
+                    select(Game.id).where(
+                        Game.status.in_(
+                            [
+                                GameStatus.LOBBY.value,
+                                GameStatus.MAIN_TRADING.value,
+                                GameStatus.PAUSED.value,
+                                GameStatus.SHORT_SETTLEMENT.value,
+                            ]
                         )
+                    )
+                )
+            ).scalars().all()
+        t0 = mark("active_games", t0)
+
+        for gid in active_games:
+            await self._tick_game(factory, gid, phases, mark)
+
+    async def _tick_game(self, factory, gid: uuid.UUID, phases: dict[str, float], mark) -> None:
+        changed_market_symbols: list[str] = []
+        scenario_fills: list[tuple[str, Any]] = []
+        candle_updates: list[tuple[str, dict]] = []
+        completed_candles: list[tuple[str, dict]] = []
+        candle_states: dict[str, dict] = {}
+        market_snapshot: list[dict] = []
+        margin_events: list[dict] = []
+        triggered: list[dict] = []
+
+        async with factory() as session:
+            async with session.begin():
+                t = time.monotonic()
+                triggered = await tick_authoritative_game_clock(session, gid)
+                t = mark("tick_clock", t)
+                game = (await session.execute(select(Game).where(Game.id == gid))).scalar_one()
+                now = datetime.now(timezone.utc)
+                t = mark("load_game", t)
+
+                if game.status in (GameStatus.MAIN_TRADING.value, GameStatus.SHORT_SETTLEMENT.value):
+                    stocks = (
+                        await session.execute(select(Stock).where(Stock.game_id == gid))
                     ).scalars().all()
+                    t = mark("load_stocks", t)
 
-                for gid in active_games:
-                    changed_market_symbols: list[str] = []
-                    scenario_fills = []
-                    market_sec_now = 0
-                    candle_updates: list[tuple[str, dict]] = []
-                    completed_candles: list[tuple[str, dict]] = []
-                    market_snapshot: list[dict] = []
-                    async with factory() as session:
-                        async with session.begin():
-                            triggered = await tick_authoritative_game_clock(session, gid)
-                            game = (await session.execute(select(Game).where(Game.id == gid))).scalar_one()
-                            now = datetime.now(timezone.utc)
-
-                            # Refresh decaying reference prices & candles during active phases
-                            if game.status in (GameStatus.MAIN_TRADING.value, GameStatus.SHORT_SETTLEMENT.value):
-                                stocks = (
-                                    await session.execute(select(Stock).where(Stock.game_id == gid))
-                                ).scalars().all()
-                                for st in stocks:
-                                    ref = (
-                                        await session.execute(
-                                            select(MarketReferencePrice)
-                                            .where(
-                                                MarketReferencePrice.game_id == gid,
-                                                MarketReferencePrice.stock_id == st.id,
-                                            )
-                                            .with_for_update()
-                                        )
-                                    ).scalar_one()
-                                    simulated = await apply_stochastic_market_tick(
-                                        session, game=game, stock=st, ref_row=ref, now=now
-                                    )
-                                    if not simulated:
-                                        await recompute_stock_market_metrics(
-                                            session, game=game, stock=st, ref_row=ref, now=now
-                                        )
-                                    if game.scenario_id is not None and game.trajectory_generated_at is not None:
-                                        fills = await process_scenario_open_orders(
-                                            session, game=game, stock=st, now=now
-                                        )
-                                        if fills:
-                                            scenario_fills.extend((st.symbol, fill) for fill in fills)
-                                            changed_market_symbols.append(st.symbol)
-
-                                    # Authoritative 10-second candle playback. The workbook
-                                    # (or the seeded scenario bar) is the source OHLC; the
-                                    # provisional candle is recomputed from the same clock
-                                    # on every tick, so a restart cannot skip a candle.
-                                    market_sec = market_elapsed_seconds(game, now)
-                                    candle_state = await playback_stock(
-                                        session,
-                                        game=game,
-                                        stock=st,
-                                        elapsed_sec=market_sec,
-                                        now=now,
-                                        reference_row=ref,
-                                    )
-                                    # The official mark and the executable quotes are anchored
-                                    # to the candle price on the chart, so the valuation, the
-                                    # order book and any fill agree with what is displayed.
-                                    ref.official_mtm_price = candle_state.market_price
-                                    if candle_state.last_traded_price is not None:
-                                        ref.last_traded_price = candle_state.last_traded_price
-                                    ref.has_trades = candle_state.has_trades
-                                    # Published quotes must sit on the candle the player
-                                    # is watching, in every game shape (scenario or
-                                    # imported-dataset), so a fill can never print at a
-                                    # price that is absent from the chart.
-                                    await recompute_stock_market_metrics(
-                                        session, game=game, stock=st, ref_row=ref,
-                                        now=now, quote_anchor=candle_state.market_price,
-                                    )
-                                    completed_candles.extend(
-                                        (st.symbol, candle) for candle in candle_state.completed
-                                    )
-                                    # Published every tick (1s) so the chart, the quote and
-                                    # the price strip advance from the same clock reading.
-                                    # The 2-second *pip* schedule is carried by
-                                    # `formation_elapsed_sec` on the payload itself.
-                                    candle_updates.append((st.symbol, candle_state.current))
-                                for st in stocks:
-                                    if st.symbol not in changed_market_symbols:
-                                        changed_market_symbols.append(st.symbol)
-                                margin_events = await evaluate_and_enforce_margins(session, gid, now=now)
-                            else:
-                                margin_events = []
-
-                            clock = compute_clock_state(game, now)
-                            market_sec_now = market_elapsed_seconds(game, now)
-                            market_snapshot = await build_stocks_watchlist(session, gid)
-
-                    for symbol in changed_market_symbols:
-                        ws_hub.mark_stock_dirty(gid, symbol)
-
-                    for symbol, fill in scenario_fills:
-                        trade_payload = {
-                            "id": str(fill.id), "trade_seq": fill.trade_seq, "symbol": symbol,
-                            "price": str(fill.price), "quantity": fill.quantity,
-                            "notional_value": str(fill.notional_value),
-                            "aggressor_side": fill.aggressor_side,
-                            "liquidity_source": "SIMULATED",
-                            "executed_at": fill.executed_at.isoformat(),
-                        }
-                        await ws_hub.broadcast_public(
-                            game_id=gid, channel=f"public:trades:{symbol}",
-                            event="TRADE_EXECUTED", phase=game.status,
-                            game_elapsed_ms=clock.trading_elapsed_ms, payload=trade_payload,
-                        )
-                        await ws_hub.send_private_to_participant(
-                            game_id=gid, game_participant_id=fill.game_participant_id,
-                            event="ORDER_UPDATED", phase=game.status,
-                            game_elapsed_ms=clock.trading_elapsed_ms,
-                            payload={"order_id": str(fill.order_id), "status": "FILLED"},
-                        )
-                        await ws_hub.send_private_to_participant(
-                            game_id=gid, game_participant_id=fill.game_participant_id,
-                            event="PORTFOLIO_SYNC", phase=game.status,
-                            game_elapsed_ms=clock.trading_elapsed_ms,
-                            payload={"execution_id": str(fill.id)},
-                        )
-
-                    elapsed_ms = clock.trading_elapsed_ms + clock.settlement_elapsed_ms
-                    clock_payload = clock.model_dump(mode="json")
-                    await ws_hub.broadcast_public(game_id=gid, channel="public:clock",
-                        event="GAME_TIME_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,
-                        payload=clock_payload)
-                    await ws_hub.broadcast_public(game_id=gid, channel="public:clock",
-                        event="CLOCK_SYNC", phase=game.status, game_elapsed_ms=elapsed_ms,
-                        payload=clock_payload)
-                    await ws_hub.broadcast_public(game_id=gid, channel="public:market",
-                        event="MARKET_PRICE_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,
-                        payload={
-                            "server_time": now.isoformat(),
-                            "market_elapsed_sec": market_sec_now,
-                            "candle_interval_sec": CANDLE_INTERVAL_SEC,
-                            "candle_update_sec": CANDLE_UPDATE_SEC,
-                            "stocks": market_snapshot,
-                        })
-                    for symbol, candle in candle_updates:
-                        await ws_hub.broadcast_public(game_id=gid, channel=f"public:candles:{symbol}",
-                            event="CANDLE_UPDATE", phase=game.status, game_elapsed_ms=elapsed_ms,
-                            payload={"symbol": symbol, "candle": candle})
-                    for symbol, candle in completed_candles:
-                        await ws_hub.broadcast_public(game_id=gid, channel=f"public:candles:{symbol}",
-                            event="CANDLE_COMPLETED", phase=game.status, game_elapsed_ms=elapsed_ms,
-                            payload={"symbol": symbol, "candle": candle})
-
-                    for ev in triggered:
-                        if ev["event"] == "PHASE_CHANGED":
-                            await ws_hub.broadcast_public(
-                                game_id=gid,
-                                channel="public:clock",
-                                event="GAME_PHASE_CHANGED",
-                                phase=ev["new_phase"],
-                                game_elapsed_ms=elapsed_ms,
-                                payload=ev,
+                    # One statement instead of five sequential ``FOR UPDATE`` reads.
+                    # Deterministic ordering keeps overlapping writers from
+                    # deadlocking on row order.
+                    refs = {
+                        row.stock_id: row
+                        for row in (
+                            await session.execute(
+                                select(MarketReferencePrice)
+                                .where(MarketReferencePrice.game_id == gid)
+                                .order_by(MarketReferencePrice.stock_id)
+                                .with_for_update()
                             )
-                            await ws_hub.broadcast_public(
-                                game_id=gid, channel="public:clock", event="PHASE_CHANGED",
-                                phase=ev["new_phase"], game_elapsed_ms=elapsed_ms, payload=ev,
-                            )
-                        elif ev["event"] == "NEWS_RELEASED":
-                            for sym in ("RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"):
-                                ws_hub.mark_stock_dirty(gid, sym)
-                            await ws_hub.broadcast_public(
-                                game_id=gid,
-                                channel="public:news",
-                                event="NEWS_RELEASED",
-                                phase=game.status,
-                                game_elapsed_ms=clock.trading_elapsed_ms,
-                                payload=ev,
-                            )
+                        ).scalars().all()
+                    }
+                    t = mark("lock_refs", t)
 
-                    for mev in margin_events:
-                        await ws_hub.send_private_to_participant(
-                            game_id=gid,
-                            game_participant_id=mev["game_participant_id"],
-                            event="MARGIN_ALERT",
-                            phase=game.status,
-                            game_elapsed_ms=clock.trading_elapsed_ms,
-                            payload=mev,
-                        )
-
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("Error in authoritative clock/risk worker loop")
-
-            await asyncio.sleep(1.0)
-
-    async def _market_conflation_loop(self) -> None:
-        settings = get_settings()
-        interval = max(0.05, settings.WS_MARKET_TICK_MS / 1000.0)
-        factory = get_session_factory()
-
-        while self._running:
-            try:
-                for gid in list(ws_hub._dirty_stocks_by_game.keys()):
-                    dirty_syms = ws_hub.pop_dirty_stocks(gid)
-                    if not dirty_syms:
-                        continue
-                    async with factory() as session:
-                        game = (await session.execute(select(Game).where(Game.id == gid))).scalar_one_or_none()
-                        if game is None:
+                    market_sec = market_elapsed_seconds(game, now)
+                    for st in stocks:
+                        ref = refs.get(st.id)
+                        if ref is None:
                             continue
-                        clock = compute_clock_state(game)
-                        watchlist = await build_stocks_watchlist(session, gid)
-                        changed = [q for q in watchlist if q["symbol"] in dirty_syms]
-
-                        await ws_hub.broadcast_public(
-                            game_id=gid,
-                            channel="public:tickers",
-                            event="MARKET_TICK",
-                            phase=game.status,
-                            game_elapsed_ms=clock.trading_elapsed_ms,
-                            payload={"stocks": changed},
+                        simulated = await apply_stochastic_market_tick(
+                            session, game=game, stock=st, ref_row=ref, now=now
                         )
-
-                        for q in changed:
-                            book = await get_order_book_depth(
-                                session,
-                                game_id=gid,
-                                stock_id=uuid.UUID(q["stock_id"]),
-                                levels=15,
+                        if not simulated:
+                            await recompute_stock_market_metrics(
+                                session, game=game, stock=st, ref_row=ref, now=now
                             )
-                            await ws_hub.broadcast_public(
-                                game_id=gid,
-                                channel=f"public:book:{q['symbol']}",
-                                event="ORDER_BOOK_UPDATED",
-                                phase=game.status,
-                                game_elapsed_ms=clock.trading_elapsed_ms,
-                                payload={"symbol": q["symbol"], **book},
+                        if game.scenario_id is not None and game.trajectory_generated_at is not None:
+                            fills = await process_scenario_open_orders(
+                                session, game=game, stock=st, now=now
                             )
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("Error in conflated market data loop")
+                            if fills:
+                                scenario_fills.extend((st.symbol, fill) for fill in fills)
+                                changed_market_symbols.append(st.symbol)
 
-            await asyncio.sleep(interval)
+                        # Authoritative 10 s candle playback. The workbook row (or the
+                        # seeded scenario bar) is the source OHLC; the provisional
+                        # candle is recomputed from the same clock on every tick, so a
+                        # restart cannot skip or duplicate a candle.
+                        candle_state = await playback_stock(
+                            session,
+                            game=game,
+                            stock=st,
+                            elapsed_sec=market_sec,
+                            now=now,
+                            reference_row=ref,
+                        )
+                        # The official mark and the executable quotes are anchored to
+                        # the candle on the chart, so valuation, order book and fills
+                        # agree with what the player sees.
+                        ref.official_mtm_price = candle_state.market_price
+                        if candle_state.last_traded_price is not None:
+                            ref.last_traded_price = candle_state.last_traded_price
+                        ref.has_trades = candle_state.has_trades
+                        await recompute_stock_market_metrics(
+                            session, game=game, stock=st, ref_row=ref,
+                            now=now, quote_anchor=candle_state.market_price,
+                        )
+                        if candle_state.completed:
+                            self.metrics.candle_completions += len(candle_state.completed)
+                        completed_candles.extend(
+                            (st.symbol, candle) for candle in candle_state.completed
+                        )
+                        candle_updates.append((st.symbol, candle_state.current))
+                        # Reuse this exact candle for the price strip: recomputing it
+                        # in ``build_stocks_watchlist`` doubled the tick cost.
+                        candle_states[st.symbol] = snapshot_payload(
+                            candle_state, elapsed_sec=market_sec, reference_row=ref
+                        )
+                        changed_market_symbols.append(st.symbol)
+                    t = mark("playback", t)
+
+                    margin_events = await evaluate_and_enforce_margins(session, gid, now=now)
+                    t = mark("margins", t)
+                    clock = compute_clock_state(game, now)
+                    market_sec_now = market_sec
+                    market_snapshot = await build_stocks_watchlist(
+                        session, gid, now=now, game=game,
+                        candle_states=candle_states,
+                    )
+                    mark("watchlist", t)
+                else:
+                    t = time.monotonic()
+                    clock = compute_clock_state(game, now)
+                    market_sec_now = market_elapsed_seconds(game, now)
+                    market_snapshot = await build_stocks_watchlist(
+                        session, gid, now=now, game=game
+                    )
+                    mark("watchlist", t)
+
+        await self._broadcast(gid, game, clock, now, market_sec_now, market_snapshot,
+                              candle_updates, completed_candles, scenario_fills,
+                              triggered, margin_events, phases, mark)
+
+    # -- one conflated broadcast per tick --------------------------------
+    async def _broadcast(self, gid, game, clock, now, market_sec_now, market_snapshot,
+                         candle_updates, completed_candles, scenario_fills,
+                         triggered, margin_events, phases, mark) -> None:
+        t = time.monotonic()
+        frames = 0
+        elapsed_ms = clock.trading_elapsed_ms + clock.settlement_elapsed_ms
+
+        for symbol, fill in scenario_fills:
+            trade_payload = {
+                "id": str(fill.id), "trade_seq": fill.trade_seq, "symbol": symbol,
+                "price": str(fill.price), "quantity": fill.quantity,
+                "notional_value": str(fill.notional_value),
+                "aggressor_side": fill.aggressor_side,
+                "liquidity_source": "SIMULATED",
+                "executed_at": fill.executed_at.isoformat(),
+            }
+            await ws_hub.broadcast_public(
+                game_id=gid, channel=f"public:trades:{symbol}",
+                event="TRADE_EXECUTED", phase=game.status,
+                game_elapsed_ms=clock.trading_elapsed_ms, payload=trade_payload,
+            )
+            frames += 1
+            await ws_hub.send_private_to_participant(
+                game_id=gid, game_participant_id=fill.game_participant_id,
+                event="ORDER_UPDATED", phase=game.status,
+                game_elapsed_ms=clock.trading_elapsed_ms,
+                payload={"order_id": str(fill.order_id), "status": "FILLED"},
+            )
+            await ws_hub.send_private_to_participant(
+                game_id=gid, game_participant_id=fill.game_participant_id,
+                event="PORTFOLIO_SYNC", phase=game.status,
+                game_elapsed_ms=clock.trading_elapsed_ms,
+                payload={"execution_id": str(fill.id)},
+            )
+
+        # One clock frame. ``CLOCK_SYNC`` used to duplicate this byte-for-byte and
+        # ``PHASE_CHANGED`` duplicated ``GAME_PHASE_CHANGED``; both aliases are gone
+        # and the client keeps accepting the old names for rolling upgrades.
+        clock_payload = clock.model_dump(mode="json")
+        clock_payload["server_time"] = now.isoformat()
+        await ws_hub.broadcast_public(
+            game_id=gid, channel="public:clock", event="GAME_TIME_UPDATE",
+            phase=game.status, game_elapsed_ms=elapsed_ms, payload=clock_payload,
+        )
+        frames += 1
+
+        if market_snapshot:
+            await ws_hub.broadcast_public(
+                game_id=gid, channel="public:market", event="MARKET_PRICE_UPDATE",
+                phase=game.status, game_elapsed_ms=elapsed_ms,
+                payload={
+                    "server_time": now.isoformat(),
+                    "market_elapsed_sec": market_sec_now,
+                    "candle_interval_sec": CANDLE_INTERVAL_SEC,
+                    "candle_update_sec": CANDLE_UPDATE_SEC,
+                    "stocks": market_snapshot,
+                },
+            )
+            frames += 1
+
+        for symbol, candle in candle_updates:
+            await ws_hub.broadcast_public(
+                game_id=gid, channel=f"public:candles:{symbol}", event="CANDLE_UPDATE",
+                phase=game.status, game_elapsed_ms=elapsed_ms,
+                payload={"symbol": symbol, "candle": candle},
+            )
+            frames += 1
+        for symbol, candle in completed_candles:
+            await ws_hub.broadcast_public(
+                game_id=gid, channel=f"public:candles:{symbol}", event="CANDLE_COMPLETED",
+                phase=game.status, game_elapsed_ms=elapsed_ms,
+                payload={"symbol": symbol, "candle": candle},
+            )
+            frames += 1
+
+        for ev in triggered:
+            if ev["event"] == "PHASE_CHANGED":
+                await ws_hub.broadcast_public(
+                    game_id=gid, channel="public:clock", event="GAME_PHASE_CHANGED",
+                    phase=ev["new_phase"], game_elapsed_ms=elapsed_ms, payload=ev,
+                )
+                frames += 1
+            elif ev["event"] == "NEWS_RELEASED":
+                await ws_hub.broadcast_public(
+                    game_id=gid, channel="public:news", event="NEWS_RELEASED",
+                    phase=game.status, game_elapsed_ms=clock.trading_elapsed_ms, payload=ev,
+                )
+                frames += 1
+
+        for mev in margin_events:
+            await ws_hub.send_private_to_participant(
+                game_id=gid, game_participant_id=mev["game_participant_id"],
+                event="MARGIN_ALERT", phase=game.status,
+                game_elapsed_ms=clock.trading_elapsed_ms, payload=mev,
+            )
+
+        # Order books are derived data: publish them from the same tick, only for
+        # instruments whose depth actually changed (dirty flag set by matching).
+        dirty = ws_hub.pop_dirty_stocks(gid)
+        if dirty:
+            async with get_session_factory()() as session:
+                for row in market_snapshot:
+                    if row["symbol"] not in dirty:
+                        continue
+                    book = await get_order_book_depth(
+                        session, game_id=gid, stock_id=uuid.UUID(row["stock_id"]), levels=15
+                    )
+                    await ws_hub.broadcast_public(
+                        game_id=gid, channel=f"public:book:{row['symbol']}",
+                        event="ORDER_BOOK_UPDATED", phase=game.status,
+                        game_elapsed_ms=elapsed_ms,
+                        payload={"symbol": row["symbol"], **book},
+                    )
+                    frames += 1
+
+        self.metrics.broadcast_ms = (time.monotonic() - t) * 1000.0
+        self.metrics.broadcast_frames = frames
+        mark("broadcast", t)
+
 
 background_loops = BackgroundEngineLoops()

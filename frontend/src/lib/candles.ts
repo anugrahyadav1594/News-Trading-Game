@@ -6,6 +6,19 @@ import type { CandleBar } from "@/types/exchange";
  * reloaded wholesale on a tick.
  */
 export function mergeCandle(existing: CandleBar[], incoming: CandleBar): CandleBar[] {
+  // Incremental by construction: the series is kept sorted, so the forming candle
+  // (or a newly opened one) is always at the tail and a tick never requires an
+  // O(n log n) rebuild of the whole array.
+  if (existing.length === 0) return [incoming];
+  const last = existing[existing.length - 1];
+  if (incoming.time === last.time) {
+    const merged = existing.slice(0, -1);
+    merged.push({ ...last, ...incoming });
+    return merged;
+  }
+  if (incoming.time > last.time) {
+    return [...existing, incoming];
+  }
   const byTime = new Map(existing.map((item) => [item.time, item]));
   byTime.set(incoming.time, { ...byTime.get(incoming.time), ...incoming });
   return Array.from(byTime.values()).sort((a, b) => a.time - b.time);

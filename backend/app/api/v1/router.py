@@ -1,3 +1,5 @@
+import os
+
 from fastapi import APIRouter
 
 from app.api.v1.admin import router as admin_router
@@ -19,3 +21,48 @@ async def health_check() -> dict[str, str]:
         "service": "NEWS TRADING — MTT Exchange Engine",
         "simulation_mode": "ACTIVE",
     }
+
+
+def _process_stats() -> dict:
+    """CPU time and RSS of this process, without an extra dependency."""
+    data: dict = {"pid": os.getpid()}
+    try:
+        import resource
+
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        data["cpu_user_sec"] = round(usage.ru_utime, 2)
+        data["cpu_system_sec"] = round(usage.ru_stime, 2)
+        data["max_rss_mb"] = round(usage.ru_maxrss / 1024.0, 1)
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/statm", "r", encoding="utf-8") as fh:
+            pages = int(fh.read().split()[1])
+        data["rss_mb"] = round(pages * os.sysconf("SC_PAGE_SIZE") / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    try:
+        data["open_fds"] = len(os.listdir("/proc/self/fd"))
+    except Exception:
+        pass
+    return data
+
+
+@api_v1_router.get("/health/metrics", tags=["system"])
+async def simulation_metrics() -> dict:
+    """Simulation health: actual tick interval, per-phase cost, broadcast queue.
+
+    This is the monitoring surface for the lag investigation: expected versus
+    actual tick interval, where a tick spends its time, WebSocket backlog, candle
+    finalisation count and process CPU/memory.
+    """
+    from app.modules.market_data.playback import playback_context_cache_size
+    from app.modules.realtime.hub import ws_hub
+    from app.workers.runtime import background_loops
+
+    snapshot = background_loops.metrics.snapshot()
+    snapshot["active_simulation_tasks"] = background_loops.task_count
+    snapshot["playback_context_cache_entries"] = playback_context_cache_size()
+    snapshot["websocket"] = ws_hub.stats()
+    snapshot["process"] = _process_stats()
+    return snapshot

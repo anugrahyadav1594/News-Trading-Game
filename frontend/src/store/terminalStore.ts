@@ -82,6 +82,150 @@ interface TerminalState {
 let wsInstance: WebSocket | null = null;
 let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let currentStreamGameId: string | null = null;
+/** Bumped whenever the whole candle dataset is replaced instead of merged. */
+let candleEpoch = 0;
+
+/**
+ * Frame coalescing.
+ *
+ * The backend publishes one tick per second carrying the clock, all five quotes
+ * and five candles. Applying each frame with its own `set()` produced a burst of
+ * store notifications and React renders per tick. Incoming market frames are
+ * therefore buffered and flushed once per animation frame, and the latest value
+ * of each kind wins (a newer tick supersedes an older one).
+ */
+type PendingStream = {
+  clock: Record<string, unknown> | null;
+  market: { stocks: Array<Record<string, unknown>>; meta: Record<string, unknown> } | null;
+  candle: CandleBar | null;
+  candleEpoch: number;
+  book: Record<string, unknown> | null;
+};
+let pendingStream: PendingStream = {
+  clock: null, market: null, candle: null, candleEpoch: 0, book: null,
+};
+let flushHandle: number | null = null;
+let privateRefreshHandle: ReturnType<typeof setTimeout> | null = null;
+let privateRefreshAt = 0;
+
+function scheduleFlush(flush: () => void) {
+  if (flushHandle !== null) return;
+  const run = () => {
+    flushHandle = null;
+    flush();
+  };
+  flushHandle =
+    typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame(run)
+      : (setTimeout(run, 16) as unknown as number);
+}
+
+function cancelFlush() {
+  if (flushHandle === null) return;
+  if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+    window.cancelAnimationFrame(flushHandle);
+  } else {
+    clearTimeout(flushHandle as unknown as ReturnType<typeof setTimeout>);
+  }
+  flushHandle = null;
+}
+
+/**
+ * One store write and one render per animation frame, however many frames the
+ * socket delivered in that frame: the clock supersedes itself, quotes supersede
+ * themselves and a candle supersedes itself.
+ */
+function flushPendingStream() {
+  const pending = pendingStream;
+  if (!pending.clock && !pending.market && !pending.candle && !pending.book) return;
+  pendingStream = { clock: null, market: null, candle: null, candleEpoch, book: null };
+
+  const state = useTerminalStore.getState();
+  const patch: Partial<TerminalState> = {};
+  // A full dataset replacement (symbol switch, window switch, resync) bumps the
+  // epoch; an incremental tail merge on top of a swapped dataset would splice two
+  // different series together, so a candle buffered before the swap is dropped.
+  const epochOk = pending.candleEpoch === candleEpoch;
+
+  if (pending.market) {
+    const offset = clockOffset(
+      typeof pending.market.meta.server_time === "string"
+        ? (pending.market.meta.server_time as string)
+        : undefined
+    );
+    const incoming = new Map<string, StockMarketItem>();
+    for (const rawSt of pending.market.stocks) {
+      const norm = normalizeStock(rawSt);
+      incoming.set(norm.symbol, norm);
+    }
+    patch.serverOffsetMs = offset || state.serverOffsetMs;
+    patch.candleMeta = {
+      intervalSec: Number(pending.market.meta.candle_interval_sec ?? state.candleMeta.intervalSec),
+      updateSec: Number(pending.market.meta.candle_update_sec ?? state.candleMeta.updateSec),
+      marketElapsedSec: Number(
+        pending.market.meta.market_elapsed_sec ?? state.candleMeta.marketElapsedSec
+      ),
+    };
+    patch.stocks = state.stocks.map((existing) => {
+      const updated = incoming.get(existing.symbol);
+      return updated ? { ...updated, exposure_profile: existing.exposure_profile } : existing;
+    });
+  }
+
+  if (pending.clock) {
+    const game = state.activeGame;
+    const offset = clockOffset(
+      typeof pending.clock.server_ts === "string" ? (pending.clock.server_ts as string) : undefined
+    );
+    const nextClock = normalizeClock(
+      pending.clock,
+      game?.trading_duration_sec ?? 2700,
+      game?.settlement_duration_sec ?? 300
+    );
+    patch.clock = nextClock;
+    if (offset) patch.serverOffsetMs = offset;
+    if (game) patch.activeGame = { ...game, status: nextClock.status, clock: nextClock };
+    if (state.clock?.status && state.clock.status !== nextClock.status) {
+      // A phase transition is rare and needs the full snapshot.
+      setTimeout(() => useTerminalStore.getState().refreshAllData(), 0);
+    }
+  }
+
+  if (pending.book) {
+    const book = pending.book;
+    patch.orderBook = {
+      stock_id: String(book.stock_id ?? ""),
+      symbol: String(book.symbol),
+      bids: (book.bids as OrderBookDepth["bids"]) || [],
+      asks: (book.asks as OrderBookDepth["asks"]) || [],
+      best_bid: book.best_bid != null ? String(book.best_bid) : null,
+      best_ask: book.best_ask != null ? String(book.best_ask) : null,
+      spread: book.spread != null ? String(book.spread) : null,
+    };
+  }
+
+  if (pending.candle && epochOk) {
+    patch.candles = mergeCandle(state.candles, pending.candle);
+  }
+
+  useTerminalStore.setState(patch);
+}
+
+/**
+ * Trade/portfolio notifications arrive in bursts (a fill emits three frames).
+ * They are debounced into a single REST refresh so a busy book cannot trigger a
+ * request storm; the delay is short enough to stay visually immediate.
+ */
+function schedulePrivateRefresh(refresh: () => void, maxDelayMs = 120) {
+  const now = Date.now();
+  if (privateRefreshHandle !== null) return;
+  const wait = Math.max(0, Math.min(maxDelayMs, privateRefreshAt + maxDelayMs - now));
+  privateRefreshAt = now + wait;
+  privateRefreshHandle = setTimeout(() => {
+    privateRefreshHandle = null;
+    refresh();
+  }, wait);
+}
 
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   games: [],
@@ -150,6 +294,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     try {
       const cRes = await exchangeApi.getCandles(activeGameId, selectedSymbol, window);
       set({ candles: cRes.candles });
+      candleEpoch += 1;
     } catch {
       // ignore
     }
@@ -174,6 +319,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         selectedSymbol: sym,
         newsFeed: state.news.length ? state.news : s.newsFeed,
       }));
+      candleEpoch += 1;
       await get().refreshPrivateData();
     } catch {
       // ignore — the socket reconnect handler retries
@@ -259,6 +405,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       ]);
       const serverTime = (detRes as { server_time?: string }).server_time;
       if (get().selectedSymbol === sym) {
+        candleEpoch += 1;
         set((s) => ({
           orderBook: detRes.book,
           candles: candleRes.candles,
@@ -350,51 +497,14 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
           const payload = (msg.payload || msg.data || {}) as Record<string, unknown>;
 
           if (eventName === "CLOCK_SYNC" || eventName === "GAME_TIME_UPDATE") {
-            const gm = get().activeGame;
-            const offset = clockOffset(
-              typeof payload.server_ts === "string" ? payload.server_ts : undefined
-            );
-            const nextClock = normalizeClock(
-              payload,
-              gm?.trading_duration_sec ?? 2700,
-              gm?.settlement_duration_sec ?? 300
-            );
-            const prevStatus = get().clock?.status;
-            set((s) => ({
-              clock: nextClock,
-              serverOffsetMs: offset || s.serverOffsetMs,
-              activeGame: s.activeGame
-                ? { ...s.activeGame, status: nextClock.status, clock: nextClock }
-                : s.activeGame,
-            }));
-            if (prevStatus && prevStatus !== nextClock.status) {
-              get().refreshAllData();
-            }
+            pendingStream.clock = payload;
+            scheduleFlush(flushPendingStream);
           } else if ((eventName === "MARKET_TICK" || eventName === "MARKET_PRICE_UPDATE") && Array.isArray(payload.stocks)) {
-            const offset = clockOffset(
-              typeof payload.server_time === "string" ? payload.server_time : undefined
-            );
-            set((s) => {
-              const incomingMap = new Map<string, StockMarketItem>();
-              for (const rawSt of payload.stocks as Array<Record<string, unknown>>) {
-                const norm = normalizeStock(rawSt);
-                incomingMap.set(norm.symbol, norm);
-              }
-              return {
-                serverOffsetMs: offset || s.serverOffsetMs,
-                candleMeta: {
-                  intervalSec: Number(payload.candle_interval_sec ?? s.candleMeta.intervalSec),
-                  updateSec: Number(payload.candle_update_sec ?? s.candleMeta.updateSec),
-                  marketElapsedSec: Number(payload.market_elapsed_sec ?? s.candleMeta.marketElapsedSec),
-                },
-                stocks: s.stocks.map((existing) => {
-                  const updated = incomingMap.get(existing.symbol);
-                  return updated
-                    ? { ...updated, exposure_profile: existing.exposure_profile }
-                    : existing;
-                }),
-              };
-            });
+            pendingStream.market = {
+              stocks: payload.stocks as Array<Record<string, unknown>>,
+              meta: payload,
+            };
+            scheduleFlush(flushPendingStream);
           } else if (eventName === "CANDLE_UPDATE" || eventName === "CANDLE_COMPLETED") {
             const symbol = String(payload.symbol ?? "");
             const rawCandle = payload.candle as Record<string, unknown> | undefined;
@@ -426,23 +536,17 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
               event_markers: (rawCandle.event_markers as CandleBar["event_markers"]) || [],
             };
             if (!Number.isFinite(candle.time)) return;
-            // Update the chart incrementally: only the touched record changes.
+            // The chart is updated incrementally: only the touched record changes,
+            // and only for the instrument currently on screen.
             if (symbol === get().selectedSymbol) {
-              set((state) => ({ candles: mergeCandle(state.candles, candle) }));
+              pendingStream.candle = candle;
+              pendingStream.candleEpoch = candleEpoch;
+              scheduleFlush(flushPendingStream);
             }
           } else if (eventName === "ORDER_BOOK_UPDATED" || eventName === "ORDERBOOK_SNAPSHOT" || eventName === "ORDERBOOK_L2") {
             if (payload.symbol === get().selectedSymbol) {
-              set({
-                orderBook: {
-                  stock_id: String(payload.stock_id ?? ""),
-                  symbol: String(payload.symbol),
-                  bids: (payload.bids as OrderBookDepth["bids"]) || [],
-                  asks: (payload.asks as OrderBookDepth["asks"]) || [],
-                  best_bid: payload.best_bid != null ? String(payload.best_bid) : null,
-                  best_ask: payload.best_ask != null ? String(payload.best_ask) : null,
-                  spread: payload.spread != null ? String(payload.spread) : null,
-                },
-              });
+              pendingStream.book = payload;
+              scheduleFlush(flushPendingStream);
             }
           } else if (eventName === "NEWS_RELEASED") {
             const normNews = normalizeNewsItem(payload);
@@ -477,9 +581,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             get().refreshAllData();
           } else if (eventName === "TRADE_EXECUTED") {
             // The trade book and the private portfolio move only on real fills.
-            get().refreshPrivateData();
+            // A single fill emits TRADE_EXECUTED + ORDER_UPDATED + PORTFOLIO_SYNC,
+            // so the refresh is coalesced into one request.
+            schedulePrivateRefresh(() => get().refreshPrivateData());
           } else if (eventName === "ORDER_UPDATED" || eventName === "PORTFOLIO_SYNC") {
-            get().refreshPrivateData();
+            schedulePrivateRefresh(() => get().refreshPrivateData());
           } else if (eventName === "MARGIN_ALERT") {
             get().pushToast({
               tone: "error",
@@ -515,6 +621,14 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   disconnectStream: () => {
     currentStreamGameId = null;
+    // Drop anything buffered for the closed stream so a stale tick can never be
+    // applied after reconnecting to a different game, and release the timers.
+    pendingStream = { clock: null, market: null, candle: null, candleEpoch, book: null };
+    cancelFlush();
+    if (privateRefreshHandle !== null) {
+      clearTimeout(privateRefreshHandle);
+      privateRefreshHandle = null;
+    }
     if (wsReconnectTimer) {
       clearTimeout(wsReconnectTimer);
       wsReconnectTimer = null;

@@ -81,11 +81,23 @@ def _serialize_game_summary(game: Game, participant_count: int, joined: bool = F
 
 
 async def build_stocks_watchlist(
-    session: AsyncSession, game_id: uuid.UUID, *, now: datetime | None = None
+    session: AsyncSession,
+    game_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+    game: Game | None = None,
+    candle_states: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    game = (
-        await session.execute(select(Game).where(Game.id == game_id))
-    ).scalar_one_or_none()
+    """Price strip for the terminal.
+
+    ``candle_states`` lets a caller that already resolved the current candle (the
+    authoritative one-second tick) reuse it instead of recomputing every instrument
+    a second time; that duplicate pass was ~48 ms and 24 queries of every tick.
+    """
+    if game is None:
+        game = (
+            await session.execute(select(Game).where(Game.id == game_id))
+        ).scalar_one_or_none()
     if game is None:
         return []
     now = now or datetime.now(timezone.utc)
@@ -123,14 +135,16 @@ async def build_stocks_watchlist(
         market_px = mtm
         chg = to_dec(market_px - open_px)
         chg_pct = to_dec((chg / open_px) * HUNDRED) if open_px > ZERO else ZERO
-        candle_state = await market_snapshot_for(
-            session,
-            game=game,
-            stock=st,
-            now=now,
-            reference_row=ref,
-            persist_progress=started_for_candles,
-        )
+        candle_state = (candle_states or {}).get(st.symbol)
+        if candle_state is None:
+            candle_state = await market_snapshot_for(
+                session,
+                game=game,
+                stock=st,
+                now=now,
+                reference_row=ref,
+                persist_progress=started_for_candles,
+            )
         # Publish the executable quote pair for exactly the price being displayed.
         # The worker settles the stored book once per second; deriving the displayed
         # pair from the same candle price removes any visible lag between the chart,
@@ -143,8 +157,7 @@ async def build_stocks_watchlist(
         if shown_ask <= shown_bid:
             shown_ask = shown_bid + to_dec(st.tick_size)
         spread = to_dec(shown_ask - shown_bid)
-        out.append(
-            {
+        row = {
                 "stock_id": str(st.id),
                 "symbol": st.symbol,
                 "company_name": st.company_name,
@@ -189,8 +202,8 @@ async def build_stocks_watchlist(
                     "reserved_pool_shares": pool.reserved_pool_shares,
                     "borrowed_shares": pool.borrowed_shares,
                 },
-            }
-        )
+        }
+        out.append(row)
     return out
 
 

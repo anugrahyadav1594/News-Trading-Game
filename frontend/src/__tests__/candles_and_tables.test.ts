@@ -20,6 +20,34 @@ const candle = (index: number, overrides: Partial<CandleBar> = {}): CandleBar =>
   ...overrides,
 });
 
+describe("incremental candle merging", () => {
+  it("keeps identity and order when the forming candle is updated", () => {
+    const series = [candle(0, { is_final: true }), candle(1), candle(2)];
+    const merged = mergeCandle(series, candle(2, { close: 999 }));
+    expect(merged).toHaveLength(3);
+    expect(merged[2].close).toBe(999);
+    // Tail-only update: everything before the last record is untouched.
+    expect(merged[0]).toBe(series[0]);
+    expect(merged[1]).toBe(series[1]);
+  });
+
+  it("appends a newly opened candle at the tail", () => {
+    const series = [candle(0, { is_final: true }), candle(1)];
+    const merged = mergeCandle(series, candle(2));
+    expect(merged.map((c) => c.time)).toEqual([series[0].time, series[1].time, CANDLE_RECORD_EPOCH + 20]);
+  });
+
+  it("still repairs out-of-order or missing records (reconnect resync)", () => {
+    const series = [candle(0), candle(2)];
+    const merged = mergeCandle(series, candle(1));
+    expect(merged.map((c) => c.time)).toEqual([
+      CANDLE_RECORD_EPOCH,
+      CANDLE_RECORD_EPOCH + 10,
+      CANDLE_RECORD_EPOCH + 20,
+    ]);
+  });
+});
+
 describe("candlestick chart coordinates", () => {
   it("labels candles as source record ordinals, never calendar dates", () => {
     expect(candleRecordLabel(CANDLE_RECORD_EPOCH)).toBe("REC 1");

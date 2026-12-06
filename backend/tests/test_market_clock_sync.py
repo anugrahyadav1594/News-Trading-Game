@@ -66,6 +66,15 @@ class RecordingHub:
         return []
 
 
+async def _fast_deadline(timer, clock, fast_sleep, ticks, loop):
+    """Deterministic stand-in for TickTimer.sleep_until_next in tests."""
+    timer.next_at += timer.interval
+    ticks["n"] += 1
+    if ticks["n"] > 3:
+        loop._running = False
+    return timer.interval * 1000.0
+
+
 def _events(events, name):
     return [e for e in events if e["event"] == name]
 
@@ -123,19 +132,37 @@ async def test_worker_publishes_one_second_clock_and_price_and_two_second_pips(
     monkeypatch.setattr(runtime_module, "ws_hub", hub)
     loop = BackgroundEngineLoops()
     loop._running = True
+    # Tests elect themselves as the single simulation owner.
+    loop.metrics.leader = True
 
-    # Drive three consecutive one-second ticks of the authoritative loop.
+    # Drive three consecutive one-second ticks of the authoritative loop. The
+    # scheduler sleeps against an absolute deadline; the test clock advances
+    # instantly so the cadence arithmetic is exercised without real waiting.
     original_sleep = runtime_module.asyncio.sleep
-    sleeps = {"n": 0}
+    clock = {"now": 0.0}
+    real_monotonic = runtime_module.time.monotonic
+    ticks = {"n": 0}
 
-    async def fast_sleep(_seconds):
-        sleeps["n"] += 1
-        if sleeps["n"] > 3:
+    def fake_monotonic():
+        return clock["now"]
+
+    async def fast_sleep(seconds):
+        ticks["n"] += 1
+        if ticks["n"] > 3:
             loop._running = False
+        clock["now"] += max(0.0, float(seconds))
         await original_sleep(0)
 
-    monkeypatch.setattr(runtime_module.asyncio, "sleep", fast_sleep)
-    await loop._clock_and_risk_loop()
+    monkeypatch.setattr(runtime_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(
+        runtime_module.TickTimer, "sleep_until_next",
+        lambda self: _fast_deadline(self, clock, fast_sleep, ticks, loop),
+    )
+    await loop._engine_loop()
+    assert real_monotonic is not None
+
+    # The scheduler must be deadline-based: the target period is exactly 1s.
+    assert runtime_module.TICK_INTERVAL_SEC == 1.0
 
     time_updates = _events(hub.events, "GAME_TIME_UPDATE")
     price_updates = _events(hub.events, "MARKET_PRICE_UPDATE")

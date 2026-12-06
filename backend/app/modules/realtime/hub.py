@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -25,6 +26,12 @@ def _serialize_default(obj: Any) -> Any:
     raise TypeError(f"Not serializable: {type(obj)}")
 
 
+# Per-socket outbound queue. A browser that cannot keep up fills its own queue and
+# is disconnected; it never delays the engine or the other players.
+DEFAULT_CLIENT_QUEUE_SIZE = 256
+SLOW_CLIENT_DROP_AFTER = 3
+
+
 class ClientConnection:
     def __init__(
         self,
@@ -33,11 +40,84 @@ class ClientConnection:
         user_id: uuid.UUID,
         role: str,
         game_participant_id: uuid.UUID | None,
+        queue_size: int = DEFAULT_CLIENT_QUEUE_SIZE,
     ) -> None:
         self.websocket = websocket
         self.user_id = user_id
         self.role = role
         self.game_participant_id = game_participant_id
+        self.queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=queue_size)
+        self.dropped_frames = 0
+        self.closed = False
+        self._writer: asyncio.Task | None = None
+        self._sent = 0
+
+    # -- writer task -----------------------------------------------------
+    def start_writer(self) -> None:
+        if self._writer is None:
+            self._writer = asyncio.create_task(self._drain(), name="mtt-ws-writer")
+
+    async def _drain(self) -> None:
+        while True:
+            item = await self.queue.get()
+            if item is None:
+                return
+            try:
+                await self.websocket.send_text(item)
+                self._sent += 1
+            except Exception:
+                self.closed = True
+                return
+
+    def offer(self, raw_message: str) -> bool:
+        """Enqueue without blocking. Returns False when the client is too slow."""
+        if self.closed:
+            return False
+        try:
+            self.queue.put_nowait(raw_message)
+            self.dropped_frames = 0
+            return True
+        except asyncio.QueueFull:
+            self.dropped_frames += 1
+            if self.dropped_frames >= SLOW_CLIENT_DROP_AFTER:
+                # A client that cannot accept its own frames for several ticks is
+                # broken (backgrounded tab, dead network). Closing it is what keeps
+                # the tick latency independent of the slowest browser.
+                logger.warning("Dropping slow websocket client after %d backed-up frames",
+                               self.dropped_frames)
+                self.closed = True
+            return False
+
+    async def close(self) -> None:
+        """Stop the writer deterministically (idempotent).
+
+        The sentinel is enqueued *before* awaiting the writer: waiting first would
+        deadlock on a writer blocked in ``queue.get()``.
+        """
+        already_closed = self.closed
+        self.closed = True
+        if self._writer is None:
+            return
+        if self._writer.done():
+            return
+        try:
+            self.queue.put_nowait(None)
+        except asyncio.QueueFull:
+            # Backed-up socket: give up on the remaining frames immediately.
+            self._writer.cancel()
+        with contextlib.suppress(Exception):
+            await self._writer
+        if not already_closed:
+            logger.debug("websocket writer closed sent=%d", self._sent)
+
+    # -- observability ---------------------------------------------------
+    def stats(self) -> dict[str, Any]:
+        return {
+            "queued_frames": self.queue.qsize(),
+            "sent_frames": self._sent,
+            "role": self.role,
+            "game_participant_id": str(self.game_participant_id) if self.game_participant_id else None,
+        }
 
 
 class RealtimeGameHub:
@@ -156,6 +236,12 @@ class RealtimeGameHub:
         )
 
     async def _fanout(self, game_id: uuid.UUID, raw_message: str, target_filter=None) -> None:
+        """Hand one already-serialised frame to every matching client.
+
+        This never awaits a socket: each connection has its own bounded queue and
+        writer task, so broadcast cost is a dict lookup plus ``put_nowait`` and is
+        independent of how slow any individual browser is.
+        """
         conns = list(self._connections_by_game.get(game_id, set()))
         if not conns:
             return
@@ -163,16 +249,32 @@ class RealtimeGameHub:
         for conn in conns:
             if target_filter is not None and not target_filter(conn):
                 continue
-            try:
-                await conn.websocket.send_text(raw_message)
-            except Exception:
-                stale.append(conn)
+            if not conn.offer(raw_message):
+                if conn.closed:
+                    stale.append(conn)
         if stale:
             async with self._lock:
                 active = self._connections_by_game.get(game_id)
                 if active:
                     for s in stale:
                         active.discard(s)
+
+    # -- diagnostics -----------------------------------------------------
+    def stats(self) -> dict[str, Any]:
+        """Broadcast/queue telemetry for /api/v1/health/metrics."""
+        games: dict[str, dict[str, Any]] = {}
+        for game_id, conns in self._connections_by_game.items():
+            pending = sum(c.queue.qsize() for c in conns)
+            games[str(game_id)] = {
+                "connections": len(conns),
+                "pending_frames": pending,
+                "max_pending_frames": max((c.queue.qsize() for c in conns), default=0),
+            }
+        return {
+            "connections_total": sum(g["connections"] for g in games.values()),
+            "pending_frames_total": sum(g["pending_frames"] for g in games.values()),
+            "games": games,
+        }
 
 
 ws_hub = RealtimeGameHub()

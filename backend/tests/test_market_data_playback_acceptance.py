@@ -404,8 +404,9 @@ async def test_final_candle_matches_source_and_no_skip_after_long_gap(api_client
             )
         )).scalars().all()
     )
-    # 97 elapsed seconds finalizes candles 0..8; candle 9 is the forming one.
-    assert completed_indices == list(range(0, 10))
+    # 97 elapsed seconds finalizes candles 0..8; candle 9 is the forming one and is
+    # deliberately *not* persisted: provisional candles live in memory only.
+    assert completed_indices == list(range(0, 9))
     assert len(result.completed) == 9
     assert result.current["candle_index"] == 9
     assert result.current["is_final"] is False
@@ -487,10 +488,20 @@ async def test_state_reads_never_write_candles(api_client, db_session, workbook)
         db_session, game=game, stock=stock, elapsed_sec=95, now=now, reference_row=ref_row
     )
     await db_session.commit()
-    assert await persisted_count() == 10
-    # At 95s nine candles (0..8) are complete and candle 9 is still forming, so
-    # ten rows exist but only nine are reported as newly completed.
+    # At 95s nine candles (0..8) are complete and candle 9 is still forming. Only
+    # the completed candles are rows: the in-progress candle is never written, so
+    # PostgreSQL holds exactly the immutable tape.
+    assert await persisted_count() == 9
+    forming = (await db_session.execute(
+        select(MarketCandle).where(
+            MarketCandle.game_id == game_id,
+            MarketCandle.stock_id == stock.id,
+            MarketCandle.candle_index == 9,
+        )
+    )).scalar_one_or_none()
+    assert forming is None, "the provisional candle must not be written to PostgreSQL"
     assert result.sequence_no == DEFAULT_HISTORICAL_RECORDS + 10
+    assert result.current["is_final"] is False
     assert len(result.completed) == 9
     # Idempotent: replaying the same tick adds nothing and re-reports nothing.
     again = await playback_stock(
@@ -498,4 +509,4 @@ async def test_state_reads_never_write_candles(api_client, db_session, workbook)
     )
     await db_session.commit()
     assert again.completed == []
-    assert await persisted_count() == 10
+    assert await persisted_count() == 9

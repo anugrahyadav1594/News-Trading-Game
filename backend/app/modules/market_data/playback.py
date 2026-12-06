@@ -25,8 +25,9 @@ idempotent even if the worker restarts mid-candle.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -68,6 +69,13 @@ CHART_EPOCH = 946684800
 DEFAULT_HISTORICAL_RECORDS = 80
 DEFAULT_VOLUME = 120_000
 MAX_CATCHUP_CANDLES = 3_000
+# How many finalised live candles the tick window pre-loads; older gaps fall back
+# to a point read, so this only bounds the common case.
+CANDLE_LOOKBACK = 240
+# Source rows of the live playback window pre-loaded with the instrument context.
+# 398 live rows is the largest supported session (see the import bounds); the cap
+# only stops a pathological dataset from bloating the context cache.
+SOURCE_PREFETCH_ROWS = 1200
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +119,10 @@ class InstrumentContext:
     seed: int
     dataset_record_count: int = 0
     final_source_close: Decimal | None = None
+    # Immutable source rows for the live window, keyed by ``sequence_no``. Prefetched
+    # once with the rest of the context: resolving a candle's source OHLC used to be
+    # one SQL round-trip per instrument per tick.
+    live_sources: dict[int, tuple[Ohlc, int, str | None]] = field(default_factory=dict)
 
     @property
     def history_offset(self) -> int:
@@ -147,7 +159,78 @@ def synthetic_profile_for(stock: Stock, profile_row: CompanyProfile | None) -> S
     )
 
 
-async def load_context(session: AsyncSession, game: Game, stock: Stock) -> InstrumentContext:
+# ---------------------------------------------------------------------------
+# Instrument context cache
+# ---------------------------------------------------------------------------
+#
+# ``load_context`` reads only immutable configuration for the duration of a game:
+# the dataset assignment, the instrument profile and the historical block of the
+# imported workbook (plus its record count and final close). Re-reading them on
+# every one-second tick cost ~8 SQL round-trips per instrument per tick (measured
+# 42 queries and 53 ms per tick for five instruments), which is what pushed the
+# authoritative clock to ~1.18 s. The same object is therefore cached per
+# ``(game, stock)`` and invalidated whenever the configuration behind it changes.
+
+_CONTEXT_CACHE: dict[tuple, InstrumentContext] = {}
+_CONTEXT_CACHE_LOCK = asyncio.Lock()
+_CONTEXT_CACHE_MAX = 512
+
+
+def _context_signature(game: Game, stock: Stock) -> tuple:
+    return (
+        game.id,
+        stock.id,
+        game.scenario_seed,
+        getattr(game, "scenario_version", None),
+        getattr(game, "trajectory_generated_at", None),
+    )
+
+
+def invalidate_playback_context(game_id=None, stock_id=None) -> None:
+    """Drop cached instrument contexts after a configuration change."""
+    if game_id is None:
+        _CONTEXT_CACHE.clear()
+        return
+    game_id = getattr(game_id, "id", game_id)
+    for key in [k for k in _CONTEXT_CACHE if k[0] == game_id]:
+        if stock_id is None or key[1] == stock_id:
+            _CONTEXT_CACHE.pop(key, None)
+
+
+def playback_context_cache_size() -> int:
+    return len(_CONTEXT_CACHE)
+
+
+async def load_context(
+    session: AsyncSession, game: Game, stock: Stock, *, use_cache: bool = True
+) -> InstrumentContext:
+    """Resolve the immutable per-instrument playback configuration.
+
+    The context is memoised because none of its inputs change while a game runs;
+    a configuration change calls :func:`invalidate_playback_context`, and the
+    signature check below covers a seed/trajectory change even if it does not.
+    """
+    signature = _context_signature(game, stock)
+    if use_cache:
+        cached = _CONTEXT_CACHE.get(signature)
+        if cached is not None:
+            # Rebind to the caller's (possibly refreshed) instances so that no
+            # ORM object is shared across sessions.
+            cached.game = game
+            cached.stock = stock
+            return cached
+    ctx = await _load_context_uncached(session, game, stock)
+    if use_cache:
+        async with _CONTEXT_CACHE_LOCK:
+            if len(_CONTEXT_CACHE) >= _CONTEXT_CACHE_MAX:
+                _CONTEXT_CACHE.pop(next(iter(_CONTEXT_CACHE)))
+            _CONTEXT_CACHE[signature] = ctx
+    return ctx
+
+
+async def _load_context_uncached(
+    session: AsyncSession, game: Game, stock: Stock
+) -> InstrumentContext:
     mapping = (
         await session.execute(
             select(GameStockMarketData).where(
@@ -201,6 +284,24 @@ async def load_context(session: AsyncSession, game: Game, stock: Stock) -> Instr
             )
         ).scalar_one_or_none()
         final_source_close = to_dec(last_row) if last_row is not None else None
+        # Load the live playback window in the same pass (one query for the whole
+        # session instead of one per candle per tick). Datasets larger than the cap
+        # fall back to a point read for the rows outside it.
+        live_rows = list(
+            (
+                await session.execute(
+                    select(MarketDataRecord)
+                    .where(
+                        MarketDataRecord.dataset_id == mapping.dataset_id,
+                        MarketDataRecord.sequence_no > history_count,
+                        MarketDataRecord.sequence_no <= history_count + SOURCE_PREFETCH_ROWS,
+                    )
+                    .order_by(MarketDataRecord.sequence_no)
+                )
+            )
+            .scalars()
+            .all()
+        )
     else:
         # Legacy/synthetic instruments show their persisted pre-session reference
         # history, converted into candles on the same ten-second chart clock.
@@ -235,6 +336,17 @@ async def load_context(session: AsyncSession, game: Game, stock: Stock) -> Instr
         final_source_close=final_source_close,
     )
     if mapping is not None:
+        ctx.live_sources = {
+            int(row.sequence_no): (
+                Ohlc(
+                    to_dec(row.open_price), to_dec(row.high_price),
+                    to_dec(row.low_price), to_dec(row.close_price),
+                ),
+                _dataset_volume(ctx, row.sequence_no),
+                row.source_date_value,
+            )
+            for row in live_rows
+        }
         payloads: list[dict[str, Any]] = []
         for row in historical_rows:
             ohlc = Ohlc(
@@ -355,12 +467,16 @@ async def source_for_candle(
     Returns ``(ohlc, volume, source_sequence_no, source_label)``.
     """
     if ctx.uses_dataset:
+        sequence_no = ctx.historical_record_count + candle_index + 1
+        prefetched = ctx.live_sources.get(sequence_no)
+        if prefetched is not None:
+            ohlc, volume, label = prefetched
+            return ohlc, volume, sequence_no, label
         row = (
             await session.execute(
                 select(MarketDataRecord).where(
                     MarketDataRecord.dataset_id == ctx.mapping.dataset_id,
-                    MarketDataRecord.sequence_no
-                    == ctx.historical_record_count + candle_index + 1,
+                    MarketDataRecord.sequence_no == sequence_no,
                 )
             )
         ).scalar_one_or_none()
@@ -494,6 +610,61 @@ def _candle_payload(
     }
 
 
+class _CandleView:
+    """Mapping-like view over the pre-loaded candle window.
+
+    Missing (or not yet written) indices are resolved with a single point read,
+    so a catch-up after a restart still sees every finalised row without loading
+    the entire tape on every tick.
+    """
+
+    def __init__(self, session: AsyncSession, game_id, stock_id, rows: dict) -> None:
+        self._session = session
+        self._game_id = game_id
+        self._stock_id = stock_id
+        self._rows = rows
+
+    def get(self, index: int, default=None):
+        row = self._rows.get(index)
+        return row if row is not None else default
+
+    async def resolve(self, index: int):
+        row = self._rows.get(index)
+        if row is None and index >= 0:
+            row = await _existing_candle(self._session, self._game_id, self._stock_id, index)
+            if row is not None:
+                self._rows[index] = row
+        return row
+
+    def __setitem__(self, index: int, row) -> None:
+        self._rows[index] = row
+
+    async def finalised_upto(self, limit: int) -> int:
+        """Highest contiguous finalised candle index in ``[0, limit)``.
+
+        Finalisation is sequential, so the loaded window normally answers this
+        without a query. Only an empty window (a fresh game, or the very first
+        tick after a restart outside the window) falls back to the database.
+        """
+        boundary = -1
+        for index, row in self._rows.items():
+            if row.is_final and index > boundary:
+                boundary = index
+        if boundary >= 0 or self._rows:
+            return min(boundary, limit - 1)
+        value = (
+            await self._session.execute(
+                select(func.max(MarketCandle.candle_index)).where(
+                    MarketCandle.game_id == self._game_id,
+                    MarketCandle.stock_id == self._stock_id,
+                    MarketCandle.is_final.is_(True),
+                    MarketCandle.candle_index < limit,
+                )
+            )
+        ).scalar_one_or_none()
+        return int(value) if value is not None else -1
+
+
 async def _existing_candle(
     session: AsyncSession, game_id, stock_id, candle_index: int, *, lock: bool = False
 ) -> MarketCandle | None:
@@ -607,6 +778,7 @@ class PlaybackResult:
     formation_elapsed_sec: int
     market_elapsed_sec: int
     historical_record_count: int
+    prior_close: Decimal | None = None
 
 
 def historical_candles_payload(ctx: InstrumentContext) -> list[dict[str, Any]]:
@@ -640,7 +812,10 @@ async def playback_stock(
 
     historical_payload = historical_candles_payload(ctx)
 
-    existing = {
+    # One bounded read instead of the whole tape: finalised candles are contiguous
+    # and are only ever written once, so the newest window is all that playback
+    # needs. ``_existing_candle`` fills in anything older that is still missing.
+    live_rows = {
         row.candle_index: row
         for row in (
             await session.execute(
@@ -649,27 +824,27 @@ async def playback_stock(
                     MarketCandle.game_id == game.id,
                     MarketCandle.stock_id == stock.id,
                     MarketCandle.candle_index <= index,
+                    MarketCandle.candle_index > index - CANDLE_LOOKBACK,
                 )
-                .order_by(MarketCandle.candle_index)
+                .order_by(MarketCandle.candle_index.desc())
             )
         )
         .scalars()
         .all()
     }
+    existing = _CandleView(session, game.id, stock.id, live_rows)
 
     completed: list[dict[str, Any]] = []
     # Catch up every completed candle that is due. Bounded so a long disconnect
     # cannot stall a worker tick; the next tick continues the catch-up.
-    first_missing = index
-    for candidate in range(index - 1, -1, -1):
-        row = existing.get(candidate)
-        if row is not None and row.is_final:
-            break
-        first_missing = candidate
-    catchup_from = max(0, max(first_missing, index - MAX_CATCHUP_CANDLES))
+    # Finalised candles are contiguous from 0: everything above the newest final
+    # row is due. In steady state that is just the candle that closed during this
+    # tick, so the catch-up loop does one insert and nothing else.
+    boundary = await existing.finalised_upto(index)
+    catchup_from = max(0, max(boundary + 1, index - MAX_CATCHUP_CANDLES))
 
     for candidate in range(catchup_from, index):
-        row = existing.get(candidate)
+        row = await existing.resolve(candidate)
         if row is not None and row.is_final:
             continue
         source_ohlc, source_volume, source_seq, source_label = await _resolve_source(
@@ -728,31 +903,16 @@ async def playback_stock(
             )
         )
 
-    # Provisional candle for the current ten-second window. The source OHLC is
-    # resolved once and persisted, then reused on every replay of this window.
-    live_row = existing.get(index)
+    # Provisional candle for the current ten-second window. The forming candle is
+    # held in memory only: its OHLC is recomputed deterministically from the
+    # authoritative clock, so writing it to PostgreSQL every second (and undoing
+    # ``is_final`` afterwards) was pure overhead and a source of row contention.
+    # Only the completed candle is ever inserted, exactly once, with the source
+    # OHLC the workbook row specifies.
+    live_row = await existing.resolve(index)
     source_ohlc, source_volume, source_seq, source_label = await _resolve_source(
         session, ctx, index, live_row
     )
-    if persist:
-        live_row = await _persist_source(
-            session,
-            ctx=ctx,
-            candle_index=index,
-            ohlc=source_ohlc,
-            volume=source_volume,
-            source_sequence_no=source_seq,
-            now=now,
-        )
-        existing[index] = live_row
-        source_ohlc = Ohlc(
-            to_dec(live_row.source_open),
-            to_dec(live_row.source_high),
-            to_dec(live_row.source_low),
-            to_dec(live_row.source_close),
-        )
-        live_row.is_final = False
-        live_row.finalized_at = None
     source_volume_value = (
         (live_row.source_volume if live_row is not None else None) or source_volume
     )
@@ -780,13 +940,15 @@ async def playback_stock(
     )
     current["source_volume"] = source_volume_value
 
+    # The open reference of the current candle: the previous candle's close. It is
+    # normally already in the pre-loaded window, so this costs no query.
+    prev = await existing.resolve(index - 1) if index > 0 else None
+    prior_close = to_dec(prev.close_price) if prev is not None else None
+
     # Market price = the price currently on the tape: the provisional close while
     # a candle is forming, and the exact source close once it has finalised.
     if within == 0 and index > 0:
-        prev = existing.get(index - 1)
-        if prev is None:
-            prev = await _existing_candle(session, game.id, stock.id, index - 1)
-        market_price = to_dec(prev.close_price) if prev is not None else source_ohlc.open
+        market_price = prior_close if prior_close is not None else source_ohlc.open
     else:
         market_price = provision.close
     current["market_price"] = float(market_price)
@@ -812,6 +974,7 @@ async def playback_stock(
         formation_elapsed_sec=within,
         market_elapsed_sec=elapsed_sec,
         historical_record_count=ctx.historical_record_count,
+        prior_close=prior_close,
     )
 
 
@@ -921,13 +1084,30 @@ async def market_snapshot_for(
         reference_row=reference_row,
         persist=False,
     )
+    return snapshot_payload(result, elapsed_sec=elapsed, reference_row=reference_row)
+
+
+def snapshot_payload(
+    result: PlaybackResult,
+    *,
+    elapsed_sec: int,
+    reference_row: MarketReferencePrice | None = None,
+) -> dict[str, Any]:
+    """One-second market row derived from an already-computed playback result.
+
+    ``market_snapshot_for`` is this plus a replay, so the worker can build the
+    price strip from the tick it already resolved instead of recomputing every
+    instrument — the duplicate pass that made the tick cost 48 ms of SQL.
+    """
     current = result.current
     completed = result.completed
     market_price = result.market_price
     historical_count = result.historical_record_count
+    elapsed = elapsed_sec
 
-    prior = await _previous_close(session, game.id, stock.id, index=current["candle_index"])
-    open_reference = prior if prior is not None else current["source_final_ohlc"]["open"]
+    open_reference = result.prior_close
+    if open_reference is None:
+        open_reference = Decimal(str(current["source_final_ohlc"]["open"]))
     change = Decimal(str(current["market_price"])) - Decimal(str(open_reference))
     change_pct = (change / Decimal(str(open_reference)) * 100) if Decimal(str(open_reference)) > 0 else Decimal("0")
 

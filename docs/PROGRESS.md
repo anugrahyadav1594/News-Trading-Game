@@ -173,3 +173,22 @@ game and open `/terminal`.
    simulated-liquidity branch was exercised.
 4. **The full 398-candle live run (≈66 min)** was not executed; catch-up was verified
    deterministically up to 10 candles, including the long-gap case.
+
+## Live-simulation lag: root cause and fix (2026-12-06)
+
+The reported lag, freezing, inconsistent candles and "updates not smooth" were
+measured, not guessed: the authoritative tick was doing ~171 ms of database work
+and then sleeping a full 1 s, so the "1 second" clock actually ran at ~1.18 s and
+every candle, pip and broadcast inherited that stretch. A slow browser could also
+stall the fan-out for everybody (one 20 ms client turned a 0.25 ms broadcast into
+20.8 ms), and a second process could simulate the same game twice.
+
+Fixed with a deadline-scheduled single loop, one elected simulation owner, no
+provisional-candle writes, a cached playback context, a price strip built from the
+tick's own result instead of a second replay, per-connection bounded send queues,
+and de-duplicated envelopes. Full evidence and before/after numbers:
+`docs/SIMULATION_PERFORMANCE_DIAGNOSTIC.md`.
+
+Monitoring is exposed at `GET /api/v1/health/metrics` (tick period vs target,
+per-phase cost, overruns, broadcast latency, WS queue depth, candle completions,
+process CPU/RSS).

@@ -19,7 +19,7 @@ from app.models.game import Game
 from app.models.market import GameStockMarketData, MarketCandle, MarketDataRecord, MarketDataSet
 from app.models.scenario import MarketTrajectoryPoint
 from app.models.stock import Stock
-from app.modules.market_data.playback import DEFAULT_HISTORICAL_RECORDS
+from app.modules.market_data.playback import DEFAULT_HISTORICAL_RECORDS, invalidate_playback_context
 
 MIN_HISTORICAL_RECORDS = 1
 
@@ -143,6 +143,9 @@ async def assign_dataset(
         )
     )
     await session.flush()
+    # The playback context of this instrument (dataset split, historical block)
+    # just changed, so any memoised copy must go.
+    invalidate_playback_context(game.id, stock.id)
 
     return {
         "game_id": str(game.id),
@@ -196,6 +199,7 @@ async def clear_dataset_assignment(
             )
         )
     await session.flush()
+    invalidate_playback_context(game.id)
     return {"game_id": str(game.id), "cleared_symbols": cleared}
 
 
