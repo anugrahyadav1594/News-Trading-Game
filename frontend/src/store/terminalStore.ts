@@ -600,7 +600,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
               title: `TOURNAMENT PHASE: ${newSt}`,
               detail:
                 newSt === "SHORT_SETTLEMENT"
-                  ? "5-Minute Short Settlement Only! Only BUY_TO_COVER and SELL_LONG orders are permitted."
+                  ? "5-Minute Short Settlement Only! Order entry is locked; close positions with SQUARE OFF in the Positions table."
                   : newSt === "COMPLETED"
                   ? "Tournament Completed! Remaining shorts settled and official rankings locked."
                   : `Game entered ${newSt}`,

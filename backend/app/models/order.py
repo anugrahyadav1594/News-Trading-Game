@@ -88,6 +88,9 @@ class Order(Base):
 
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     cancel_reason: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    # Player/Audit label for the order: NULL for ordinary tickets, "SQUARE OFF"
+    # for the one-click close issued from the positions table.
+    remark: Mapped[str | None] = mapped_column(String(32), nullable=True)
     replaces_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     replaced_by_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     is_forced_liquidation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

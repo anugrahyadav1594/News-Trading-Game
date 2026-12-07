@@ -240,10 +240,10 @@ export function TopCommandBar() {
             <strong className="text-terminal-orange uppercase">
               5-Minute Short Position Settlement Window Active:
             </strong>{" "}
-            New Short Sales, New Speculative Long Purchases, and New Breaking News are LOCKED. Only{" "}
-            <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-emerald-300">BUY_TO_COVER</code>{" "}
-            and <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-rose-300">SELL_LONG</code>{" "}
-            orders may be submitted. Any short positions still open at 00:00 will be automatically settled at
+            New Short Sales, New Speculative Long Purchases, and New Breaking News are LOCKED. Close positions
+            with{" "}
+            <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-rose-300">SQUARE OFF</code>{" "}
+            in the Positions table. Any short positions still open at 00:00 will be automatically settled at
             the Official Final Settlement Price!
           </span>
         </div>

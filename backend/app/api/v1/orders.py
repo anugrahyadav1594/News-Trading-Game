@@ -25,6 +25,12 @@ from app.modules.matching.schemas import (
     ModifyOrderRequest,
     OrderResponse,
     PlaceOrderRequest,
+    SquareOffRequest,
+)
+from app.modules.matching.square_off import (
+    SQUARE_OFF_REMARK,
+    quote_square_off,
+    square_off_position,
 )
 from app.modules.matching.service import (
     cancel_order,
@@ -197,6 +203,61 @@ async def api_cancel_order(
     return order_resp
 
 
+@router.get("/positions/{symbol}/square-off")
+async def api_square_off_preview(
+    game_id: uuid.UUID,
+    symbol: str,
+    seat: GameParticipant = Depends(get_active_participant_seat),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Preview of a one-click close: whole quantity, the side to trade, indicative price."""
+    async with atomic_tx(session):
+        quote = await quote_square_off(
+            session, game_id=game_id, participant_id=seat.id, symbol=symbol
+        )
+    return quote.as_payload()
+
+
+@router.post("/positions/{symbol}/square-off")
+async def api_square_off(
+    game_id: uuid.UUID,
+    symbol: str,
+    req: SquareOffRequest | None = None,
+    seat: GameParticipant = Depends(get_active_participant_seat),
+    _rl: None = Depends(enforce_order_rate_limit),
+    idem_key: str | None = Depends(get_idempotency_key),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Close the participant's entire open position with one immediate market order.
+
+    The side, quantity and order type are derived on the server from the locked
+    position; the client cannot send a partial quantity. Duplicate submissions
+    collapse onto one execution.
+    """
+    async with atomic_tx(session):
+        result = await square_off_position(
+            session,
+            game_id=game_id,
+            participant_id=seat.id,
+            symbol=symbol,
+            note=req.note if req is not None else None,
+            expected_side=req.expected_side if req is not None else None,
+        )
+    # Publish only after the financial changes are durable, exactly like a manual
+    # order, so a client that reacts to the frame always reads committed state.
+    async with atomic_tx(session):
+        await _notify_after_order_change(
+            session,
+            game_id=game_id,
+            submitter_pid=seat.id,
+            symbol=result.symbol,
+            order_resp=result.order,
+            trades=result.trades,
+            affected_pids={seat.id},
+        )
+    return result.as_payload()
+
+
 @router.get("/orders", response_model=list[OrderResponse])
 async def api_list_my_orders(
     game_id: uuid.UUID,
@@ -320,8 +381,9 @@ async def api_my_trade_history(
 ) -> list[dict[str, Any]]:
     rows = (
         await session.execute(
-            select(OrderExecution, Stock.symbol)
+            select(OrderExecution, Stock.symbol, Order.remark)
             .join(Stock, Stock.id == OrderExecution.stock_id)
+            .outerjoin(Order, Order.id == OrderExecution.order_id)
             .where(OrderExecution.game_participant_id == seat.id)
             .order_by(desc(OrderExecution.executed_at))
             .limit(limit)
@@ -335,6 +397,7 @@ async def api_my_trade_history(
             "symbol": sym,
             "execution_kind": ex.execution_kind,
             "intent": ex.intent,
+            "remark": remark,
             "side": ex.side,
             "quantity": ex.quantity,
             "price": str(to_dec(ex.price)),
@@ -345,7 +408,7 @@ async def api_my_trade_history(
             "status": "SETTLED",
             "executed_at": ex.executed_at.isoformat(),
         }
-        for ex, sym in rows
+        for ex, sym, remark in rows
     ]
 
 

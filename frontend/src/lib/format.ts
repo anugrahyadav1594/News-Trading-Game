@@ -85,12 +85,21 @@ export function computeNetWorthFromBuckets(params: {
   );
 }
 
+/**
+ * Which order-entry actions are live in a given phase.
+ *
+ * Order entry only offers the two opening actions (BUY, SHORT SELL) and they are
+ * only live while the tape is trading. Closing is a separate, always-available
+ * operation on an open position (SQUARE OFF), not an order-entry intent.
+ */
 export function isIntentPermittedInStatus(status: string, intent: string): boolean {
-  if (status === "MAIN_TRADING") return true;
-  if (status === "SHORT_SETTLEMENT") {
-    return intent === "SELL_LONG" || intent === "BUY_TO_COVER";
-  }
-  return false;
+  if (status !== "MAIN_TRADING") return false;
+  return intent === "BUY_LONG" || intent === "SHORT_SELL";
+}
+
+/** Can this position be closed right now? (Phase A or the close-only Phase B window.) */
+export function isSquareOffPermittedInStatus(status: string): boolean {
+  return status === "MAIN_TRADING" || status === "SHORT_SETTLEMENT";
 }
 
 /**

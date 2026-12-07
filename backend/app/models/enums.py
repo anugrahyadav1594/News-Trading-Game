@@ -63,6 +63,9 @@ class OrderStatus(StrEnum):
 class ExecutionKind(StrEnum):
     P2P_TRADE = "P2P_TRADE"
     ADMIN_FINAL_SHORT_SETTLEMENT = "ADMIN_FINAL_SHORT_SETTLEMENT"
+    # Filled against the exchange's own simulated counterparty rather than another
+    # participant: the cash and the shares leave/enter the tournament as a whole.
+    SIMULATED_LIQUIDITY_TRADE = "SIMULATED_LIQUIDITY_TRADE"
 
 
 class MarginStatus(StrEnum):

@@ -156,14 +156,15 @@ export function LobbyView() {
           </div>
           <ul className="text-xs text-slate-300 space-y-1.5 leading-relaxed">
             <li>
-              • <strong>Phase A (45m):</strong> Full Market &amp; Limit orders, Short Selling,
-              and live simulated Breaking News shocks.
+              • <strong>Phase A (45m):</strong> Two actions only — <strong>BUY</strong> and{" "}
+              <strong>SHORT SELL</strong> — with full Market &amp; Limit orders, plus live simulated
+              Breaking News shocks. Every close is a one-click <strong>SQUARE OFF</strong> on the
+              position.
             </li>
             <li>
-              • <strong>Phase B (5m Settlement):</strong> Close-only window! Only{" "}
-              <code className="font-mono text-sky-300">BUY_TO_COVER</code> and{" "}
-              <code className="font-mono text-rose-300">SELL_LONG</code> allowed; resting opening orders are
-              automatically cancelled.
+              • <strong>Phase B (5m Settlement):</strong> Close-only window! Order entry is locked; close
+              positions with <code className="font-mono text-rose-300">SQUARE OFF</code> in the Positions
+              table. Resting opening orders are automatically cancelled.
             </li>
             <li>
               • <strong>End of Game (00:00):</strong> Unsettled shorts are liquidated at Official Final

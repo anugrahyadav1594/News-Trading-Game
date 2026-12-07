@@ -15,6 +15,19 @@ class PlaceOrderRequest(BaseModel):
     client_order_id: str | None = Field(default=None, max_length=128)
 
 
+class SquareOffRequest(BaseModel):
+    """One-click close of an entire open position.
+
+    Only ``note`` is player-supplied; the side, quantity, price type and time in
+    force are all derived server-side from the locked position. A test/debug caller
+    may pin the closing side to prove the server does not trust it, in which case
+    a mismatch is rejected rather than obeyed.
+    """
+
+    note: str | None = Field(default=None, max_length=160)
+    expected_side: str | None = Field(default=None, description="LONG | SHORT (optional assertion)")
+
+
 class ModifyOrderRequest(BaseModel):
     quantity: int = Field(gt=0, le=1000000)
     limit_price: Decimal = Field(gt=Decimal("0"))
@@ -40,6 +53,7 @@ class OrderResponse(BaseModel):
     avg_fill_price: Decimal | None
     status: str
     cancel_reason: str | None
+    remark: str | None = None
     is_forced_liquidation: bool
     expires_at: datetime | None
     created_at: datetime

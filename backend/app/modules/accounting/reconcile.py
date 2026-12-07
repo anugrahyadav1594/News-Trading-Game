@@ -227,6 +227,37 @@ async def verify_game_accounting_invariants(
     admin_settled_qty_map = {r[0]: int(r[1]) for r in admin_settled_rows}
     admin_settled_cash_total = sum((to_dec(r[2]) for r in admin_settled_rows), ZERO)
 
+    # Fills against the exchange's own simulated counterparty move cash and shares
+    # across the tournament boundary (a sell is paid for by the simulator, a buy is
+    # paid to it). They are therefore external flows in the conservation identity,
+    # tracked with their sign per instrument.
+    simulated_rows = (
+        await session.execute(
+            select(
+                OrderExecution.stock_id,
+                OrderExecution.side,
+                func.coalesce(func.sum(OrderExecution.quantity), 0),
+                func.coalesce(func.sum(OrderExecution.gross_amount), ZERO),
+            )
+            .where(
+                OrderExecution.game_id == game_id,
+                OrderExecution.execution_kind == ExecutionKind.SIMULATED_LIQUIDITY_TRADE.value,
+            )
+            .group_by(OrderExecution.stock_id, OrderExecution.side)
+        )
+    ).all()
+    # Net shares transferred from players to the simulated counterparty.
+    sim_shares_out: dict[uuid.UUID, int] = {}
+    # Net cash players received from the simulated counterparty (sells − buys).
+    sim_net_inflow_to_players = ZERO
+    for stock_id, side, qty, gross in simulated_rows:
+        delta = int(qty) if side == "SELL" else -int(qty)
+        sim_shares_out[stock_id] = sim_shares_out.get(stock_id, 0) + delta
+        if side == "SELL":
+            sim_net_inflow_to_players = to_dec(sim_net_inflow_to_players + to_dec(gross))
+        else:
+            sim_net_inflow_to_players = to_dec(sim_net_inflow_to_players - to_dec(gross))
+
     for st in stocks:
         bp = pools.get(st.id)
         if bp is None:
@@ -249,17 +280,21 @@ async def verify_game_accounting_invariants(
             h.available_shares + h.reserved_shares for h in holdings if h.stock_id == st.id
         )
         admin_settled_qty = admin_settled_qty_map.get(st.id, 0)
+        simulated_shares_out = sim_shares_out.get(st.id, 0)
         # Every short sale sold borrowed shares to a long buyer (+1 Long, +1 ShortBorrowed -> Long - ShortBorrowed == Initial).
         # When an open short is administratively liquidated at end of Phase B without buying back from a long holder,
-        # ShortBorrowed drops by admin_settled_qty while the buyer keeps their long share, so:
-        # total_long - total_short_open - admin_settled_qty == n_players * st.initial_allocation_shares
+        # ShortBorrowed drops by admin_settled_qty while the buyer keeps their long share. Shares sold to (or bought
+        # from) the simulated counterparty leave (or enter) the tournament the same way. Hence:
+        # total_long - total_short_open - admin_settled_qty + simulated_shares_out
+        #     == n_players * st.initial_allocation_shares
         expected_net_shares = n_players * st.initial_allocation_shares
-        actual_net_shares = total_long - total_short_open - admin_settled_qty
+        actual_net_shares = total_long - total_short_open - admin_settled_qty + simulated_shares_out
         if actual_net_shares != expected_net_shares:
             violations.append(
                 f"Global share conservation violated for {st.symbol}: "
                 f"long({total_long}) - short({total_short_open}) - admin_settled({admin_settled_qty}) "
-                f"= {actual_net_shares} != expected {expected_net_shares}"
+                f"+ simulated_sales({simulated_shares_out}) = {actual_net_shares} "
+                f"!= expected {expected_net_shares}"
             )
 
     # 5. Global Zero-Sum Cash Conservation
@@ -283,12 +318,18 @@ async def verify_game_accounting_invariants(
     # Cash actually paid out to central settlement pool = admin_settled_cash_total - total_unfunded_debt
     admin_cash_collected = to_dec(admin_settled_cash_total - total_unfunded_debt)
     expected_total_cash = to_dec(Decimal(n_players) * to_dec(game.initial_cash))
-    reconstructed_cash = to_dec(total_player_cash + admin_cash_collected + total_fees)
+    # Cash the simulated counterparty paid into the tournament now sits in player
+    # balances, and cash players paid it has left; both are netted out so the
+    # identity holds whether participants buy from or sell to the simulator.
+    reconstructed_cash = to_dec(
+        total_player_cash + admin_cash_collected + total_fees - sim_net_inflow_to_players
+    )
 
     if reconstructed_cash != expected_total_cash:
         violations.append(
             f"Global cash conservation violated: player_cash({total_player_cash}) + "
-            f"admin_settled_paid({admin_cash_collected}) + fees({total_fees}) = "
+            f"admin_settled_paid({admin_cash_collected}) + fees({total_fees}) "
+            f"- simulated_net_inflow({sim_net_inflow_to_players}) = "
             f"{reconstructed_cash} != expected {expected_total_cash}"
         )
 

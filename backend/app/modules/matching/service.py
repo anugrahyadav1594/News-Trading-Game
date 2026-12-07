@@ -94,6 +94,7 @@ def serialize_order(order: Order, symbol: str) -> OrderResponse:
         avg_fill_price=order.avg_fill_price,
         status=order.status,
         cancel_reason=order.cancel_reason,
+        remark=getattr(order, "remark", None),
         is_forced_liquidation=order.is_forced_liquidation,
         expires_at=order.expires_at,
         created_at=order.created_at,
@@ -187,14 +188,17 @@ async def place_order(
     and update market metrics.
     Returns (order_response, executed_trades, affected_participant_ids).
     """
-    client_oid = (idempotency_key or req.client_order_id or str(uuid.uuid4())).strip()
+    # The request-level idempotency key wins, then the caller-supplied client id.
+    # A closing flow (square-off) passes a deterministic client_order_id here so a
+    # retried request can never execute the same close twice.
+    stored_oid = (idempotency_key or req.client_order_id or str(uuid.uuid4())).strip()
 
     # 1. Fast Idempotency Check before taking heavy locks
     existing_order = (
         await session.execute(
             select(Order).where(
                 Order.game_participant_id == game_participant_id,
-                Order.client_order_id == client_oid,
+                Order.client_order_id == stored_oid,
             )
         )
     ).scalar_one_or_none()
@@ -257,7 +261,7 @@ async def place_order(
         await session.execute(
             select(Order).where(
                 Order.game_participant_id == game_participant_id,
-                Order.client_order_id == client_oid,
+                Order.client_order_id == stored_oid,
             )
         )
     ).scalar_one_or_none()
@@ -348,7 +352,7 @@ async def place_order(
         game_id=game_id,
         game_participant_id=game_participant_id,
         stock_id=stock.id,
-        client_order_id=client_oid,
+        client_order_id=stored_oid,
         sequence_num=seq_num,
         intent=intent,
         side=side,
@@ -757,7 +761,16 @@ async def place_order(
 
         # --- Settle SELLER leg ---
         seller_rpnl = ZERO
-        if sell_order.intent == OrderIntent.SELL_LONG.value:
+        if sell_order.intent not in (
+            OrderIntent.SELL_LONG.value,
+            OrderIntent.SHORT_SELL.value,
+        ):
+            # Neither a covered long nor a fresh short: the form exists only so the
+            # database's balanced-ledger check constraint can be satisfied. No cash,
+            # share or P&L movement is created for this side, otherwise the game's
+            # zero-sum conservation invariants would be broken by a phantom leg.
+            pass
+        elif sell_order.intent == OrderIntent.SELL_LONG.value:
             net_proceeds = to_dec(gross_val - seller_fee)
             seller_rpnl = to_dec(((exec_price - seller_holding.avg_entry_price) * Decimal(fill_qty)) - seller_fee)
             sell_order.reserved_long_shares -= fill_qty

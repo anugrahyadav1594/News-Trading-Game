@@ -11,7 +11,55 @@ export type GameStatus =
   | "COMPLETED"
   | "ARCHIVED";
 
+/**
+ * Order intents the server understands. The participant order-entry surface only
+ * exposes BUY_LONG and SHORT_SELL; SELL_LONG / BUY_TO_COVER are generated
+ * server-side by the SQUARE OFF control, never typed by a player.
+ */
 export type OrderIntent = "BUY_LONG" | "SELL_LONG" | "SHORT_SELL" | "BUY_TO_COVER";
+
+/** How a square-off closed the position. */
+export interface SquareOffPreview {
+  symbol: string;
+  side: "LONG" | "SHORT";
+  quantity: number;
+  closing_side: "BUY" | "SELL";
+  intent: OrderIntent;
+  estimated_price: string | null;
+  estimated_proceeds: string | null;
+  best_bid: string | null;
+  best_ask: string | null;
+  spread: string | null;
+  unrealized_pnl: string;
+  net_position_quantity: number;
+  execution: string;
+  remark: string;
+  price_is_indicative: boolean;
+}
+
+export interface SquareOffResult {
+  symbol: string;
+  side: "LONG" | "SHORT";
+  closing_side: "BUY" | "SELL";
+  intent: OrderIntent;
+  status: string;
+  remark: string;
+  requested_quantity: number;
+  filled_quantity: number;
+  remaining_quantity: number;
+  average_price: string | null;
+  filled_notional: string;
+  realized_pnl: string;
+  net_position_quantity: number;
+  fully_closed: boolean;
+  idempotent_replay: boolean;
+  warnings: string[];
+  order_id: string;
+  client_order_id: string;
+  sequence_num: number;
+  executed_at: string;
+  portfolio: Record<string, string>;
+}
 export type OrderPriceType = "MARKET" | "LIMIT";
 
 export interface UserSummary {
@@ -217,6 +265,8 @@ export interface PortfolioValuation {
 
 export interface OrderRecord {
   order_id: string;
+  /** "SQUARE OFF" for closes issued from the positions table, otherwise null. */
+  remark?: string | null;
   client_order_id: string | null;
   stock_id: string;
   symbol: string;
@@ -248,6 +298,10 @@ export interface TradeRecord {
   notional: string;
   is_forced_liquidation: boolean;
   executed_at: string;
+  /** BUY_LONG / SHORT_SELL open exposure; SELL_LONG / BUY_TO_COVER close it. */
+  intent?: OrderIntent | null;
+  /** Server-side order remark, e.g. "SQUARE OFF" for closes from the Positions table. */
+  remark?: string | null;
 }
 
 export interface ReleasedNewsItem {

@@ -4,6 +4,7 @@ import {
   formatCountdown,
   formatINR,
   isIntentPermittedInStatus,
+  isSquareOffPermittedInStatus,
   snapToTick,
 } from "../lib/format";
 
@@ -46,17 +47,30 @@ describe("MTT Frontend Financial Formatting & Phase Invariants", () => {
     expect(nwAfterAdverseMove).toBe(995000);
   });
 
-  it("permits only SELL_LONG and BUY_TO_COVER during Phase B SHORT_SETTLEMENT", () => {
+  it("offers exactly the two opening actions while the tape is trading", () => {
     expect(isIntentPermittedInStatus("MAIN_TRADING", "BUY_LONG")).toBe(true);
     expect(isIntentPermittedInStatus("MAIN_TRADING", "SHORT_SELL")).toBe(true);
 
+    // Closing intents are no longer an order-entry action in any phase: the SQUARE OFF
+    // control derives them server-side from the position it closes.
+    expect(isIntentPermittedInStatus("MAIN_TRADING", "SELL_LONG")).toBe(false);
+    expect(isIntentPermittedInStatus("MAIN_TRADING", "BUY_TO_COVER")).toBe(false);
+
     expect(isIntentPermittedInStatus("SHORT_SETTLEMENT", "BUY_LONG")).toBe(false);
     expect(isIntentPermittedInStatus("SHORT_SETTLEMENT", "SHORT_SELL")).toBe(false);
-    expect(isIntentPermittedInStatus("SHORT_SETTLEMENT", "SELL_LONG")).toBe(true);
-    expect(isIntentPermittedInStatus("SHORT_SETTLEMENT", "BUY_TO_COVER")).toBe(true);
+    expect(isIntentPermittedInStatus("SHORT_SETTLEMENT", "SELL_LONG")).toBe(false);
+    expect(isIntentPermittedInStatus("SHORT_SETTLEMENT", "BUY_TO_COVER")).toBe(false);
 
-    expect(isIntentPermittedInStatus("COMPLETED", "BUY_TO_COVER")).toBe(false);
+    expect(isIntentPermittedInStatus("COMPLETED", "BUY_LONG")).toBe(false);
     expect(formatCountdown(2700)).toBe("45:00");
     expect(formatCountdown(300)).toBe("05:00");
+  });
+
+  it("allows square off while trading and during the close-only settlement window", () => {
+    expect(isSquareOffPermittedInStatus("MAIN_TRADING")).toBe(true);
+    expect(isSquareOffPermittedInStatus("SHORT_SETTLEMENT")).toBe(true);
+    expect(isSquareOffPermittedInStatus("LOBBY")).toBe(false);
+    expect(isSquareOffPermittedInStatus("PAUSED")).toBe(false);
+    expect(isSquareOffPermittedInStatus("COMPLETED")).toBe(false);
   });
 });

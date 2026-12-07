@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { AlertCircle, Lock, Zap } from "lucide-react";
+import { AlertCircle, Info, Lock, Zap } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
 import { formatINR, formatPrice, formatQty, isIntentPermittedInStatus, snapToTick, toNum } from "@/lib/format";
 import { useAuthStore } from "@/store/authStore";
@@ -9,6 +9,14 @@ import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 import type { OrderIntent, OrderPriceType } from "@/types/exchange";
 
+/**
+ * The participant order-entry surface has exactly two actions.
+ *
+ * Closing a position is not an order-entry action any more: it is the SQUARE OFF
+ * button next to the position in the Positions table, which derives the side, the
+ * quantity and MARKET execution on the server. SELL LONG and BUY COVER are
+ * therefore intentionally absent from this list.
+ */
 const INTENTS: Array<{
   id: OrderIntent;
   label: string;
@@ -17,27 +25,15 @@ const INTENTS: Array<{
 }> = [
   {
     id: "BUY_LONG",
-    label: "BUY LONG",
+    label: "BUY",
     shortDesc: "Open / add long",
     activeClass: "bg-emerald-600 text-white border-emerald-400",
-  },
-  {
-    id: "SELL_LONG",
-    label: "SELL LONG",
-    shortDesc: "Sell owned shares",
-    activeClass: "bg-rose-600 text-white border-rose-400",
   },
   {
     id: "SHORT_SELL",
     label: "SHORT SELL",
     shortDesc: "Borrow & sell",
     activeClass: "bg-terminal-orange text-black font-black border-amber-300",
-  },
-  {
-    id: "BUY_TO_COVER",
-    label: "BUY COVER",
-    shortDesc: "Close short debt",
-    activeClass: "bg-sky-500 text-black font-black border-sky-300",
   },
 ];
 
@@ -62,22 +58,24 @@ export function OrderTicket() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    setIntent(ticketDraft.intent);
+    // The order book ladder can still seed a ticket; only opening intents exist here.
+    setIntent(
+      ticketDraft.intent === "SHORT_SELL" ? "SHORT_SELL" : "BUY_LONG"
+    );
     setLimitPrice(ticketDraft.limitPrice);
     setQuantity(ticketDraft.quantity);
   }, [ticketDraft]);
 
   const status = clock?.status || activeGame?.status || "LOBBY";
-  // Auto-switch intent to BUY_TO_COVER or SELL_LONG when Phase B starts
-  useEffect(() => {
-    if (status === "SHORT_SETTLEMENT" && (intent === "BUY_LONG" || intent === "SHORT_SELL")) {
-      setIntent("BUY_TO_COVER");
-    }
-  }, [status, intent]);
+  // Order entry only ever offers the two opening actions. In the close-only Phase B
+  // window both are locked and the ticket points the participant at SQUARE OFF in
+  // the Positions table, which is the only way to close a position.
+  const closeOnly = status === "SHORT_SETTLEMENT";
 
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
   const longPos = portfolio?.long_holdings.find((h) => h.symbol === selectedSymbol);
   const shortPos = portfolio?.short_positions.find((sp) => sp.symbol === selectedSymbol);
+  const isBuy = intent === "BUY_LONG";
 
   const qtyInt = Math.max(0, Math.trunc(toNum(quantity, 0)));
   // Order pricing anchors to the live market price, never to a stale LTP.
@@ -88,17 +86,18 @@ export function OrderTicket() {
   const estExecPx =
     priceType === "LIMIT"
       ? toNum(limitPrice, refAnchor)
-      : intent === "BUY_LONG" || intent === "BUY_TO_COVER"
+      : intent === "BUY_LONG"
       ? snapToTick(refAnchor * (1 + collarPct))
       : snapToTick(refAnchor * (1 - collarPct));
 
   const estNotional = qtyInt * estExecPx;
   const estShortMargin = intent === "SHORT_SELL" ? estNotional * initMarginRatio : 0;
+  // Pre-trade cash gate mirroring the exchange rule: a buy reserves notional + fees.
+  const buyCash = toNum(portfolio?.available_cash, 0);
+  const cashShortfall = isBuy && estNotional > buyCash;
 
-  const openCoverableQty = shortPos
-    ? Math.max(0, shortPos.borrowed_quantity - shortPos.reserved_cover_quantity)
-    : 0;
-  const availLongQty = longPos?.available_quantity ?? 0;
+  const openShortQty = shortPos ? Math.max(0, shortPos.borrowed_quantity) : 0;
+  const openLongQty = longPos?.total_quantity ?? 0;
   const poolRem = stock?.borrow_pool?.remaining_shares ?? 0;
 
   const intentAllowed = isIntentPermittedInStatus(status, intent);
@@ -177,7 +176,7 @@ export function OrderTicket() {
       </div>
 
       <div className="p-3 space-y-3 text-xs">
-        {/* 4 Explicit Order Intents */}
+        {/* Two opening actions only: BUY | SHORT SELL. Closing lives in Positions. */}
         <div className="grid grid-cols-2 gap-1.5">
           {INTENTS.map((it) => {
             const permitted = isIntentPermittedInStatus(status, it.id);
@@ -187,7 +186,8 @@ export function OrderTicket() {
                 key={it.id}
                 type="button"
                 onClick={() => setIntent(it.id)}
-                className={`px-2.5 py-2 rounded border text-left transition relative ${
+                aria-pressed={selected}
+                className={`px-2.5 py-2.5 rounded border text-center transition relative ${
                   selected
                     ? it.activeClass
                     : permitted
@@ -195,7 +195,7 @@ export function OrderTicket() {
                     : "bg-[#090C12] border-terminal-border/50 text-slate-600"
                 }`}
               >
-                <div className="font-mono font-bold text-[11px] flex items-center justify-between">
+                <div className="font-mono font-black text-xs flex items-center justify-center gap-1.5">
                   <span>{it.label}</span>
                   {!permitted && <Lock className="w-3 h-3 opacity-70" />}
                 </div>
@@ -274,24 +274,7 @@ export function OrderTicket() {
               {q} sh
             </button>
           ))}
-          {intent === "SELL_LONG" && availLongQty > 0 && (
-            <button
-              type="button"
-              onClick={() => setQuantity(String(availLongQty))}
-              className="px-2 py-1 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 font-bold"
-            >
-              MAX ({availLongQty})
-            </button>
-          )}
-          {intent === "BUY_TO_COVER" && openCoverableQty > 0 && (
-            <button
-              type="button"
-              onClick={() => setQuantity(String(openCoverableQty))}
-              className="px-2 py-1 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 font-bold"
-            >
-              COVER ALL ({openCoverableQty})
-            </button>
-          )}
+
         </div>
 
         {/* Time in Force for Limit Orders */}
@@ -344,16 +327,18 @@ export function OrderTicket() {
               </div>
             </>
           )}
-          {intent === "SELL_LONG" && (
+          {intent === "SHORT_SELL" && openShortQty > 0 && (
             <div className="flex justify-between">
-              <span className="text-terminal-muted">Owned Avail Long:</span>
-              <span className="text-emerald-300 font-semibold">{formatQty(availLongQty)} sh</span>
+              <span className="text-terminal-muted">Existing Short Position:</span>
+              <span className="text-rose-300 font-semibold">{formatQty(openShortQty)} sh</span>
             </div>
           )}
-          {intent === "BUY_TO_COVER" && (
-            <div className="flex justify-between">
-              <span className="text-terminal-muted">Open Unreserved Short:</span>
-              <span className="text-sky-300 font-semibold">{formatQty(openCoverableQty)} sh</span>
+          {(openLongQty > 0 || openShortQty > 0) && (
+            <div className="flex justify-between text-[10px] text-terminal-muted">
+              <span>Open exposure here:</span>
+              <span className="tabular-nums">
+                LONG {formatQty(openLongQty)} · SHORT {formatQty(openShortQty)} — close it with SQUARE OFF
+              </span>
             </div>
           )}
           <div className="flex justify-between">
@@ -364,13 +349,24 @@ export function OrderTicket() {
           </div>
         </div>
 
+        {/* Pre-trade cash shortfall (a buy cannot reserve more cash than it has) */}
+        {cashShortfall && intentAllowed && (
+          <div className="flex items-start gap-2 p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              Estimated cost {formatINR(estNotional)} exceeds available cash {formatINR(buyCash)}.
+              The exchange will reject this order unless the quantity is reduced.
+            </span>
+          </div>
+        )}
+
         {/* Phase Lockout Warning */}
         {!intentAllowed && (
           <div className="flex items-start gap-2 p-2 rounded bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200">
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             <span>
-              {status === "SHORT_SETTLEMENT"
-                ? `${intent} is disabled during Phase B Short Position Settlement. Use BUY COVER or SELL LONG.`
+              {closeOnly
+                ? `Opening orders are locked during Phase B settlement. Close a position with SQUARE OFF in the Positions table below.`
                 : `Trading is currently not active (Game Status: ${status}).`}
             </span>
           </div>
@@ -378,23 +374,32 @@ export function OrderTicket() {
 
         <button
           type="submit"
-          disabled={submitting || !intentAllowed || !activeGame?.joined}
+          disabled={submitting || !intentAllowed || !activeGame?.joined || qtyInt <= 0}
           className={`w-full py-2.5 rounded font-mono font-bold text-xs uppercase tracking-wider transition shadow-lg disabled:opacity-40 disabled:cursor-not-allowed ${
             intent === "BUY_LONG"
               ? "bg-emerald-500 hover:bg-emerald-400 text-black"
-              : intent === "SELL_LONG"
-              ? "bg-rose-500 hover:bg-rose-400 text-white"
-              : intent === "SHORT_SELL"
-              ? "bg-terminal-orange hover:bg-terminal-orangeHover text-black"
-              : "bg-sky-400 hover:bg-sky-300 text-black"
+              : "bg-terminal-orange hover:bg-terminal-orangeHover text-black"
           }`}
         >
           {submitting
             ? "ROUTING TO MATCHING ENGINE..."
             : !activeGame?.joined
             ? "JOIN TOURNAMENT IN LOBBY FIRST"
-            : `SUBMIT ${priceType} ${intent.replace(/_/g, " ")} (${qtyInt} ${selectedSymbol})`}
+            : priceType === "MARKET"
+            ? `${intent === "BUY_LONG" ? "BUY" : "SHORT SELL"} ${qtyInt} ${selectedSymbol} AT MARKET`
+            : `${intent === "BUY_LONG" ? "BUY" : "SHORT SELL"} LIMIT ${qtyInt} ${selectedSymbol} @ ₹${limitPrice}`}
         </button>
+
+        {/* The one and only way to close a position. */}
+        <div className="flex items-start gap-2 p-2 rounded bg-terminal-elevated/60 border border-terminal-border text-[10px] text-terminal-muted">
+          <Info className="w-3.5 h-3.5 text-terminal-orange shrink-0 mt-0.5" />
+          <span>
+            To close or reduce a position, use{" "}
+            <strong className="text-white">SQUARE OFF</strong> on its row in the{" "}
+            <strong className="text-white">Positions</strong> table. It closes the whole position at
+            the executable market price — no side, quantity or order type to enter.
+          </span>
+        </div>
       </div>
     </form>
   );

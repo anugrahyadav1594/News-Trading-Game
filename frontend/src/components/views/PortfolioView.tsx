@@ -1,8 +1,16 @@
 "use client";
 
-import React, { useMemo } from "react";
-import { ShieldCheck } from "lucide-react";
-import { formatINR, formatPrice, formatQty, formatSignedINR, toNum } from "@/lib/format";
+import React, { useMemo, useState } from "react";
+import { Loader2, ShieldCheck, Square } from "lucide-react";
+import { SquareOffDialog, type SquareOffTarget } from "@/components/SquareOffDialog";
+import {
+  formatINR,
+  formatPrice,
+  formatQty,
+  formatSignedINR,
+  isSquareOffPermittedInStatus,
+  toNum,
+} from "@/lib/format";
 import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 
@@ -11,6 +19,12 @@ export function PortfolioView() {
   const stocks = useStableStocks();
   const setSelectedSymbol = useTerminalStore((s) => s.setSelectedSymbol);
   const setActiveTab = useTerminalStore((s) => s.setActiveTab);
+  const activeGame = useTerminalStore((s) => s.activeGame);
+  const clock = useTerminalStore((s) => s.clock);
+  const refreshPrivateData = useTerminalStore((s) => s.refreshPrivateData);
+  const refreshSymbolData = useTerminalStore((s) => s.refreshSymbolData);
+  const [target, setTarget] = useState<SquareOffTarget | null>(null);
+  const [squaringOff, setSquaringOff] = useState<string | null>(null);
 
   const positions = useMemo(() => {
     if (!portfolio) return [];
@@ -81,6 +95,9 @@ export function PortfolioView() {
     ["Total Portfolio Value", formatINR(totalPortfolioValue), "Cash + positions"],
   ];
 
+  const status = clock?.status || activeGame?.status || "LOBBY";
+  const squareOffAllowed = isSquareOffPermittedInStatus(status);
+
   const hasShorts = positions.some((position) => position.side === "SHORT");
   const shortNote = stocks
     .filter((stock) => stock.borrow_pool)
@@ -148,15 +165,20 @@ export function PortfolioView() {
           <table className="w-full text-left font-mono text-xs min-w-[860px]">
             <thead className="bg-[#070A10] text-[10px] uppercase text-terminal-muted">
               <tr>
-                {["Side", "Symbol", "Net Qty", "Avg. Price", "LTP", "Market Value", "P&L"].map((title) => (
-                  <th key={title} className="px-4 py-2">{title}</th>
+                {["Side", "Symbol", "Net Qty", "Avg. Price", "LTP", "Market Value", "P&L", "Actions"].map((title) => (
+                  <th
+                    key={title}
+                    className={`px-4 py-2 ${title === "Actions" ? "text-right" : ""}`}
+                  >
+                    {title}
+                  </th>
                 ))}
               </tr>
             </thead>
             <tbody className="divide-y divide-terminal-border/50">
               {positions.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-terminal-muted">
+                  <td colSpan={8} className="px-4 py-6 text-center text-terminal-muted">
                     No open positions.
                   </td>
                 </tr>
@@ -187,6 +209,37 @@ export function PortfolioView() {
                       <td className={`px-4 py-2 font-bold tabular-nums ${pnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
                         {formatSignedINR(pnl)}
                       </td>
+                      <td className="px-4 py-2 text-right">
+                        {squaringOff === position.symbol ? (
+                          <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded border border-terminal-border bg-terminal-elevated text-[10px] font-bold text-terminal-muted">
+                            <Loader2 className="w-3 h-3 animate-spin" /> PROCESSING
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (!squareOffAllowed || squaringOff) return;
+                              setTarget({
+                                symbol: position.symbol,
+                                side: position.side,
+                                quantity: position.quantity,
+                                average: String(position.average),
+                                indicativePrice: position.ltp ?? null,
+                              });
+                            }}
+                            disabled={!squareOffAllowed || squaringOff !== null}
+                            title={
+                              squareOffAllowed
+                                ? `Close the entire ${position.side} ${position.symbol} position at market`
+                                : "Squaring off is available while trading or in the settlement window"
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/50 bg-rose-500/10 text-[10px] font-bold uppercase tracking-wide text-rose-300 hover:bg-rose-500/20 hover:border-rose-400 disabled:opacity-40 disabled:cursor-not-allowed"
+                          >
+                            <Square className="w-3 h-3" /> Square Off
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   );
                 })
@@ -195,6 +248,22 @@ export function PortfolioView() {
           </table>
         </div>
       </section>
+
+      {target && activeGame && (
+        <SquareOffDialog
+          target={target}
+          gameId={activeGame.game_id}
+          onClose={() => setTarget(null)}
+          onSettled={async (symbol) => {
+            setSquaringOff(symbol);
+            try {
+              await Promise.all([refreshPrivateData(), refreshSymbolData(symbol)]);
+            } finally {
+              setSquaringOff(null);
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

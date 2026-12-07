@@ -17,6 +17,8 @@ import type {
   OrderRecord,
   PortfolioValuation,
   ReleasedNewsItem,
+  SquareOffPreview,
+  SquareOffResult,
   StockMarketItem,
   SurveillanceDashboard,
   TradeRecord,
@@ -234,6 +236,7 @@ function normalizeOrder(o: Record<string, unknown>): OrderRecord {
     status: String(o.status ?? "OPEN"),
     reject_reason: null,
     cancel_reason: o.cancel_reason ? String(o.cancel_reason) : null,
+    remark: o.remark ? String(o.remark) : null,
     is_forced_liquidation: Boolean(o.is_forced_liquidation ?? false),
     submitted_at: String(o.created_at ?? new Date().toISOString()),
     updated_at: String(o.updated_at ?? new Date().toISOString()),
@@ -551,6 +554,36 @@ export const exchangeApi = {
     };
   },
 
+  /**
+   * One-click close of an entire open position.
+   *
+   * The server derives the closing side, the whole quantity and MARKET execution
+   * from the locked position, so the client cannot send a partial quantity or a
+   * hand-picked price. `preview` returns the same derivation without trading.
+   */
+  previewSquareOff: async (gameId: string, symbol: string): Promise<SquareOffPreview> => {
+    return request<SquareOffPreview>(
+      `/api/v1/games/${gameId}/positions/${encodeURIComponent(symbol)}/square-off`
+    );
+  },
+
+  squareOff: async (
+    gameId: string,
+    symbol: string,
+    options?: { expectedSide?: "LONG" | "SHORT"; note?: string }
+  ): Promise<SquareOffResult> => {
+    return request<SquareOffResult>(
+      `/api/v1/games/${gameId}/positions/${encodeURIComponent(symbol)}/square-off`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          expected_side: options?.expectedSide ?? null,
+          note: options?.note ?? null,
+        }),
+      }
+    );
+  },
+
   listOrders: async (gameId: string, statusFilter?: string) => {
     const arr = await request<Array<Record<string, unknown>>>(
       `/api/v1/games/${gameId}/orders${statusFilter ? `?status=${statusFilter}` : ""}`
@@ -597,6 +630,8 @@ export const exchangeApi = {
           order_id: t.order_id == null ? null : String(t.order_id),
           symbol: String(t.symbol ?? ""),
           side: String(t.side) === "BUY" ? "BUY" : "SELL",
+          intent: (t.intent as OrderIntent) || undefined,
+          remark: t.remark == null ? null : String(t.remark),
           price: String(t.price ?? "0"),
           quantity: Number(t.quantity ?? 0),
           notional: String(t.gross_amount ?? "0"),

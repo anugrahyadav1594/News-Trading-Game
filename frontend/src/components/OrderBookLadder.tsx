@@ -102,7 +102,8 @@ export function OrderBookLadder() {
               <button
                 key={`bid-${lvl.price}`}
                 type="button"
-                onClick={() => setTicketFromBook(lvl.price, "SELL_LONG")}
+                onClick={() => setTicketFromBook(lvl.price, "BUY_LONG")}
+                title="Price this into the BUY ticket (closing a position is SQUARE OFF in Positions)"
                 className="relative w-full grid grid-cols-3 px-3 py-1 text-left hover:bg-emerald-500/10 transition"
               >
                 <div

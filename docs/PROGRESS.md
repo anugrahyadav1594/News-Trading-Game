@@ -220,3 +220,63 @@ browser had to chew on every second, plus an ugly Ctrl+C.
 
 Numbers, method and the fixed code paths: §6b of
 `docs/SIMULATION_PERFORMANCE_DIAGNOSTIC.md`.
+
+### Round 4 — two-button order entry and instantaneous SQUARE OFF (2026-12-07)
+
+Order entry is now **BUY** and **SHORT SELL**, and nothing else. Closing a position
+moved out of the ticket and into a per-row **SQUARE OFF** action on the open-position
+tables, because closing is not an order you compose — it is a state change on a
+position you already hold.
+
+* **Backend endpoint (new).** `GET
+  /api/v1/games/{game_id}/positions/{symbol}/square-off` previews the close and
+  `POST` on the same path executes it. Both are seat-scoped and reject anything
+  outside `MAIN_TRADING` / `SHORT_SETTLEMENT`. The closing side is derived
+  server-side from the net position (long → `SELL`, short → `BUY`); an optional
+  `expected_side` is a guard that 422s on mismatch instead of trading the wrong way.
+* **Reused execution path, not a parallel one.** The engine reuses the existing
+  sell-long / buy-to-cover matching, ledger, fee and P&L code. It re-quotes
+  immediately before preview and execution, so the dialog's indicative price and the
+  fill come from the same book. It never writes portfolio balances directly —
+  everything flows through the same double-entry ledger as a manual trade.
+* **Fail-safe, not "mostly filled".** The close is a MARKET order with the full
+  position quantity. If the scenario liquidity cannot fill it entirely the position
+  is left intact and the caller gets a real error; a position is never marked closed
+  while shares remain unexecuted. Execution is atomic, so a crash mid-close leaves
+  either the whole close or none of it.
+* **Idempotent under a double-click.** The `client_order_id` is seeded from the
+  square-off itself, so a second `POST` (and a third) replays the original result —
+  same `order_id`, `idempotent_replay: true`, no new order, no new trade, no new
+  P&L. Once the position is flat, a replayed close inside a 120 s window still
+  returns the original execution; only a preview (or a POST after the window)
+  answers `422 No open <SYMBOL> position to square off.`
+* **Audit trail.** Migration `20261206_0008` adds `orders.remark` (nullable
+  `String(32)`). A square-off writes `remark = "SQUARE OFF"`, so Order History and
+  the Trade Book show it as a MARKET execution labelled `SQUARE OFF` — `SELL` for a
+  long, `BUY` for a short — with no artificial counterparty invented for it.
+  `GET /trades` now carries `remark` alongside `intent`, and the Trade Book row
+  shows a distinct `square off` sub-label.
+* **UI.** `OrderTicket` renders exactly two buttons; the SELL LONG and BUY COVER
+  controls, their MAX/COVER-ALL presets and the phase auto-switch are deleted, not
+  hidden. `SquareOffDialog` is a read-only confirmation (side, quantity as *entire
+  position*, "Market order — immediate", indicative price and value, average entry,
+  unrealized P&L, bid/ask) with CANCEL / CONFIRM and an explicit warning that the
+  price is indicative. Success reports executed qty, average price and realized
+  P&L; failure keeps the position and says so. Both `BottomBlotter` and
+  `PortfolioView` gained an `Actions` column, disable the button outside
+  trading/settlement, and show a `PROCESSING` state while a close is in flight.
+
+Verified: migration applied `0007 → 0008` on the live database; a real
+`BUY 40 SUNPHARMA` → SQUARE OFF closed the full 40 at the bid in 79 ms, holding
+went to `total_shares = 0`, realized `−104.00`, cash debited exactly the notional;
+the duplicate click replayed the same `order_id`; a `SHORT SELL 30 TATAMOTORS` →
+SQUARE OFF bought the 30 back at the ask and zeroed `borrowed_shares`,
+`sale_proceeds` and `margin_collateral`; `/admin/games/{id}/surveillance` reported
+`accounting_integrity.passed = true` with no violations after both flows. Tests: 9
+square-off tests (6 service, 3 HTTP), 62 backend total, 16 frontend, `tsc` clean,
+`next build` clean.
+
+Not verified: no browser could be installed, so the dialog was checked at
+type/payload/build level only; the close assumes scenario-liquidity depth, so a
+pathologically thin book is exercised only through the fail-safe branch; the replay
+window is time-bounded at 120 s by design.
