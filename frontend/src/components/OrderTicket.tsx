@@ -1,40 +1,33 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Info, Lock, Zap } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
 import { formatINR, formatPrice, formatQty, isIntentPermittedInStatus, snapToTick, toNum } from "@/lib/format";
 import { useAuthStore } from "@/store/authStore";
 import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
-import type { OrderIntent, OrderPriceType } from "@/types/exchange";
+import type { OrderAction, OrderPriceType, SellPreview } from "@/types/exchange";
 
 /**
- * The participant order-entry surface has exactly two actions.
+ * Order entry offers exactly two actions: BUY and SELL.
  *
- * Closing a position is not an order-entry action any more: it is the SQUARE OFF
- * button next to the position in the Positions table, which derives the side, the
- * quantity and MARKET execution on the server. SELL LONG and BUY COVER are
- * therefore intentionally absent from this list.
+ * SELL is *unified*: the server decides from the live position whether it is a
+ * long-position sale or a short sale, and returns that decision (plus the reason)
+ * with the order. The ticket renders the server's label -- it never infers the
+ * behaviour from its own copy of the portfolio, because that copy can be a second
+ * old and would be a guess. Closing a long and opening a short stay explicit: a
+ * SELL larger than the long position is rejected, never partly converted.
  */
-const INTENTS: Array<{
-  id: OrderIntent;
+interface ActionSpec {
+  id: OrderAction;
   label: string;
-  shortDesc: string;
   activeClass: string;
-}> = [
-  {
-    id: "BUY_LONG",
-    label: "BUY",
-    shortDesc: "Open / add long",
-    activeClass: "bg-emerald-600 text-white border-emerald-400",
-  },
-  {
-    id: "SHORT_SELL",
-    label: "SHORT SELL",
-    shortDesc: "Borrow & sell",
-    activeClass: "bg-terminal-orange text-black font-black border-amber-300",
-  },
+}
+
+const ACTIONS: ActionSpec[] = [
+  { id: "BUY", label: "BUY", activeClass: "bg-emerald-600 text-white border-emerald-400" },
+  { id: "SELL", label: "SELL", activeClass: "bg-terminal-orange text-black font-black border-amber-300" },
 ];
 
 export function OrderTicket() {
@@ -49,36 +42,33 @@ export function OrderTicket() {
   const refreshPrivateData = useTerminalStore((s) => s.refreshPrivateData);
   const refreshSymbolData = useTerminalStore((s) => s.refreshSymbolData);
 
-  const [intent, setIntent] = useState<OrderIntent>(ticketDraft.intent);
+  const [action, setAction] = useState<OrderAction>(
+    ticketDraft.intent === "SHORT_SELL" || ticketDraft.intent === "SELL_LONG" ? "SELL" : "BUY",
+  );
   const [priceType, setPriceType] = useState<OrderPriceType>("LIMIT");
   const [limitPrice, setLimitPrice] = useState<string>(ticketDraft.limitPrice);
   const [quantity, setQuantity] = useState<string>(ticketDraft.quantity);
   const [tif, setTif] = useState<"GTC" | "IOC" | "GTD">("GTC");
   const [expiresSec, setExpiresSec] = useState<string>("120");
   const [submitting, setSubmitting] = useState(false);
+  const [sellPreview, setSellPreview] = useState<SellPreview | null>(null);
 
   useEffect(() => {
-    // The order book ladder can still seed a ticket; only opening intents exist here.
-    setIntent(
-      ticketDraft.intent === "SHORT_SELL" ? "SHORT_SELL" : "BUY_LONG"
-    );
+    // The order book ladder can seed a ticket; it maps onto the two actions.
+    setAction(ticketDraft.intent === "SHORT_SELL" || ticketDraft.intent === "SELL_LONG" ? "SELL" : "BUY");
     setLimitPrice(ticketDraft.limitPrice);
     setQuantity(ticketDraft.quantity);
   }, [ticketDraft]);
 
   const status = clock?.status || activeGame?.status || "LOBBY";
-  // Order entry only ever offers the two opening actions. In the close-only Phase B
-  // window both are locked and the ticket points the participant at SQUARE OFF in
-  // the Positions table, which is the only way to close a position.
   const closeOnly = status === "SHORT_SETTLEMENT";
 
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
   const longPos = portfolio?.long_holdings.find((h) => h.symbol === selectedSymbol);
   const shortPos = portfolio?.short_positions.find((sp) => sp.symbol === selectedSymbol);
-  const isBuy = intent === "BUY_LONG";
+  const isBuy = action === "BUY";
 
   const qtyInt = Math.max(0, Math.trunc(toNum(quantity, 0)));
-  // Order pricing anchors to the live market price, never to a stale LTP.
   const refAnchor = toNum(stock?.market_price || stock?.official_mtm_price || stock?.opening_price, 1000);
   const collarPct = toNum(activeGame?.market_order_collar_pct, 0.1);
   const initMarginRatio = toNum(activeGame?.initial_margin_ratio, 0.5);
@@ -86,21 +76,51 @@ export function OrderTicket() {
   const estExecPx =
     priceType === "LIMIT"
       ? toNum(limitPrice, refAnchor)
-      : intent === "BUY_LONG"
-      ? snapToTick(refAnchor * (1 + collarPct))
-      : snapToTick(refAnchor * (1 - collarPct));
+      : isBuy
+        ? snapToTick(refAnchor * (1 + collarPct))
+        : snapToTick(refAnchor * (1 - collarPct));
 
   const estNotional = qtyInt * estExecPx;
-  const estShortMargin = intent === "SHORT_SELL" ? estNotional * initMarginRatio : 0;
-  // Pre-trade cash gate mirroring the exchange rule: a buy reserves notional + fees.
+  const estShortMargin = action === "SELL" ? estNotional * initMarginRatio : 0;
   const buyCash = toNum(portfolio?.available_cash, 0);
   const cashShortfall = isBuy && estNotional > buyCash;
 
   const openShortQty = shortPos ? Math.max(0, shortPos.borrowed_quantity) : 0;
   const openLongQty = longPos?.total_quantity ?? 0;
+  const longAvailable = longPos?.available_quantity ?? 0;
   const poolRem = stock?.borrow_pool?.remaining_shares ?? 0;
 
-  const intentAllowed = isIntentPermittedInStatus(status, intent);
+  // The two opening actions map onto the intents the exchange permits per phase.
+  const intendedIntent = isBuy ? "BUY_LONG" : longAvailable > 0 ? "SELL_LONG" : "SHORT_SELL";
+  const intentAllowed = isIntentPermittedInStatus(status, intendedIntent);
+
+  // Ask the server what this SELL means, instead of guessing from local state.
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeGame || isBuy) {
+      setSellPreview(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+    exchangeApi
+      .previewSell(activeGame.game_id, selectedSymbol, qtyInt)
+      .then((preview) => {
+        if (!cancelled) setSellPreview(preview);
+      })
+      .catch(() => {
+        if (!cancelled) setSellPreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeGame, isBuy, selectedSymbol, qtyInt]);
+
+  const sellIsShort =
+    sellPreview?.side_effect === "SHORT_SELL" || (!sellPreview && longAvailable <= 0);
+  const sellLabel = isBuy ? "BUY" : sellIsShort ? "SHORT SELL" : "SELL POSITION";
+  const oversellMessage =
+    !isBuy && sellPreview && !sellPreview.accepted ? sellPreview.reason : null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -114,9 +134,11 @@ export function OrderTicket() {
     try {
       const snappedLimit =
         priceType === "LIMIT" ? snapToTick(toNum(limitPrice, 1000)).toFixed(2) : null;
+      // `action` (not `intent`): the server resolves SELL against the locked
+      // position and tells us which transaction it executed.
       const res = await exchangeApi.placeOrder(activeGame.game_id, {
         symbol: selectedSymbol,
-        intent,
+        action,
         price_type: priceType,
         quantity: qtyInt,
         limit_price: snappedLimit,
@@ -124,14 +146,14 @@ export function OrderTicket() {
         expires_in_sec: priceType === "LIMIT" && tif === "GTD" ? Math.max(5, Math.trunc(toNum(expiresSec, 60))) : null,
       });
 
-      const ord = res.order;
+      const executed = res.intent === "SHORT_SELL" ? "SHORT SELL" : res.intent === "SELL_LONG" ? "SELL" : "BUY";
       pushToast({
-        tone: ord.status === "FILLED" ? "success" : ord.status === "CANCELLED" ? "warning" : "info",
-        title: `${intent} ${qtyInt} ${selectedSymbol} • ${ord.status}`,
+        tone: res.status === "FILLED" ? "success" : res.status === "CANCELLED" ? "warning" : "info",
+        title: `${executed} ${qtyInt} ${selectedSymbol} • ${res.status}`,
         detail:
           res.fills_count > 0
-            ? `Filled ${ord.filled_quantity}/${ord.quantity} sh @ avg ₹${Number(ord.avg_fill_price).toFixed(2)} (${res.fills_count} fill${res.fills_count > 1 ? "s" : ""})`
-            : ord.cancel_reason || `Resting on ${selectedSymbol} book @ ₹${snappedLimit}`,
+            ? `Filled ${res.filled_quantity}/${res.quantity} sh @ avg ₹${Number(res.avg_fill_price).toFixed(2)}`
+            : res.cancel_reason || res.sell_resolution || `Resting on ${selectedSymbol} book @ ₹${snappedLimit}`,
       });
 
       await Promise.all([refreshPrivateData(), refreshSymbolData(selectedSymbol)]);
@@ -141,6 +163,7 @@ export function OrderTicket() {
         title: "Order Rejected by Exchange",
         detail: err instanceof Error ? err.message : "Failed to submit order",
       });
+      await refreshPrivateData();
     } finally {
       setSubmitting(false);
     }
@@ -176,16 +199,21 @@ export function OrderTicket() {
       </div>
 
       <div className="p-3 space-y-3 text-xs">
-        {/* Two opening actions only: BUY | SHORT SELL. Closing lives in Positions. */}
+        {/* Exactly two actions: BUY and the unified SELL. */}
         <div className="grid grid-cols-2 gap-1.5">
-          {INTENTS.map((it) => {
-            const permitted = isIntentPermittedInStatus(status, it.id);
-            const selected = intent === it.id;
+          {ACTIONS.map((it) => {
+            const permitted =
+              !closeOnly &&
+              isIntentPermittedInStatus(
+                status,
+                it.id === "BUY" ? "BUY_LONG" : longAvailable > 0 ? "SELL_LONG" : "SHORT_SELL",
+              );
+            const selected = action === it.id;
             return (
               <button
                 key={it.id}
                 type="button"
-                onClick={() => setIntent(it.id)}
+                onClick={() => setAction(it.id)}
                 aria-pressed={selected}
                 className={`px-2.5 py-2.5 rounded border text-center transition relative ${
                   selected
@@ -200,7 +228,7 @@ export function OrderTicket() {
                   {!permitted && <Lock className="w-3 h-3 opacity-70" />}
                 </div>
                 <div className={`text-[10px] ${selected ? "opacity-90" : "text-terminal-muted"}`}>
-                  {it.shortDesc}
+                  {it.id === "BUY" ? "Open / add long" : sellIsShort ? "Borrow & sell" : "Sell held shares"}
                 </div>
               </button>
             );
@@ -315,7 +343,7 @@ export function OrderTicket() {
             <span className="text-terminal-muted">Est. Order Notional:</span>
             <span className="text-white font-semibold tabular-nums">{formatINR(estNotional)}</span>
           </div>
-          {intent === "SHORT_SELL" && (
+          {action === "SELL" && sellIsShort && (
             <>
               <div className="flex justify-between text-amber-300">
                 <span>Initial Margin Lock ({(initMarginRatio * 100).toFixed(0)}%):</span>
@@ -327,7 +355,7 @@ export function OrderTicket() {
               </div>
             </>
           )}
-          {intent === "SHORT_SELL" && openShortQty > 0 && (
+          {action === "SELL" && openShortQty > 0 && (
             <div className="flex justify-between">
               <span className="text-terminal-muted">Existing Short Position:</span>
               <span className="text-rose-300 font-semibold">{formatQty(openShortQty)} sh</span>
@@ -376,7 +404,7 @@ export function OrderTicket() {
           type="submit"
           disabled={submitting || !intentAllowed || !activeGame?.joined || qtyInt <= 0}
           className={`w-full py-2.5 rounded font-mono font-bold text-xs uppercase tracking-wider transition shadow-lg disabled:opacity-40 disabled:cursor-not-allowed ${
-            intent === "BUY_LONG"
+            isBuy
               ? "bg-emerald-500 hover:bg-emerald-400 text-black"
               : "bg-terminal-orange hover:bg-terminal-orangeHover text-black"
           }`}
@@ -386,20 +414,42 @@ export function OrderTicket() {
             : !activeGame?.joined
             ? "JOIN TOURNAMENT IN LOBBY FIRST"
             : priceType === "MARKET"
-            ? `${intent === "BUY_LONG" ? "BUY" : "SHORT SELL"} ${qtyInt} ${selectedSymbol} AT MARKET`
-            : `${intent === "BUY_LONG" ? "BUY" : "SHORT SELL"} LIMIT ${qtyInt} ${selectedSymbol} @ ₹${limitPrice}`}
+            ? `${sellLabel} ${qtyInt} ${selectedSymbol} AT MARKET`
+            : `${sellLabel} LIMIT ${qtyInt} ${selectedSymbol} @ ₹${limitPrice}`}
         </button>
 
-        {/* The one and only way to close a position. */}
-        <div className="flex items-start gap-2 p-2 rounded bg-terminal-elevated/60 border border-terminal-border text-[10px] text-terminal-muted">
-          <Info className="w-3.5 h-3.5 text-terminal-orange shrink-0 mt-0.5" />
-          <span>
-            To close or reduce a position, use{" "}
-            <strong className="text-white">SQUARE OFF</strong> on its row in the{" "}
-            <strong className="text-white">Positions</strong> table. It closes the whole position at
-            the executable market price — no side, quantity or order type to enter.
-          </span>
-        </div>
+        {/* Position context for the unified SELL, stated in the server's terms. */}
+        {!isBuy && (
+          <div className="flex items-start gap-2 p-2 rounded bg-terminal-elevated/60 border border-terminal-border text-[10px] text-terminal-muted">
+            <Info className="w-3.5 h-3.5 text-terminal-orange shrink-0 mt-0.5" />
+            <span>
+              {sellPreview?.reason ? (
+                <>{sellPreview.reason}</>
+              ) : sellIsShort ? (
+                <>
+                  You hold no <strong className="text-white">{selectedSymbol}</strong> shares, so
+                  this SELL opens a <strong className="text-white">short position</strong> through
+                  the central borrow pool.
+                </>
+              ) : (
+                <>
+                  Selling <strong className="text-white">{formatQty(longAvailable)}</strong>{" "}
+                  available {selectedSymbol} shares from your long position.
+                </>
+              )}{" "}
+              To flatten an entire position at the executable market price, use{" "}
+              <strong className="text-white">SQUARE OFF</strong> in the Positions table.
+            </span>
+          </div>
+        )}
+
+        {/* Oversell guard: the excess is never silently turned into a short. */}
+        {oversellMessage && (
+          <div className="flex items-start gap-2 p-2 rounded bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{oversellMessage}</span>
+          </div>
+        )}
       </div>
     </form>
   );

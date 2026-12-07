@@ -7,6 +7,7 @@ import { MarketLineChart } from "@/components/MarketLineChart";
 import { NewsWirePanel } from "@/components/NewsWirePanel";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
+import { KeyboardOrderEntry } from "@/components/Trading/KeyboardOrderEntry";
 import { SimulationBanner } from "@/components/SimulationBanner";
 import { TopCommandBar } from "@/components/TopCommandBar";
 import { WatchlistPanel } from "@/components/WatchlistPanel";
@@ -74,10 +75,11 @@ export default function TradingTerminalPage() {
               <BottomBlotter />
             </div>
 
-            {/* Right Column (3 cols): L2 Order Book + 4-Intent Order Entry Ticket */}
+            {/* Right Column (3 cols): L2 Order Book, click-through ticket, keyboard entry */}
             <div className="lg:col-span-3 space-y-2.5">
               <OrderBookLadder />
               <OrderTicket />
+              <KeyboardOrderEntry enabled />
             </div>
           </div>
         )}

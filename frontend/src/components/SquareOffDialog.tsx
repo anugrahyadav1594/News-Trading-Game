@@ -33,10 +33,18 @@ interface Props {
  */
 export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
   const pushToast = useTerminalStore((s) => s.pushToast);
+  const setDialogOpen = useTerminalStore((s) => s.setSquareOffDialogOpen);
   const [preview, setPreview] = useState<SquareOffPreview | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const isLong = target.side === "LONG";
+
+  // While this modal is up it owns the keyboard: global F1/F2 shortcuts stand down
+  // so a stray keystroke cannot start an order behind the confirmation.
+  useEffect(() => {
+    setDialogOpen(true);
+    return () => setDialogOpen(false);
+  }, [setDialogOpen]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

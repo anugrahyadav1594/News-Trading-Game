@@ -325,14 +325,21 @@ async def test_margin_call_forced_liquidation_phase_b_and_unfunded_negative_net_
                     req=PlaceOrderRequest(symbol="INFY", intent="BUY_LONG", price_type="LIMIT", quantity=5, limit_price=Decimal("1000.00")),
                 )
 
-        # Positive fundamental shock (+0.85 log shift -> ~₹2,339.65) on all 3 shorted stocks
-        # Total short obligation across 900 shares ≈ ₹21,05,685 > Seat 0's total cash (~₹18,88,600) -> Negative Net Worth!
+        # The three shorted instruments re-rate to ₹2,339.65. The reference price
+        # now comes only from the replayed dataset, so a "shock" is expressed the
+        # same way the replay expresses it: by moving the reference itself (a log
+        # shift is inert now -- nothing in the price path reads it).
+        # Total short obligation across 900 shares ≈ ₹21,05,685 > Seat 0's total cash
+        # (~₹18,88,600) -> Negative Net Worth!
+        shocked_price = Decimal("2339.65")
         for sym in ("SUNPHARMA", "TATAMOTORS", "ICICIBANK"):
             st_obj = (await db_session.execute(select(Stock).where(Stock.game_id == game.id, Stock.symbol == sym))).scalar_one()
             ref_obj = (
                 await db_session.execute(select(MarketReferencePrice).where(MarketReferencePrice.stock_id == st_obj.id))
             ).scalar_one()
-            ref_obj.permanent_log_shift = Decimal("0.850000")
+            ref_obj.fundamental_ref_price = shocked_price
+            ref_obj.official_mtm_price = shocked_price
+            ref_obj.live_simulated_price = shocked_price
 
         # Finalize Phase B at T + 1200s (beyond 300s settlement VWAP window) -> Automatic Administrative Short Liquidation!
         completed_game, final_lb = await finalize_settlement_and_complete_game(

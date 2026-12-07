@@ -28,14 +28,15 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.locks import acquire_stock_matching_lock
 from app.core.decimal_utils import to_dec
 from app.models.game import Game
 from app.models.market import (
@@ -46,18 +47,23 @@ from app.models.market import (
     MarketReferencePrice,
 )
 from app.models.news import NewsEvent
-from app.models.scenario import MarketScenario, MarketTrajectoryPoint
 from app.models.stock import CompanyProfile, Stock
+from app.modules.market_data.impact import (
+    DEFAULT_IMPACT_ALPHA,
+    FlowFill,
+    ImpactQuote,
+    clamp_alpha,
+    compute_live_price,
+    reference_flow_quantity,
+)
 from app.modules.market_data.ohlc import (
     CANDLE_INTERVAL_SEC,
     CANDLE_UPDATE_SEC,
     Ohlc,
     SyntheticProfile,
-    formation_ohlc,
-    formation_volume,
     stable_unit,
-    synthetic_source_candle,
 )
+from app.modules.market_data.replay import replay_state
 from app.modules.scenarios.engine import scenario_elapsed_seconds
 
 logger = logging.getLogger(__name__)
@@ -101,6 +107,54 @@ def formation_elapsed_sec(elapsed_sec: int) -> int:
 def chart_time(sequence_no: int) -> int:
     """Chart coordinate for a 1-based candle sequence number."""
     return CHART_EPOCH + max(0, sequence_no - 1) * CANDLE_INTERVAL_SEC
+
+
+# ---------------------------------------------------------------------------
+# Participant impact inputs
+# ---------------------------------------------------------------------------
+#
+# The impact overlay reads executed prints only. This is deliberately the single
+# place that decides what counts as flow: ``order_executions`` rows, which exist
+# only after a real fill. A pending order has no row, a cancelled order has no
+# row, and a rejected order has no row -- so none of them can move the price.
+
+#: Fills older than this are irrelevant to the decayed window (5 half-lives = 3%).
+IMPACT_WINDOW_SEC = 1800
+
+
+def impact_alpha_for(game: Game) -> Decimal:
+    """Impact coefficient for a game, clamped strictly below 5%."""
+    from app.modules.market_data.impact import MAX_IMPACT_ALPHA
+
+    raw = getattr(game, "simulation_impact_alpha", None)
+    if raw is None:
+        return DEFAULT_IMPACT_ALPHA
+    return clamp_alpha(to_dec(raw)) if to_dec(raw) <= MAX_IMPACT_ALPHA else MAX_IMPACT_ALPHA
+
+
+async def load_impact_fills(
+    session: AsyncSession, *, game: Game, stock: Stock, now: datetime
+) -> list[FlowFill]:
+    """Executed prints inside the decay window, in execution order."""
+    from app.models.order import OrderExecution
+
+    since = now - timedelta(seconds=IMPACT_WINDOW_SEC)
+    rows = (
+        await session.execute(
+            select(OrderExecution.side, OrderExecution.quantity, OrderExecution.executed_at)
+            .where(
+                OrderExecution.game_id == game.id,
+                OrderExecution.stock_id == stock.id,
+                OrderExecution.executed_at >= since,
+                OrderExecution.executed_at <= now,
+            )
+            .order_by(OrderExecution.executed_at)
+        )
+    ).all()
+    return [
+        FlowFill(side=str(side), quantity=int(qty), executed_at=executed_at)
+        for side, qty, executed_at in rows
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -365,98 +419,19 @@ async def _load_context_uncached(
             )
         ctx.historical_candles = payloads
     elif history_count:
-        ctx.historical_candles = _synthetic_history_payloads(ctx, pre_session)
-        # The synthetic history yields one bar per consecutive reference pair, so
-        # the timeline offset is the number of bars actually produced. That keeps
-        # the last historical bar adjacent to live candle 0 with no chart gap.
-        ctx.historical_record_count = len(ctx.historical_candles)
+        # Legacy/synthetic instruments: their pre-session history is a *price*
+        # series, not an OHLC series, so it cannot honestly be turned into
+        # candles. Fabricating wicks and bodies around those prices was synthetic
+        # price generation, and it is gone. The pre-session reference points stay
+        # available as a price series (see ``pre_session`` below); no candle is
+        # invented for them.
+        ctx.historical_candles = []
     return ctx
-
-
-def _synthetic_history_payloads(
-    ctx: InstrumentContext, pre_session: list[MarketPriceHistory]
-) -> list[dict[str, Any]]:
-    """Fully formed pre-game candles for a synthetic instrument.
-
-    Consecutive persisted reference prices become validated OHLC bars, and the
-    final historical close is exactly the instrument's opening price, so the last
-    historical candle connects to the first live candle.
-    """
-    payloads: list[dict[str, Any]] = []
-    prices = [to_dec(row.ref_price_close or row.close_price) for row in pre_session]
-    for index in range(1, len(prices)):
-        ohlc, volume = synthetic_source_candle(
-            profile=ctx.profile,
-            candle_index=index,
-            start_price=prices[index - 1],
-            end_price=prices[index],
-            seed=ctx.seed,
-            regime="PRE_SESSION",
-        )
-        payloads.append(
-            _candle_payload(
-                ctx=ctx, candle=ohlc, sequence_no=index, volume=volume,
-                formation_elapsed=CANDLE_INTERVAL_SEC, source_ohlc=ohlc,
-                source_sequence_no=None, source_label=None,
-                is_final=True, is_synthetic=True,
-            )
-        )
-    return payloads
 
 
 # ---------------------------------------------------------------------------
 # Source candle resolution
 # ---------------------------------------------------------------------------
-
-
-async def _trajectory_price(
-    session: AsyncSession, game: Game, stock: Stock, elapsed_sec: int
-) -> Decimal:
-    value = (
-        await session.execute(
-            select(MarketTrajectoryPoint.reference_price)
-            .where(
-                MarketTrajectoryPoint.game_id == game.id,
-                MarketTrajectoryPoint.stock_id == stock.id,
-                MarketTrajectoryPoint.elapsed_sec <= max(0, elapsed_sec),
-            )
-            .order_by(MarketTrajectoryPoint.elapsed_sec.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if value is None:
-        value = (
-            await session.execute(
-                select(MarketTrajectoryPoint.reference_price)
-                .where(
-                    MarketTrajectoryPoint.game_id == game.id,
-                    MarketTrajectoryPoint.stock_id == stock.id,
-                )
-                .order_by(MarketTrajectoryPoint.elapsed_sec)
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-    if value is None:
-        return to_dec(stock.opening_price)
-    return to_dec(value)
-
-
-async def _trajectory_regime(
-    session: AsyncSession, game: Game, stock: Stock, elapsed_sec: int
-) -> str:
-    regime = (
-        await session.execute(
-            select(MarketTrajectoryPoint.volatility_regime)
-            .where(
-                MarketTrajectoryPoint.game_id == game.id,
-                MarketTrajectoryPoint.stock_id == stock.id,
-                MarketTrajectoryPoint.elapsed_sec <= max(0, elapsed_sec),
-            )
-            .order_by(MarketTrajectoryPoint.elapsed_sec.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    return str(regime or "BASE")
 
 
 async def source_for_candle(
@@ -489,74 +464,28 @@ async def source_for_candle(
             )
             volume = _dataset_volume(ctx, row.sequence_no)
             return ohlc, volume, row.sequence_no, row.source_date_value
-        # The dataset is exhausted: continue from its exact final close with a
-        # seeded walk so playback never stalls, repeats a row or jumps price.
+        # END OF DATASET. The replay is over: hold the last source record's close
+        # and invent nothing. Previously a seeded random walk continued the chart
+        # past the data, which fabricated prices the dataset never contained.
         if ctx.final_source_close is not None:
-            ohlc, volume = _continuation_candle(ctx, candle_index)
-            return ohlc, volume, None, None
+            close = to_dec(ctx.final_source_close)
+            flat = Ohlc(close, close, close, close)
+            return flat, 0, ctx.dataset_record_count or None, None
         logger.error("Dataset exhausted with no final close for %s", ctx.stock.symbol)
 
-    start_price = await _trajectory_price(
-        session, ctx.game, ctx.stock, candle_index * CANDLE_INTERVAL_SEC
-    )
-    end_price = await _trajectory_price(
-        session, ctx.game, ctx.stock, (candle_index + 1) * CANDLE_INTERVAL_SEC
-    )
-    if ctx.uses_dataset and not ctx.historical_candles:
-        pass
-    regime = await _trajectory_regime(
-        session, ctx.game, ctx.stock, candle_index * CANDLE_INTERVAL_SEC
-    )
-    ohlc, volume = synthetic_source_candle(
-        profile=ctx.profile,
-        candle_index=candle_index,
-        start_price=start_price,
-        end_price=end_price,
-        seed=ctx.seed,
-        regime=regime,
-    )
-    return ohlc, volume, None, None
-
-
-def _continuation_candle(ctx: InstrumentContext, candle_index: int) -> tuple[Ohlc, int]:
-    """Seeded continuation of the dataset after its final source row.
-
-    The walk starts at the dataset's exact final close, so the chart stays
-    continuous. It is a safety net: a 398-row live window already covers the
-    default session length.
-    """
-    final_close = ctx.final_source_close or to_dec(ctx.stock.opening_price)
-    live_rows = max(0, ctx.dataset_record_count - ctx.historical_record_count)
-    steps = max(0, candle_index - live_rows)
-    price = final_close
-    for step in range(steps):
-        rng = stable_rng("dataset-continuation", ctx.seed, ctx.stock.symbol, step)
-        shock = max(-0.012, min(0.012, rng.gauss(0.0, 0.0035)))
-        price = max(ctx.profile.tick_size, to_dec(price * Decimal(str(1.0 + shock))))
-    next_price = price
-    rng_next = stable_rng("dataset-continuation", ctx.seed, ctx.stock.symbol, steps)
-    shock_next = max(-0.012, min(0.012, rng_next.gauss(0.0, 0.0035)))
-    next_price = max(ctx.profile.tick_size, to_dec(price * Decimal(str(1.0 + shock_next))))
-    ohlc, volume = synthetic_source_candle(
-        profile=ctx.profile,
-        candle_index=candle_index,
-        start_price=price,
-        end_price=next_price,
-        seed=ctx.seed,
-        regime="CONTINUATION",
-    )
-    return ohlc, volume
+    # NO SYNTHETIC FALLBACK. An instrument without a dataset has no historical
+    # OHLCV to replay, so the replay holds its seeded opening price flat rather
+    # than walking a trajectory or generating seeded wicks. Prices in this engine
+    # come from the dataset and from participant fills; nowhere else.
+    opening = to_dec(ctx.stock.opening_price) if ctx.stock.opening_price is not None else None
+    flat_open = opening if opening is not None else to_dec(ctx.final_source_close or 0)
+    return Ohlc(flat_open, flat_open, flat_open, flat_open), 0, None, None
 
 
 def _dataset_volume(ctx: InstrumentContext, sequence_no: int) -> int:
     """Deterministic simulated volume for a source row (the workbook has no volume)."""
     unit = stable_unit("dataset-volume", ctx.seed, ctx.stock.symbol, sequence_no)
     return int(40_000 + unit * 260_000)
-
-
-# ---------------------------------------------------------------------------
-# Synthetic continuation from the dataset's last close
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -570,8 +499,8 @@ def _dataset_volume(ctx: InstrumentContext, sequence_no: int) -> int:
 # for series reads only: they are still sent on the per-second live event.
 _SERIES_KEYS = (
     "time", "sequence_no", "candle_index", "open", "high", "low", "close",
-    "volume", "is_pre_session", "is_final", "source_sequence_no", "source_label",
-    "formation_elapsed_sec", "source_final_ohlc", "event_markers",
+    "volume", "is_pre_session", "is_final", "is_synthetic", "source_sequence_no",
+    "source_label", "formation_elapsed_sec", "source_final_ohlc", "event_markers",
 )
 
 
@@ -820,6 +749,11 @@ class PlaybackResult:
     market_elapsed_sec: int
     historical_record_count: int
     prior_close: Decimal | None = None
+    #: Reference price plus bounded participant-flow impact (Phase 1.3).
+    live_price: Decimal | None = None
+    impact: ImpactQuote | None = None
+    #: Sequential replay position derived from the authoritative clock.
+    replay: object | None = None
 
 
 def historical_candles_payload(ctx: InstrumentContext) -> list[dict[str, Any]]:
@@ -845,9 +779,20 @@ async def playback_stock(
 
     ``persist=False`` is the read-only mode used by HTTP state/chart/resync
     requests. The background worker is the single writer of candle progression,
-    so a browser refresh can neither advance the tape nor contend with the worker
-    (which previously allowed lock-order deadlocks between the two writers).
+    so a browser refresh can neither advance the tape nor contend with the worker.
+
+    LOCK ORDER (this is the part that matters for concurrency). A writing call
+    takes ``pg_advisory_xact_lock(101, stock)`` first -- the same per-stock lock
+    the order path (``acquire_stock_matching_lock``) holds -- and only then touches
+    candle rows. The worker takes every instrument's advisory lock before it takes
+    any row lock, so it is never holding a candle row while waiting for a stock
+    that an order already locked. Without this, an order committing a SELL
+    (''market_reference_prices FOR UPDATE'') and a worker tick committing candle
+    rows deadlocked against each other. Read-only (``persist=False``) calls take no
+    lock at all; they cannot advance the tape.
     """
+    if persist:
+        await acquire_stock_matching_lock(session, game.id, stock.id)
     ctx = await load_context(session, game, stock)
     index = candle_index_for(elapsed_sec)
     within = formation_elapsed_sec(elapsed_sec)
@@ -950,55 +895,128 @@ async def playback_stock(
             )
         )
 
-    # Provisional candle for the current ten-second window. The forming candle is
-    # held in memory only: its OHLC is recomputed deterministically from the
-    # authoritative clock, so writing it to PostgreSQL every second (and undoing
-    # ``is_final`` afterwards) was pure overhead and a source of row contention.
-    # Only the completed candle is ever inserted, exactly once, with the source
-    # OHLC the workbook row specifies.
-    live_row = await existing.resolve(index)
+    # Public replay position, derived from the clock (never from a mutated cursor).
+    # An instrument with no dataset of its own still has a deterministic replay
+    # position on its pre-session history, so it reports records just like the
+    # dataset-backed one instead of a misleading NOT_STARTED.
+    if ctx.uses_dataset:
+        position = replay_state(
+            record_count=ctx.dataset_record_count,
+            historical_record_count=ctx.historical_record_count,
+            elapsed_sec=elapsed_sec,
+            terminal_price=ctx.final_source_close,
+            started=game.trading_started_at is not None,
+        )
+    else:
+        position = replay_state(
+            record_count=ctx.historical_record_count + 10_000,
+            historical_record_count=ctx.historical_record_count,
+            elapsed_sec=elapsed_sec,
+            terminal_price=None,
+            started=game.trading_started_at is not None,
+        )
+    # The candle currently due is the one the replay position points at: once the
+    # dataset is exhausted the position freezes on its last record instead of
+    # advancing into data that does not exist.
+    effective_index = position.candle_index if ctx.uses_dataset and ctx.dataset_record_count else index
+
+    live_row = await existing.resolve(effective_index)
     source_ohlc, source_volume, source_seq, source_label = await _resolve_source(
-        session, ctx, index, live_row
+        session, ctx, effective_index, live_row
     )
     source_volume_value = (
         (live_row.source_volume if live_row is not None else None) or source_volume
     )
 
-    key = f"{game.id}:{stock.symbol}:{game.scenario_seed}:{index}"
-    provision = formation_ohlc(source_ohlc, elapsed_in_candle=within, key=key)
-    provisional_volume = formation_volume(source_volume_value or 0, elapsed_in_candle=within)
+    sequence_no = ctx.history_offset + effective_index + 1
+    exhausted = bool(ctx.uses_dataset and position.exhausted)
 
-    sequence_no = ctx.history_offset + index + 1
-    current = _candle_payload(
-        ctx=ctx,
-        candle=provision,
-        sequence_no=sequence_no,
-        volume=provisional_volume,
-        formation_elapsed=within,
-        source_ohlc=source_ohlc,
-        source_sequence_no=(
-            live_row.source_sequence_no if live_row is not None else source_seq
-        ),
-        source_label=source_label,
-        is_final=False,
-        is_synthetic=bool(
-            live_row.is_synthetic if live_row is not None else source_seq is None
-        ),
-    )
-    current["source_volume"] = source_volume_value
-
-    # The open reference of the current candle: the previous candle's close. It is
-    # normally already in the pre-loaded window, so this costs no query.
-    prev = await existing.resolve(index - 1) if index > 0 else None
-    prior_close = to_dec(prev.close_price) if prev is not None else None
-
-    # Market price = the price currently on the tape: the provisional close while
-    # a candle is forming, and the exact source close once it has finalised.
-    if within == 0 and index > 0:
-        market_price = prior_close if prior_close is not None else source_ohlc.open
+    if exhausted:
+        # END OF DATASET. The forming candle is a flat terminal marker at the last
+        # source close. No wicks, no formation animation and no synthetic walk:
+        # publishing an invented intra-candle path past the end of the data would
+        # be fabricating an observation the dataset never contained.
+        close = to_dec(ctx.final_source_close) if ctx.final_source_close is not None else source_ohlc.close
+        current = _candle_payload(
+            ctx=ctx,
+            candle=Ohlc(close, close, close, close),
+            sequence_no=sequence_no,
+            volume=0,
+            formation_elapsed=CANDLE_INTERVAL_SEC,
+            source_ohlc=source_ohlc,
+            source_sequence_no=source_seq,
+            source_label=source_label,
+            is_final=True,
+            is_synthetic=False,
+        )
+        current["terminal_record"] = True
+        current["source_volume"] = 0
+        market_price = close
+        prior_close = close
     else:
-        market_price = provision.close
+        # THE FORMING CANDLE IS THE SOURCE RECORD. Its OHLC is served exactly as
+        # the dataset gives it from the first second of its ten-second window:
+        # there is no intraperiod animation, no interpolated path and no partial
+        # wick. An early reader therefore sees the same [open, high, low, close]
+        # that the final candle will carry -- the chart only fills in *later*
+        # records as the clock reaches them. Volume is likewise the record's own
+        # figure (the workbook has none, so it is a deterministic display metric).
+        current = _candle_payload(
+            ctx=ctx,
+            candle=source_ohlc,
+            sequence_no=sequence_no,
+            volume=source_volume_value or 0,
+            formation_elapsed=within,
+            source_ohlc=source_ohlc,
+            source_sequence_no=(
+                live_row.source_sequence_no if live_row is not None else source_seq
+            ),
+            source_label=source_label,
+            is_final=False,
+            # A candle built from a persisted workbook row is never synthetic, even
+            # if an older row was written by the removed generator: the OHLC below
+            # is re-read from the dataset, not from that row.
+            is_synthetic=bool(
+                live_row.is_synthetic
+                if (live_row is not None and source_seq is None)
+                else False
+            ),
+        )
+        current["source_volume"] = source_volume_value
+
+        # The open reference of the current candle: the previous candle's close. It
+        # is normally already in the pre-loaded window, so this costs no query.
+        prev = await existing.resolve(effective_index - 1) if effective_index > 0 else None
+        prior_close = to_dec(prev.close_price) if prev is not None else None
+
+        # Market price = the price currently on the tape: the source record's own
+        # close, which is identical while forming and once finalised.
+        market_price = source_ohlc.close
+
     current["market_price"] = float(market_price)
+    current["replay_state"] = position.state
+    current["replay_position"] = position.as_payload()
+
+    # ---- Live simulation overlay -------------------------------------------
+    # The reference price is the historical record above. The live price adds a
+    # bounded function of *executed* participant flow and never writes back into
+    # the reference, so the historical series stays immutable no matter how much
+    # a participant trades.
+    reference_price = market_price
+    live_quote = compute_live_price(
+        reference_price=reference_price,
+        fills=await load_impact_fills(session, game=game, stock=stock, now=now),
+        now=now,
+        reference_flow=reference_flow_quantity(
+            dataset_volume=source_volume_value or 0,
+            initial_allocation_shares=stock.initial_allocation_shares or 0,
+        ),
+        alpha=impact_alpha_for(game),
+        tick_size=to_dec(stock.tick_size),
+    )
+    current["reference_price"] = float(live_quote.reference_price)
+    current["live_price"] = float(live_quote.live_price)
+    current["impact"] = live_quote.as_payload()
 
     has_trades = bool(reference_row.has_trades) if reference_row is not None else False
     ltp = (
@@ -1022,6 +1040,9 @@ async def playback_stock(
         market_elapsed_sec=elapsed_sec,
         historical_record_count=ctx.historical_record_count,
         prior_close=prior_close,
+        live_price=live_quote.live_price,
+        impact=live_quote,
+        replay=position,
     )
 
 
@@ -1148,7 +1169,6 @@ def snapshot_payload(
     """
     current = result.current
     completed = result.completed
-    market_price = result.market_price
     historical_count = result.historical_record_count
     elapsed = elapsed_sec
 
@@ -1159,10 +1179,18 @@ def snapshot_payload(
     change_pct = (change / Decimal(str(open_reference)) * 100) if Decimal(str(open_reference)) > 0 else Decimal("0")
 
     has_trades = bool(reference_row.has_trades) if reference_row is not None else False
+    impact = result.impact
+    replay = result.replay
     return {
         "candle": current,
         "completed": completed,
         "market_price": str(current["market_price"]),
+        # Two independent representations, never merged: the immutable historical
+        # reference and the live price with participant impact on top of it.
+        "reference_price": str(impact.reference_price) if impact is not None else str(current["market_price"]),
+        "live_price": str(impact.live_price) if impact is not None else str(current["market_price"]),
+        "impact": impact.as_payload() if impact is not None else None,
+        "replay": replay.as_payload() if replay is not None else None,
         "last_price": str(current["market_price"]),
         "candle_open": str(open_reference),
         "change": str(change.quantize(Decimal("0.0001"))),

@@ -18,6 +18,31 @@ export type GameStatus =
  */
 export type OrderIntent = "BUY_LONG" | "SELL_LONG" | "SHORT_SELL" | "BUY_TO_COVER";
 
+/**
+ * The action a participant actually presses. SELL is resolved by the server
+ * against the live position: a long sale when shares are held, a short sale when
+ * the position is flat. The frontend must never decide this from its own copy.
+ */
+export type OrderAction = "BUY" | "SELL";
+
+export interface SellPreview {
+  symbol: string;
+  requested_quantity: number;
+  accepted: boolean;
+  resolved_intent: OrderIntent | null;
+  side_effect: "SELL_POSITION" | "SHORT_SELL" | null;
+  long_available_quantity: number;
+  long_total_quantity: number;
+  short_open_quantity: number;
+  label: "SELL POSITION" | "SHORT SELL" | "SELL";
+  minimum_quantity: number;
+  maximum_long_quantity: number;
+  allow_simultaneous_long_short: boolean;
+  reason: string;
+  short_limit_per_player: number;
+  borrow_pool_available: number;
+}
+
 /** How a square-off closed the position. */
 export interface SquareOffPreview {
   symbol: string;
@@ -120,6 +145,37 @@ export interface GameSummary {
   clock: ClockInfo;
 }
 
+/** Participant-driven live price overlay (reference + bounded flow impact). */
+export interface MarketImpact {
+  reference_price: string;
+  live_price: string;
+  net_executed_quantity: string;
+  normalised_imbalance: number;
+  impact_alpha: string;
+  impact_fraction: number;
+  impact_pct: number;
+  executed_buy_quantity: string;
+  executed_sell_quantity: string;
+  reference_flow_quantity: string;
+  decay_half_life_sec: number;
+}
+
+/** Sequential replay position, derived from the authoritative clock. */
+export interface ReplayPosition {
+  state: "REPLAYING" | "EXHAUSTED" | "NOT_STARTED";
+  record_count: number;
+  historical_record_count: number;
+  live_record_count: number;
+  records_consumed: number;
+  current_sequence_no: number | null;
+  next_sequence_no: number | null;
+  candle_index: number;
+  interval_sec: number;
+  exhausted: boolean;
+  exhausted_at_sequence_no: number | null;
+  terminal_price: string | null;
+}
+
 export interface StockMarketItem {
   stock_id: string;
   symbol: string;
@@ -134,8 +190,19 @@ export interface StockMarketItem {
   /** Last traded price — present only after a real execution. */
   last_traded_price: string | null;
   has_trades?: boolean;
-  /** Live market price (candle formation price / last completed candle close). */
+  /**
+   * Executable live price: the historical reference plus participant impact.
+   * This is what the order book, fills and valuation use.
+   */
   market_price?: string;
+  /** Immutable historical reference price for the same instant (no impact). */
+  reference_price?: string;
+  /** Same as market_price; named explicitly for the overlay on the chart. */
+  live_price?: string;
+  /** Participant order-flow inputs behind the live price. */
+  impact?: MarketImpact | null;
+  /** Sequential replay position for the instrument. */
+  replay?: ReplayPosition | null;
   /** Opening price of the candle currently on the tape. */
   candle_open?: string;
   candle_sequence_no?: number;
@@ -271,6 +338,11 @@ export interface OrderRecord {
   stock_id: string;
   symbol: string;
   intent: OrderIntent;
+  /** The action submitted (BUY / SELL) when the caller used the unified action. */
+  action?: OrderAction | null;
+  /** Why the server chose SELL_LONG or SHORT_SELL for a unified SELL. */
+  sell_resolution?: string | null;
+  long_available_at_submit?: number | null;
   side: "BUY" | "SELL";
   price_type: OrderPriceType;
   time_in_force: string;

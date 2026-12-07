@@ -280,3 +280,71 @@ Not verified: no browser could be installed, so the dialog was checked at
 type/payload/build level only; the close assumes scenario-liquidity depth, so a
 pathologically thin book is exercised only through the fail-safe branch; the replay
 window is time-bounded at 120 s by design.
+
+---
+
+## Round 5 — Historical replay, keyboard-first entry, unified SELL
+
+Full write-up: `docs/ROUND5_REPLAY_KEYBOARD_UNIFIED_SELL.md`.
+
+**Phase 1 — the market path can no longer invent a price.** News shocks and their
+decay/reversal are gone (`apply_released_news_to_market` returns prices unchanged),
+scenario drift no longer feeds a price (`_trajectory_price`/`_trajectory_regime`
+deleted), the tick's hash-seeded random walk is gone, synthetic OHLC/wick generation
+has no caller left in `app/`, the intra-candle interpolation is deleted (the forming
+candle is now the source record itself, constant across its ten-second window), the
+pre-session candle fabrication is deleted, and nothing continues past the last record —
+the tape freezes on the final source close with `state = "EXHAUSTED"` and
+`next_sequence_no = null`. The replay position is a pure function of the authoritative
+clock, so a restart or a reconnect lands on the same record. Reference and live prices
+are separate fields that are never merged.
+
+**Participant impact.** `P_live = P_ref × (1 + 0.02·tanh(I))`, `I = Q_net/Q_reference`,
+fed only by `OrderExecution` rows over a decaying 300 s window; pending, resting,
+cancelled, rejected and unfilled orders contribute zero and a partial fill contributes
+only its filled quantity. The 5 % bound is structural (`tanh < 1`). `Q_reference` is
+participant-sized (5 × the sealed allocation, else a 1,000-share clip) — using the
+workbook's daily volume made a 400-share order move the price by 0.0001 %, so it is
+explicitly not the denominator.
+
+**Phase 2 — keyboard-first entry.** One binding table
+(`src/config/keyboardShortcuts.ts`), one capture-phase listener
+(`useKeyboardShortcuts`), one pure reducer (`orderEntryMachine`) and one panel
+(`KeyboardOrderEntry`, mounted on `/terminal`). `F1→L→qty→Enter→price→Enter`,
+`F1→M→qty→Enter`, the same for `F2`. Integer quantity > 0, positive tick-valid limit
+price, empty input never advances, repeated Enter cannot double-submit, Escape cancels
+without submitting, shortcuts stand down inside inputs/selects/contenteditable and
+while a modal is open, and the listener is removed on unmount.
+
+**Phase 3 — unified SELL.** The SHORT SELL button is gone. The server resolves
+`SELL_LONG` (long available > 0), `SHORT_SELL` (flat) or a hard rejection
+(`SELL_EXCEEDS_LONG_POSITION`) under a row lock at submit time; the preview endpoint is
+advisory only. Selling more than the long position while partly long is refused rather
+than silently converted into a short. Reuses the existing shorting, margin, accounting
+and matching code.
+
+**Two real bugs found and fixed by the live verification.**
+1. Every `action: "SELL"` raised `NameError` — the resolution block assigned to `order`
+   before the `Order` row was constructed. Resolution now happens into locals that are
+   passed to the constructor (covered by the HTTP sell tests).
+2. Order submission and the authoritative tick deadlocked under load (40P01 → HTTP 500).
+   Lock order is now shared and explicit — per-stock advisory lock, then
+   `market_reference_prices`, then candle/order/portfolio rows — with a bounded
+   deadlock-only retry at the API boundary and a tick that skips a lost second instead
+   of failing. Stress: 144/144 concurrent orders succeeded, 0 5xx, 0 tick failures.
+
+**Verified.** `pytest -q` → **122 passed** (66 new this round); `npx tsc --noEmit` →
+clean; `npx vitest run` → **56 passed** in 4 files; `npm run build` → clean; migration
+`0008 → 0009` applied on the live database; live walk through the UI's own `/api` proxy
+showed 61 replayed source candles (all `is_synthetic=false`), a reference price that did
+not move while the live price moved `+0.759 %` after a 200-share buy, the
+`SELL_LONG → SHORT_SELL` transition, and an oversell rejected with 422 leaving the
+position untouched.
+
+**Not verified.** No ESLint configuration exists in this repository (`next lint` prompts
+to create one), so no lint pass was run — `tsc` is the static check that was actually
+executed. No browser can be installed in this environment, so the keyboard panel was
+checked at reducer/listener/build level and by rendered-string inspection of the served
+page, not by driving a real browser. The workbook has no volume column, so "preserve
+OHLCV" is "preserve OHLC", and with one workbook only one of the five equities has a
+tape — the rest hold their seeded opening price flat.

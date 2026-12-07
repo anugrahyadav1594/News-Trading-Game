@@ -75,6 +75,19 @@ class OrderValidationError(ExchangeError):
     code = "ORDER_VALIDATION_FAILED"
 
 
+class SellExceedsLongPositionError(ExchangeError):
+    """A SELL asked for more shares than the long position holds.
+
+    The excess is never silently converted into a short sale: closing a long and
+    opening a short are separate transactions, and the participant must choose
+    them explicitly. ``details`` carries the server's view of the position so the
+    UI can say exactly how much is sellable right now.
+    """
+
+    status_code = 422
+    code = "SELL_EXCEEDS_LONG_POSITION"
+
+
 class RateLimitExceededError(ExchangeError):
     status_code = 429
     code = "RATE_LIMIT_EXCEEDED"

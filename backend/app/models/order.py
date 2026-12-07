@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     UniqueConstraint,
@@ -91,6 +92,12 @@ class Order(Base):
     # Player/Audit label for the order: NULL for ordinary tickets, "SQUARE OFF"
     # for the one-click close issued from the positions table.
     remark: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: Why the server resolved a unified SELL the way it did (long sale vs short
+    #: sale), so the audit trail explains the decision rather than just the result.
+    #: NULL for orders that were submitted with an explicit intent.
+    sell_resolution: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    #: The long quantity that was available when the sell was resolved.
+    long_available_at_submit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     replaces_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     replaced_by_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     is_forced_liquidation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

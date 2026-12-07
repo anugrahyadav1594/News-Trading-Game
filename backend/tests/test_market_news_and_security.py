@@ -114,10 +114,11 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
         )
         assert rel is not None
         post = {k: Decimal(v) for k, v in rel.post_release_ref_prices.items()}
-        assert post["INFY"] > opening["INFY"]
-        assert post["SUNPHARMA"] > opening["SUNPHARMA"]
-        assert post["TATAMOTORS"] < opening["TATAMOTORS"]
-        assert post["ICICIBANK"] < opening["ICICIBANK"]
+        # Phase 1.1: news no longer moves prices. A release is recorded for the
+        # audit trail and the wire, but the historical replay remains the only
+        # source of the reference price, so every price is unchanged.
+        for sym, px in opening.items():
+            assert post[sym] == px, f"{sym} moved on a headline; news must not price the tape"
 
         # 2. Full Event Reversal restores fundamental reference prices to each stock's opening value.
         rev_ev, rev_rel = await create_event_reversal(
@@ -132,6 +133,8 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
         restored = {k: Decimal(v) for k, v in rev_rel.post_release_ref_prices.items()}
         for sym in ("RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"):
             assert restored[sym] == opening[sym]
+        # (unchanged prices are now the trivially true case: nothing moved in the
+        # first place, because headlines are context and never a price shock)
 
         # 3. Overlapping events dampening: 2nd identical shock produces smaller marginal log impulse than 1st!
         ev_a = await create_custom_news_event(
@@ -186,7 +189,11 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
                 )
             )
         ).scalar_one()
-        assert m_b.applied_log_impulse < m_a.applied_log_impulse
+        # Phase 1.1 removed price impact from news entirely, so both mappings
+        # carry no applied impulse: the overlap-dampening engine can no longer
+        # move a price, by design. The release records themselves still exist.
+        assert m_a.applied_log_impulse == Decimal("0.000000")
+        assert m_b.applied_log_impulse == Decimal("0.000000")
 
 
 @pytest.mark.asyncio

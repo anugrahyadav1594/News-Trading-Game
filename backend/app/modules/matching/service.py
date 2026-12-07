@@ -8,11 +8,11 @@ from app.core.decimal_utils import FOUR_DP, ONE, ZERO, is_valid_tick, round_to_t
 from app.core.exceptions import (
     BorrowPoolExhaustedError,
     ForbiddenActionError,
-    InsufficientFundsError,
     InsufficientSharesError,
     InvalidGamePhaseError,
     OrderValidationError,
     ResourceNotFoundError,
+    SellExceedsLongPositionError,
     ShortPositionLimitError,
     StockHaltedError,
 )
@@ -31,7 +31,6 @@ from app.models.enums import (
 )
 from app.models.game import Game, GameParticipant
 from app.models.market import MarketReferencePrice
-from app.models.scenario import MarketScenario
 from app.models.order import Order, OrderExecution, Trade
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.shorting import BorrowingPoolInventory, ShortPosition
@@ -57,6 +56,96 @@ def _intent_to_side(intent: str) -> str:
     if intent in (OrderIntent.SELL_LONG.value, OrderIntent.SHORT_SELL.value):
         return OrderSide.SELL.value
     raise OrderValidationError(f"Unsupported order intent '{intent}'.")
+
+
+#: Raised when a unified SELL asks for more shares than the long position holds.
+#: Defined in ``app.core.exceptions`` so the API layer can map it without importing
+#: the matching engine; re-exported here because this is where it is decided.
+SellResolutionRequiredError = SellExceedsLongPositionError
+
+
+async def resolve_sell_intent(
+    session: AsyncSession,
+    *,
+    game: Game,
+    game_participant_id: uuid.UUID,
+    stock: Stock,
+    quantity: int,
+) -> tuple[str, str, int]:
+    """Decide whether a SELL is a long sale or a short sale, server-side.
+
+    Returns ``(intent, reason, long_available)``. The rule is the one the brief
+    specifies, evaluated against the authoritative position under a row lock so a
+    concurrent fill cannot make the decision stale:
+
+    * long shares available  -> ``SELL_LONG`` (reduce the long position);
+    * zero long shares       -> ``SHORT_SELL`` (open/extend a short position);
+    * partially long but the quantity exceeds the long position -> reject. The
+      excess is **never** silently converted into a short: closing a long and
+      opening a short are different transactions and the participant must be able
+      to tell them apart.
+    """
+    holding = (
+        await session.execute(
+            select(PlayerStockHolding)
+            .where(
+                PlayerStockHolding.game_participant_id == game_participant_id,
+                PlayerStockHolding.stock_id == stock.id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    long_available = int(holding.available_shares) if holding is not None else 0
+    long_total = (
+        int(holding.available_shares + holding.reserved_shares) if holding is not None else 0
+    )
+
+    if long_available <= 0 and long_total <= 0:
+        return (
+            OrderIntent.SHORT_SELL.value,
+            f"No {stock.symbol} long position, so this SELL opens a short position.",
+            long_available,
+        )
+
+    if quantity <= long_available:
+        return (
+            OrderIntent.SELL_LONG.value,
+            f"Selling {quantity} of {long_available} available {stock.symbol} long shares.",
+            long_available,
+        )
+
+    if not game.allow_simultaneous_long_short and long_total > 0:
+        raise SellExceedsLongPositionError(
+            (
+                f"You hold {long_total} {stock.symbol} share(s) and cannot sell {quantity}: "
+                "simultaneous long and short positions are disabled, and the excess over your "
+                "long position will not be converted into a short. Sell at most "
+                f"{long_available} now, then SELL again once the position is zero to short."
+            ),
+            details={
+                "symbol": stock.symbol,
+                "requested_quantity": int(quantity),
+                "long_available_quantity": int(long_available),
+                "long_total_quantity": int(long_total),
+                "resolved_intent": None,
+                "excess_would_be_short": False,
+            },
+        )
+    raise SellExceedsLongPositionError(
+        (
+            f"You can sell at most {long_available} {stock.symbol} share(s) from your long "
+            f"position (requested {quantity}); the excess will not be converted into a short "
+            "position. Sell the long first, then SELL again to open a short."
+        ),
+        details={
+            "symbol": stock.symbol,
+            "requested_quantity": int(quantity),
+            "long_available_quantity": int(long_available),
+            "long_total_quantity": int(long_total),
+            "resolved_intent": None,
+            "excess_would_be_short": False,
+        },
+    )
 
 
 def _validate_phase_allows_intent(game: Game, intent: str, *, is_forced_liquidation: bool = False) -> None:
@@ -95,6 +184,8 @@ def serialize_order(order: Order, symbol: str) -> OrderResponse:
         status=order.status,
         cancel_reason=order.cancel_reason,
         remark=getattr(order, "remark", None),
+        sell_resolution=getattr(order, "sell_resolution", None),
+        long_available_at_submit=getattr(order, "long_available_at_submit", None),
         is_forced_liquidation=order.is_forced_liquidation,
         expires_at=order.expires_at,
         created_at=order.created_at,
@@ -209,8 +300,19 @@ async def place_order(
     if not isinstance(req.quantity, int) or req.quantity <= 0:
         raise OrderValidationError("Order quantity must be a strictly positive integer.")
 
-    intent = req.intent.upper()
-    side = _intent_to_side(intent)
+    # ``intent`` may be absent: a unified SELL is resolved against the locked
+    # position further down (see ``resolve_sell_intent``), never on the client.
+    intent = (req.intent or "").strip().upper()
+    if not intent:
+        action = req.resolved_action()
+        if action == "BUY":
+            intent = OrderIntent.BUY_LONG.value
+        elif action != "SELL":
+            raise OrderValidationError(
+                "An order needs action='BUY' or action='SELL' (or an explicit intent)."
+            )
+    deferred_sell = req.is_sell_action
+    side = OrderSide.SELL.value if deferred_sell else _intent_to_side(intent)
     price_type = req.price_type.upper()
     if price_type not in (OrderPriceType.MARKET.value, OrderPriceType.LIMIT.value):
         raise OrderValidationError(f"Unsupported price_type '{req.price_type}'.")
@@ -231,7 +333,8 @@ async def place_order(
             req=req, idempotency_key=idempotency_key,
             is_forced_liquidation=is_forced_liquidation,
         )
-    _validate_phase_allows_intent(game, intent, is_forced_liquidation=is_forced_liquidation)
+    if not deferred_sell:
+        _validate_phase_allows_intent(game, intent, is_forced_liquidation=is_forced_liquidation)
 
     gp = (
         await session.execute(
@@ -343,6 +446,25 @@ async def place_order(
         )
     ).scalar_one()
 
+    # ---- Unified SELL -------------------------------------------------------
+    # Only now, with the submitter's position locked, is a SELL turned into a
+    # concrete intent. This is the authoritative decision: the frontend's copy of
+    # the position may be a second old, and it is never consulted.
+    sell_resolution: str | None = None
+    long_available_at_submit: int | None = None
+    if deferred_sell:
+        # ``Order`` is constructed below; resolve into locals and pass them in.
+        intent, sell_resolution, long_available_at_submit = await resolve_sell_intent(
+            session,
+            game=game,
+            game_participant_id=game_participant_id,
+            stock=stock,
+            quantity=req.quantity,
+        )
+        _validate_phase_allows_intent(
+            game, intent, is_forced_liquidation=is_forced_liquidation
+        )
+
     fee_rate = to_dec(game.transaction_fee_bps) / Decimal("10000")
     seq_num = stock.next_order_seq
     stock.next_order_seq += 1
@@ -366,6 +488,8 @@ async def place_order(
         status=OrderStatus.OPEN.value,
         is_forced_liquidation=is_forced_liquidation,
         expires_at=expires_at,
+        sell_resolution=sell_resolution,
+        long_available_at_submit=long_available_at_submit,
     )
     session.add(order)
     await session.flush()

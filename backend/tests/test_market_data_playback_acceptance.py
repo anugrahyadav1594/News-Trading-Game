@@ -249,7 +249,11 @@ async def test_dataset_mapping_playback_and_synthetic_independence(
     assert forming["high"] <= float(live_source.high_price)
     assert forming["low"] >= float(live_source.low_price)
 
-    # The four other equities must be independent synthetic OHLC series.
+    # Round 5: the four other equities have no workbook of their own, so there is
+    # no tape to replay for them. They hold their seeded opening price as a valid,
+    # flat, non-synthetic candle instead of walking a generated series. Distinct
+    # per-instrument paths now require distinct source data, which is the whole
+    # point of deterministic replay.
     other_series = {}
     for stock in others:
         snap = await market_snapshot_for(db_session, game=game, stock=stock,
@@ -259,13 +263,22 @@ async def test_dataset_mapping_playback_and_synthetic_independence(
         candle = snap["candle"]
         assert candle["low"] <= candle["open"] <= candle["high"]
         assert candle["low"] <= candle["close"] <= candle["high"]
-        assert candle["is_synthetic"] is True
-    closes = {symbol: snap["market_price"] for symbol, snap in other_series.items()}
-    assert len(set(closes.values())) == 4, "synthetic stocks must not move identically"
+        assert candle["is_synthetic"] is False
+    for symbol, snap in other_series.items():
+        candle = snap["candle"]
+        assert candle["open"] == candle["high"] == candle["low"] == candle["close"]
+        assert Decimal(str(candle["close"])) == Decimal(str(snap["market_price"]))
 
 
 async def test_ten_second_finalisation_matches_source_exactly(api_client, db_session, workbook):
-    """Walk a full candle formation second by second and assert the final values."""
+    """A forming candle is the source record itself -- no intraperiod animation.
+
+    Round 5 removed the interpolated intra-candle path (a seeded walk inside the
+    source row's [low, high] that only reached the real values on the 10th
+    second). An early reader now sees exactly the [open, high, low, close] the
+    workbook gives for that record, from the first second of its window, and the
+    candle does not change again before it finalises.
+    """
     _, game_id = await _admin_and_game(api_client, db_session, "clock")
     dataset, _ = await import_ohlc_file(db_session, workbook)
     await db_session.commit()
@@ -311,19 +324,23 @@ async def test_ten_second_finalisation_matches_source_exactly(api_client, db_ses
         assert candle["sequence_no"] == DEFAULT_HISTORICAL_RECORDS + target_index + 1
         assert candle["formation_elapsed_sec"] == within
         observed[within] = candle
-        # Provisional values may never escape the source range or move the open.
+        # Every second of the window already carries the workbook's record.
         assert candle["open"] == float(expected.open)
-        assert float(expected.low) - 1e-6 <= candle["low"] <= candle["high"] <= float(expected.high) + 1e-6
+        assert candle["high"] == float(expected.high)
+        assert candle["low"] == float(expected.low)
+        assert candle["close"] == float(expected.close)
+        assert candle["is_synthetic"] is False
         await db_session.commit()
 
     assert max(observed) == CANDLE_INTERVAL_SEC - 1
-    # 0s opens the candle, 2/4/6/8 are distinct provisional updates.
-    assert observed[0]["close"] == float(expected.open)
+    # No animation: the second-by-second pip is the same candle every time, and
+    # the tap reads the source close, not an interpolation from the open.
     pip_signatures = {
         within: (observed[within]["close"], observed[within]["high"], observed[within]["low"])
-        for within in (2, 4, 6, 8)
+        for within in range(CANDLE_INTERVAL_SEC)
     }
-    assert len(set(pip_signatures.values())) == 4
+    assert len(set(pip_signatures.values())) == 1
+    assert observed[0]["close"] == float(expected.close)
 
     # At the 10th second the clock has rolled over: candle 1 is finalized and
     # candle 2 opens. Its exact source OHLC must equal the workbook row.

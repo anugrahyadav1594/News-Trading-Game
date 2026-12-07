@@ -37,7 +37,8 @@ from typing import Any
 from sqlalchemy import func, select, text
 
 from app.api.v1.games import build_stocks_watchlist
-from app.core.config import get_settings
+from app.db.locks import acquire_stock_matching_lock
+from app.db.retry import is_deadlock
 from app.db.session import get_session_factory
 from app.models.enums import GameStatus, NewsApprovalStatus
 from app.models.game import Game
@@ -55,7 +56,6 @@ from app.modules.market_data.playback import (
     snapshot_payload,
 )
 from app.modules.pricing.service import (
-    apply_stochastic_market_tick,
     load_trade_aggregates,
     recompute_stock_market_metrics,
     sync_price_history,
@@ -384,12 +384,25 @@ class BackgroundEngineLoops:
                 await self._run_tick(factory, phases, mark)
             except asyncio.CancelledError:
                 break
-            except Exception:
-                logger.exception("Error in authoritative simulation tick")
-                # A failed tick must not kill leadership or the loop.
-                if self._leader_conn is None:
-                    timer.start()
-                await self._release_leadership()
+            except Exception as exc:  # noqa: BLE001 - the loop must survive anything
+                if is_deadlock(exc):
+                    # A deadlock with an order submission is expected under load and
+                    # is entirely recoverable: PostgreSQL rolled this tick's
+                    # transaction back, so no partial state exists. The candle
+                    # progression is a pure function of the authoritative clock, so
+                    # simply moving on to the next second reproduces exactly the
+                    # tape that would have been written -- there is nothing to
+                    # replay and leadership must not be given up over it.
+                    logger.warning(
+                        "Authoritative tick lost a deadlock race; skipping this "
+                        "second (the clock-derived tape makes it lossless)"
+                    )
+                else:
+                    logger.exception("Error in authoritative simulation tick")
+                    # A failed tick must not kill leadership or the loop.
+                    if self._leader_conn is None:
+                        timer.start()
+                    await self._release_leadership()
 
             work_ms = (time.monotonic() - tick_started) * 1000.0
             elapsed_ms = await timer.sleep_until_next()
@@ -455,6 +468,40 @@ class BackgroundEngineLoops:
             async with session.begin():
                 gid = game_row.id
                 t = time.monotonic()
+                # ---- LOCK ORDER (very first thing this transaction does) --------
+                # Every writer of this game's tape takes the same locks in the same
+                # order: the per-stock advisory lock (101) first, then
+                # ``market_reference_prices``, then candle/order/portfolio rows. An
+                # order holds the advisory lock while it takes the reference row
+                # ``FOR UPDATE``, so the tick must queue for the same advisory lock
+                # *before* it touches any row of that game -- otherwise the two
+                # sides wait on each other and PostgreSQL aborts one of them
+                # ("deadlock detected").
+                #
+                # Taking them all up front, blocks first and in symbol order, makes
+                # the cycle impossible: at the moment the tick holds every stock
+                # lock, no booking order for this game is in flight, so nothing can
+                # be holding a row the tick is about to write. The wait is bounded
+                # by one order's transaction. These are transaction-scoped locks, so
+                # they are released when the tick commits.
+                #
+                # Nothing is read before this point, so the session's first snapshot
+                # is taken after the locks are held and the tick cannot act on
+                # pre-lock data (the connection runs READ COMMITTED, which also
+                # re-snapshots for each later statement).
+                for stock_id in (
+                    await session.execute(
+                        select(Stock.id)
+                        .where(Stock.game_id == gid)
+                        .order_by(Stock.symbol)
+                    )
+                ).scalars().all():
+                    await acquire_stock_matching_lock(session, gid, stock_id)
+                t = mark("lock_stocks", t)
+
+                # The clock can advance the phase and touch game columns, so read it
+                # fresh now that no writer is in flight.
+                game = await session.get(Game, gid, populate_existing=True)
                 scenario_pending, legacy_pending = await _news_pending(session, game_row)
                 triggered = await tick_authoritative_game_clock(
                     session, gid, game_row=game_row,
@@ -469,9 +516,12 @@ class BackgroundEngineLoops:
 
                 if game.status in (GameStatus.MAIN_TRADING.value, GameStatus.SHORT_SETTLEMENT.value):
                     stocks = (
-                        await session.execute(select(Stock).where(Stock.game_id == gid))
+                        await session.execute(
+                            select(Stock)
+                            .where(Stock.game_id == gid)
+                            .order_by(Stock.symbol)
+                        )
                     ).scalars().all()
-                    t = mark("load_stocks", t)
 
                     # The price strip needs the instrument, its reference row, its
                     # borrow pool and its profile. Load them in one pass and hand
@@ -529,18 +579,21 @@ class BackgroundEngineLoops:
                         ref = refs.get(st.id)
                         if ref is None:
                             continue
-                        simulated = await apply_stochastic_market_tick(
+                        # ------------------------------------------------------------------
+                        # Historical replay is the ONLY thing that moves the reference
+                        # price. The legacy stochastic tick (hash-seeded random walk),
+                        # the news impulse decay and the synthetic continuation have all
+                        # been removed from this path: a participant must never see a
+                        # price that is not on the replayed dataset.
+                        #
+                        # The live price = reference * (1 + alpha * tanh(flow)), which is
+                        # computed inside ``playback_stock`` from actual executions only.
+                        # ------------------------------------------------------------------
+                        await recompute_stock_market_metrics(
                             session, game=game, stock=st, ref_row=ref, now=now,
-                            profile_row=strip_rows.get(st.id, (None, None, None, None))[3],
-                            defer_metrics=True,
-                            skip_internal_metrics=True,
+                            quote_anchor=None, sync_history=False,
+                            trade_aggregates=trade_aggregates,
                         )
-                        if not simulated:
-                            await recompute_stock_market_metrics(
-                                session, game=game, stock=st, ref_row=ref, now=now,
-                                quote_anchor=None, sync_history=False,
-                                trade_aggregates=trade_aggregates,
-                            )
                         if game.scenario_id is not None and game.trajectory_generated_at is not None:
                             fills = await process_scenario_open_orders(
                                 session, game=game, stock=st, now=now
@@ -561,16 +614,33 @@ class BackgroundEngineLoops:
                             now=now,
                             reference_row=ref,
                         )
+                        # Publish the two representations side by side. The reference
+                        # (historical record) stays in ``fundamental_ref_price``; the
+                        # live price with participant impact goes in its own columns, so
+                        # trading can never overwrite history.
+                        if candle_state.impact is not None:
+                            ref.fundamental_ref_price = candle_state.impact.reference_price
+                            ref.live_simulated_price = candle_state.impact.live_price
+                            ref.impact_net_quantity = candle_state.impact.net_executed_quantity
+                            ref.impact_buy_quantity = candle_state.impact.executed_buy_quantity
+                            ref.impact_sell_quantity = candle_state.impact.executed_sell_quantity
+                            ref.impact_alpha = candle_state.impact.impact_alpha
                         # The official mark and the executable quotes are anchored to
-                        # the candle on the chart, so valuation, order book and fills
-                        # agree with what the player sees.
-                        ref.official_mtm_price = candle_state.market_price
+                        # the LIVE simulated price, so valuation, order book and fills
+                        # agree with what the player sees while the chart candles
+                        # themselves remain the untouched historical record.
+                        ref.official_mtm_price = (
+                            candle_state.live_price
+                            if candle_state.live_price is not None
+                            else candle_state.market_price
+                        )
+                        quote_anchor_px = ref.official_mtm_price
                         if candle_state.last_traded_price is not None:
                             ref.last_traded_price = candle_state.last_traded_price
                         ref.has_trades = candle_state.has_trades
                         await recompute_stock_market_metrics(
                             session, game=game, stock=st, ref_row=ref,
-                            now=now, quote_anchor=candle_state.market_price,
+                            now=now, quote_anchor=quote_anchor_px,
                             sync_history=False, trade_aggregates=trade_aggregates,
                         )
                         if candle_state.completed:

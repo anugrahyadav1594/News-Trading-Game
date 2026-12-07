@@ -31,6 +31,8 @@ export function MarketLineChart({ height = 320 }: Props) {
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const ltpLineRef = useRef<IPriceLine | null>(null);
+  /** Live simulated price (reference + participant impact), drawn as an overlay. */
+  const liveLineRef = useRef<IPriceLine | null>(null);
   const loadedSymbolRef = useRef<string>("");
   const lastTimeRef = useRef<number | null>(null);
 
@@ -109,6 +111,7 @@ export function MarketLineChart({ height = 320 }: Props) {
       chartRef.current = null;
       candleSeriesRef.current = null;
       ltpLineRef.current = null;
+      liveLineRef.current = null;
       loadedSymbolRef.current = "";
       lastTimeRef.current = null;
     };
@@ -182,10 +185,49 @@ export function MarketLineChart({ height = 320 }: Props) {
         title: "LTP",
       });
     }
-  }, [sorted, selectedSymbol, candleWindow, stock?.last_traded_price, stock?.has_trades]);
+    // ------------------------------------------------------------------
+    // Live simulated price overlay.
+    //
+    // The candles above are the IMMUTABLE historical record. This line is the
+    // live price: the same reference plus whatever bounded impact the
+    // participants' own executed flow has added. Keeping them visually separate
+    // is the point -- a participant can see how far their own trading has pushed
+    // the tape away from the data.
+    // ------------------------------------------------------------------
+    const livePrice = toNum(stock?.live_price ?? stock?.market_price, 0);
+    if (livePrice <= 0) {
+      if (liveLineRef.current) {
+        series.removePriceLine(liveLineRef.current);
+        liveLineRef.current = null;
+      }
+    } else if (liveLineRef.current) {
+      liveLineRef.current.applyOptions({ price: livePrice });
+    } else {
+      liveLineRef.current = series.createPriceLine({
+        price: livePrice,
+        color: "#38BDF8",
+        lineWidth: 1,
+        lineStyle: 0,
+        axisLabelVisible: true,
+        title: "LIVE",
+      });
+    }
+  }, [
+    sorted,
+    selectedSymbol,
+    candleWindow,
+    stock?.last_traded_price,
+    stock?.has_trades,
+    stock?.live_price,
+    stock?.market_price,
+  ]);
 
   // ------------------------------------------------------------------ readouts
   const marketPrice = toNum(stock?.market_price ?? stock?.official_mtm_price, 0);
+  // Two numbers, never merged: what the dataset says, and what the tape says.
+  const referencePrice = toNum(stock?.reference_price ?? stock?.market_price, marketPrice);
+  const impactPct = toNum(stock?.impact?.impact_pct, 0);
+  const replayState = stock?.replay?.state ?? null;
   const candleOpen = toNum(stock?.candle_open ?? latest?.source_final_ohlc?.open, 0);
   const changePct = candleOpen > 0 ? ((marketPrice - candleOpen) / candleOpen) * 100 : 0;
   const poolRemaining = stock?.borrow_pool?.remaining_shares ?? 0;
@@ -215,12 +257,29 @@ export function MarketLineChart({ height = 320 }: Props) {
           </div>
           <div className="h-7 w-px bg-terminal-border" />
           <div className="font-mono">
-            <div className="text-[10px] text-terminal-muted uppercase">Market price</div>
+            <div className="text-[10px] text-terminal-muted uppercase">Live price</div>
             <div className="text-sm font-bold text-white">
               {formatPrice(marketPrice)}
               <span className={`ml-1 text-xs ${changePct > 0.01 ? "text-terminal-bid" : changePct < -0.01 ? "text-terminal-ask" : "text-slate-400"}`}>
                 {formatSignedPct(changePct)}
               </span>
+            </div>
+          </div>
+          <div className="font-mono">
+            <div className="text-[10px] text-terminal-muted uppercase">Historical ref</div>
+            <div className="text-sm font-bold text-slate-300">
+              {formatPrice(referencePrice)}
+              {Math.abs(impactPct) >= 0.0001 && (
+                <span
+                  className={`ml-1 text-[10px] ${
+                    impactPct > 0 ? "text-terminal-bid" : "text-terminal-ask"
+                  }`}
+                  title="Participant order-flow impact on top of the replayed reference price"
+                >
+                  {impactPct > 0 ? "+" : ""}
+                  {impactPct.toFixed(3)}% flow
+                </span>
+              )}
             </div>
           </div>
           <div className="font-mono">
@@ -257,6 +316,18 @@ export function MarketLineChart({ height = 320 }: Props) {
         <span className="inline-flex items-center gap-1"><i className="w-2 h-2 rounded-full bg-green-500" /> Bullish</span>
         <span className="inline-flex items-center gap-1"><i className="w-2 h-2 rounded-full bg-red-500" /> Bearish</span>
         <span>{historicalCount} historical candles · {liveCandles.length} live candles</span>
+        <span
+          className={
+            replayState === "EXHAUSTED" ? "text-amber-300" : "text-terminal-muted"
+          }
+          title={
+            replayState === "EXHAUSTED"
+              ? "The dataset has been fully replayed; the price holds at its final close"
+              : "Replaying the historical dataset sequentially"
+          }
+        >
+          {replayState === "EXHAUSTED" ? "DATASET COMPLETE" : "REPLAYING"}
+        </span>
         <span className="text-slate-300">
           {forming
             ? `FORMING ${formationSec}/${intervalSec}s · ${Math.round(inProgressPct)}%`

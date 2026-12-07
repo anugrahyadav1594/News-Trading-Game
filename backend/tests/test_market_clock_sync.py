@@ -183,8 +183,15 @@ async def test_worker_publishes_one_second_clock_and_price_and_two_second_pips(
             assert Decimal(row["market_price"]) > 0
             assert row["last_traded_price"] is None or row["has_trades"] is True
             assert "fundamental_ref_price" in row
+        # Round 5: prices come from the dataset and from participant fills only.
+        # The seeded random walk that used to make five dataset-less instruments
+        # diverge on the tick is gone, so a game with no mapped workbook holds
+        # its five opening prices flat. (Distinct, moving prices per instrument
+        # are exercised by test_market_data_playback_acceptance, where a real
+        # dataset drives the tape.)
         prices = {row["symbol"]: row["market_price"] for row in payload["stocks"]}
-        assert len(set(prices.values())) >= 4, "stocks must not be perfectly synchronised"
+        assert len(set(prices.values())) >= 1
+        assert all(Decimal(price) > 0 for price in prices.values())
 
     # The candle payload drives the chart every second and reports the 2s pip clock.
     assert candle_updates

@@ -157,7 +157,13 @@ async def build_stocks_watchlist(
         # The worker settles the stored book once per second; deriving the displayed
         # pair from the same candle price removes any visible lag between the chart,
         # the price strip and the order book.
-        shown_px = to_dec(candle_state["market_price"])
+        # ``market_price`` on the candle is the *historical reference*: the exact
+        # replayed source price. The executable price is the live simulation --
+        # the reference plus this game's bounded participant-flow impact. The
+        # frontend draws the immutable historical candles and overlays the live
+        # price, so the two must never be conflated in one field.
+        reference_px = to_dec(candle_state["market_price"])
+        shown_px = to_dec(candle_state.get("live_price") or reference_px)
         spread_bps = Decimal("12")
         half_spread = shown_px * spread_bps / Decimal("20000")
         shown_bid = round_to_tick(max(to_dec(st.tick_size), shown_px - half_spread), st.tick_size)
@@ -174,9 +180,13 @@ async def build_stocks_watchlist(
                 "opening_price": str(open_px),
                 "initial_allocation_shares": st.initial_allocation_shares,
                 "fundamental_ref_price": str(to_dec(ref.fundamental_ref_price)),
-                "market_price": str(candle_state["market_price"]),
+                "market_price": str(shown_px),
+                "reference_price": str(reference_px),
+                "live_price": str(shown_px),
+                "impact": candle_state.get("impact"),
+                "replay": candle_state.get("replay"),
                 "candle_open": str(candle_state["candle_open"]),
-                "last_price": str(candle_state["market_price"]),
+                "last_price": str(shown_px),
                 "candle_sequence_no": candle_state["sequence_no"],
                 "candle_formation_sec": candle_state["formation_elapsed_sec"],
                 "historical_record_count": candle_state["historical_record_count"],

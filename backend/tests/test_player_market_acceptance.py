@@ -10,7 +10,7 @@ from app.models.game import Game
 from app.models.market import MarketReferencePrice
 from app.models.stock import Stock
 from app.modules.auth.service import ensure_admin_user
-from app.modules.pricing.service import apply_stochastic_market_tick
+from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
 from app.modules.scenarios.exchange import process_scenario_open_orders
 from app.modules.tournament.schemas import CreateGameRequest
 from app.modules.tournament.service import create_game
@@ -150,8 +150,9 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
     )
     assert admin_order.status_code == 403
 
-    # Invoke the same deterministic server engine tick used by the worker. It moves
-    # reference prices and stored market history without fabricating a trade/LTP.
+    # The synthetic random-walk market tick is gone: replaying the dataset is now
+    # the only thing that moves the reference price, and it is deterministic. Two
+    # replays of the same clock instant must produce byte-identical prices.
     factory = get_session_factory()
     async with factory() as session:
         async with session.begin():
@@ -162,20 +163,22 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
                 MarketReferencePrice.game_id == game_id, MarketReferencePrice.stock_id == first_stock.id
             ).with_for_update())).scalar_one()
             opening_ltp = ref.last_traded_price
-            old_ref = ref.fundamental_ref_price
             now = (game_row.trading_started_at or datetime.now(timezone.utc)) + timedelta(seconds=10)
-            changed = await apply_stochastic_market_tick(
-                session, game=game_row, stock=first_stock, ref_row=ref, now=now
+            elapsed = market_elapsed_seconds(game_row, now)
+            first_read = await playback_stock(
+                session, game=game_row, stock=first_stock, elapsed_sec=elapsed,
+                now=now, reference_row=ref, persist=False,
             )
-            assert changed
+            second_read = await playback_stock(
+                session, game=game_row, stock=first_stock, elapsed_sec=elapsed,
+                now=now, reference_row=ref, persist=False,
+            )
+            assert first_read.market_price == second_read.market_price
+            assert first_read.market_price > 0
+            # Replay never fabricates a trade: the last traded price is untouched.
             assert ref.last_traded_price == opening_ltp
-            assert ref.fundamental_ref_price > 0
-            assert ref.fundamental_ref_price != old_ref
-            new_ref = ref.fundamental_ref_price
-            assert not await apply_stochastic_market_tick(
-                session, game=game_row, stock=first_stock, ref_row=ref, now=now + timedelta(seconds=1)
-            )
-            assert ref.fundamental_ref_price == new_ref
+            # With no participant executions the live price equals the reference.
+            assert first_read.live_price == first_read.market_price
 
     for window in ("1m", "5m"):
         recent = await api_client.get(

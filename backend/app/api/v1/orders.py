@@ -11,6 +11,8 @@ from app.api.deps import (
     get_idempotency_key,
 )
 from app.core.decimal_utils import to_dec
+from app.core.exceptions import ResourceNotFoundError, SellExceedsLongPositionError
+from app.db.retry import run_with_deadlock_retry
 from app.db.session import atomic_tx, get_db_session
 from app.models.enums import GameStatus
 from app.models.game import Game, GameParticipant
@@ -18,7 +20,7 @@ from app.models.ledger import CashLedgerEntry, ShareLedgerEntry
 from app.models.market import MarketReferencePrice
 from app.models.order import Order, OrderExecution
 from app.models.portfolio import PlayerStockHolding
-from app.models.shorting import ShortPosition
+from app.models.shorting import BorrowingPoolInventory, ShortPosition
 from app.models.stock import Stock
 from app.modules.accounting.service import compute_participant_valuation
 from app.modules.matching.schemas import (
@@ -36,6 +38,7 @@ from app.modules.matching.service import (
     cancel_order,
     modify_order_cancel_replace,
     place_order,
+    resolve_sell_intent,
     serialize_order,
 )
 from app.modules.realtime.hub import ws_hub
@@ -112,6 +115,132 @@ async def _notify_after_order_change(
         )
 
 
+@router.get("/positions/{symbol}/sell-preview")
+async def api_sell_preview(
+    game_id: uuid.UUID,
+    symbol: str,
+    quantity: int = Query(default=0, ge=0, le=1000000),
+    seat: GameParticipant = Depends(get_active_participant_seat),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Explain what a SELL of ``quantity`` shares would do, decided by the server.
+
+    This exists so the frontend never has to guess from its local copy of the
+    portfolio whether "SELL" means selling a long position or opening a short. The
+    preview and the execution use the same resolver; the execution is still the
+    authoritative decision and re-resolves under a row lock.
+
+    ``accepted`` is false (with a reason) when the quantity exceeds the long
+    position: the excess is never silently converted into a short sale.
+    """
+    game = (
+        await session.execute(select(Game).where(Game.id == game_id))
+    ).scalar_one_or_none()
+    if game is None:
+        raise ResourceNotFoundError("Game not found.")
+    stock = (
+        await session.execute(
+            select(Stock).where(
+                Stock.game_id == game_id, Stock.symbol == symbol.strip().upper()
+            )
+        )
+    ).scalar_one_or_none()
+    if stock is None:
+        raise ResourceNotFoundError(f"Stock '{symbol.upper()}' does not exist in this game.")
+
+    holding = (
+        await session.execute(
+            select(PlayerStockHolding).where(
+                PlayerStockHolding.game_participant_id == seat.id,
+                PlayerStockHolding.stock_id == stock.id,
+            )
+        )
+    ).scalar_one_or_none()
+    long_available = int(holding.available_shares) if holding is not None else 0
+    long_total = (
+        int(holding.available_shares + holding.reserved_shares) if holding is not None else 0
+    )
+    short_row = (
+        await session.execute(
+            select(ShortPosition).where(
+                ShortPosition.game_participant_id == seat.id,
+                ShortPosition.stock_id == stock.id,
+            )
+        )
+    ).scalar_one_or_none()
+    short_open = int(short_row.borrowed_shares) if short_row is not None else 0
+
+    requested = int(quantity)
+    accepted = True
+    resolved_intent: str | None = None
+    reason = ""
+    if requested > 0:
+        try:
+            resolved_intent, reason, long_available = await resolve_sell_intent(
+                session,
+                game=game,
+                game_participant_id=seat.id,
+                stock=stock,
+                quantity=requested,
+            )
+        except SellExceedsLongPositionError as exc:
+            accepted = False
+            resolved_intent = None
+            reason = exc.message
+            long_available = int(
+                (exc.details or {}).get("long_available_quantity", long_available)
+            )
+    else:
+        resolved_intent = "SELL_LONG" if long_available > 0 else "SHORT_SELL"
+        reason = (
+            f"Selling from {long_available} available {stock.symbol} long share(s)."
+            if long_available > 0
+            else f"No {stock.symbol} long position; SELL opens a short position."
+        )
+
+    side_effect = (
+        "SELL_POSITION"
+        if resolved_intent == "SELL_LONG"
+        else "SHORT_SELL"
+        if resolved_intent == "SHORT_SELL"
+        else None
+    )
+    return {
+        "symbol": stock.symbol,
+        "requested_quantity": requested,
+        "accepted": accepted,
+        "resolved_intent": resolved_intent,
+        "side_effect": side_effect,
+        # Publish exactly what the ticket must display, computed from the server's
+        # position rather than the browser's.
+        "long_available_quantity": int(long_available),
+        "long_total_quantity": int(long_total),
+        "short_open_quantity": int(short_open),
+        "label": (
+            "SELL POSITION"
+            if side_effect == "SELL_POSITION"
+            else "SHORT SELL"
+            if side_effect == "SHORT_SELL"
+            else "SELL"
+        ),
+        "minimum_quantity": 1,
+        "maximum_long_quantity": int(long_available),
+        "allow_simultaneous_long_short": bool(game.allow_simultaneous_long_short),
+        "reason": reason,
+        "short_limit_per_player": int(stock.short_limit_per_player),
+        "borrow_pool_available": int(
+            (
+                await session.execute(
+                    select(BorrowingPoolInventory.available_pool_shares).where(
+                        BorrowingPoolInventory.game_id == game_id,
+                        BorrowingPoolInventory.stock_id == stock.id,
+                    )
+                )
+            ).scalar_one()
+        ),
+    }
+
+
 @router.post("/orders", response_model=OrderResponse)
 async def api_place_order(
     game_id: uuid.UUID,
@@ -121,20 +250,34 @@ async def api_place_order(
     idem_key: str | None = Depends(get_idempotency_key),
     session: AsyncSession = Depends(get_db_session),
 ) -> OrderResponse:
+    # Read the seat id once, up front. A retry follows a rolled-back transaction,
+    # and that rollback expires every attribute loaded through this session -- so
+    # touching ``seat.id`` inside the retried block would trigger a lazy reload on
+    # an async session it cannot perform.
+    participant_id = seat.id
+
+    # A deadlock with the authoritative tick is transient and safe to replay:
+    # PostgreSQL has already rolled the aborted attempt back, and ``place_order``
+    # is idempotent on ``idem_key``. Nothing else is retried.
+    async def _submit():
+        async with atomic_tx(session):
+            return await place_order(
+                session,
+                game_id=game_id,
+                game_participant_id=participant_id,
+                req=req,
+                idempotency_key=idem_key,
+            )
+
+    order_resp, trades, affected = await run_with_deadlock_retry(
+        _submit, label=f"order submit {game_id}"
+    )
     async with atomic_tx(session):
-        order_resp, trades, affected = await place_order(
-            session,
-            game_id=game_id,
-            game_participant_id=seat.id,
-            req=req,
-            idempotency_key=idem_key,
-        )
-    async with atomic_tx(session):
-        affected_set = set(affected) | {seat.id}
+        affected_set = set(affected) | {participant_id}
         await _notify_after_order_change(
             session,
             game_id=game_id,
-            submitter_pid=seat.id,
+            submitter_pid=participant_id,
             symbol=order_resp.symbol,
             order_resp=order_resp,
             trades=trades,
@@ -234,15 +377,22 @@ async def api_square_off(
     position; the client cannot send a partial quantity. Duplicate submissions
     collapse onto one execution.
     """
-    async with atomic_tx(session):
-        result = await square_off_position(
-            session,
-            game_id=game_id,
-            participant_id=seat.id,
-            symbol=symbol,
-            note=req.note if req is not None else None,
-            expected_side=req.expected_side if req is not None else None,
-        )
+    async def _square_off():
+        async with atomic_tx(session):
+            return await square_off_position(
+                session,
+                game_id=game_id,
+                participant_id=seat.id,
+                symbol=symbol,
+                note=req.note if req is not None else None,
+                expected_side=req.expected_side if req is not None else None,
+            )
+
+    # Same transient deadlock class as a manual order (see the submit endpoint);
+    # the aborted attempt is already rolled back and the operation is idempotent.
+    result = await run_with_deadlock_retry(
+        _square_off, label=f"square off {game_id}"
+    )
     # Publish only after the financial changes are durable, exactly like a manual
     # order, so a client that reacts to the frame always reads committed state.
     async with atomic_tx(session):

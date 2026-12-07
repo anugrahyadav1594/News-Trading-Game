@@ -59,6 +59,12 @@ interface TerminalState {
   wsStatus: "DISCONNECTED" | "CONNECTING" | "LIVE";
   toasts: ToastNotice[];
   ticketDraft: TicketDraft;
+  /**
+   * True while a confirmation modal (SQUARE OFF) owns the keyboard. Global trading
+   * shortcuts stand down so a stray F1/F2 cannot fire behind a dialog.
+   */
+  squareOffDialogOpen: boolean;
+  setSquareOffDialogOpen: (open: boolean) => void;
 
   setActiveTab: (tab: PlayerTab) => void;
   resyncFromServer: () => Promise<void>;
@@ -280,6 +286,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     limitPrice: "1000.00",
     quantity: "10",
   },
+  squareOffDialogOpen: false,
+  setSquareOffDialogOpen: (open) => set({ squareOffDialogOpen: open }),
 
   setActiveTab: (tab) => set({ activeTab: tab }),
 

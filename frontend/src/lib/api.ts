@@ -10,13 +10,17 @@ import type {
   MarketDatasetListing,
   MarketDataSetSummary,
   MarketDataImportResult,
+  MarketImpact,
   MarketReconnectState,
+  OrderAction,
   OrderBookDepth,
   OrderIntent,
   OrderPriceType,
   OrderRecord,
   PortfolioValuation,
   ReleasedNewsItem,
+  ReplayPosition,
+  SellPreview,
   SquareOffPreview,
   SquareOffResult,
   StockMarketItem,
@@ -157,6 +161,22 @@ export function normalizeStock(
     exposure_profile: exposureOverride,
     last_traded_price: hasTrades && st.last_traded_price != null ? String(st.last_traded_price) : null,
     market_price: String(st.market_price ?? st.official_mtm_price ?? "1000.0000"),
+    // Two independent representations from the server: the immutable historical
+    // reference and the live price with participant impact on top of it.
+    reference_price:
+      st.reference_price != null
+        ? String(st.reference_price)
+        : st.fundamental_ref_price != null
+          ? String(st.fundamental_ref_price)
+          : undefined,
+    live_price:
+      st.live_price != null
+        ? String(st.live_price)
+        : st.market_price != null
+          ? String(st.market_price)
+          : undefined,
+    impact: (st.impact as MarketImpact | null | undefined) ?? null,
+    replay: (st.replay as ReplayPosition | null | undefined) ?? null,
     candle_open: st.candle_open != null ? String(st.candle_open) : undefined,
     candle_sequence_no: st.candle_sequence_no != null ? Number(st.candle_sequence_no) : undefined,
     candle_formation_sec: st.candle_formation_sec != null ? Number(st.candle_formation_sec) : undefined,
@@ -237,6 +257,9 @@ function normalizeOrder(o: Record<string, unknown>): OrderRecord {
     reject_reason: null,
     cancel_reason: o.cancel_reason ? String(o.cancel_reason) : null,
     remark: o.remark ? String(o.remark) : null,
+    sell_resolution: o.sell_resolution ? String(o.sell_resolution) : null,
+    long_available_at_submit:
+      o.long_available_at_submit == null ? null : Number(o.long_available_at_submit),
     is_forced_liquidation: Boolean(o.is_forced_liquidation ?? false),
     submitted_at: String(o.created_at ?? new Date().toISOString()),
     updated_at: String(o.updated_at ?? new Date().toISOString()),
@@ -533,7 +556,10 @@ export const exchangeApi = {
     gameId: string,
     payload: {
       symbol: string;
-      intent: OrderIntent;
+      /** Preferred: BUY or SELL. The server resolves SELL against the position. */
+      action?: OrderAction;
+      /** Internal/advanced: pin the intent (e.g. BUY_TO_COVER from a close flow). */
+      intent?: OrderIntent;
       price_type: OrderPriceType;
       quantity: number;
       limit_price?: string | null;
@@ -547,10 +573,42 @@ export const exchangeApi = {
       body: JSON.stringify(payload),
     });
     const ord = normalizeOrder(raw);
+    // Flattened: callers read res.status / res.intent / res.filled_quantity, and
+    // the raw response is kept under `order` for anything that wants it.
     return {
+      ...ord,
       order: ord,
       fills_count: ord.filled_quantity > 0 ? 1 : 0,
       fills: [],
+    };
+  },
+
+  /**
+   * What would a SELL of `quantity` shares do? Answered by the server, because
+   * deciding it from the browser's copy of the position would be a guess. An
+   * oversized quantity comes back `accepted: false` with the sellable amount --
+   * the excess is never converted into a short position.
+   */
+  previewSell: async (gameId: string, symbol: string, quantity: number): Promise<SellPreview> => {
+    const raw = await request<Record<string, unknown>>(
+      `/api/v1/games/${gameId}/positions/${encodeURIComponent(symbol)}/sell-preview?quantity=${Math.max(0, Math.trunc(quantity))}`,
+    );
+    return {
+      symbol: String(raw.symbol ?? symbol),
+      requested_quantity: Number(raw.requested_quantity ?? 0),
+      accepted: Boolean(raw.accepted),
+      resolved_intent: (raw.resolved_intent as OrderIntent) ?? null,
+      side_effect: (raw.side_effect as SellPreview["side_effect"]) ?? null,
+      long_available_quantity: Number(raw.long_available_quantity ?? 0),
+      long_total_quantity: Number(raw.long_total_quantity ?? 0),
+      short_open_quantity: Number(raw.short_open_quantity ?? 0),
+      label: (raw.label as SellPreview["label"]) ?? "SELL",
+      minimum_quantity: Number(raw.minimum_quantity ?? 1),
+      maximum_long_quantity: Number(raw.maximum_long_quantity ?? 0),
+      allow_simultaneous_long_short: Boolean(raw.allow_simultaneous_long_short),
+      reason: String(raw.reason ?? ""),
+      short_limit_per_player: Number(raw.short_limit_per_player ?? 0),
+      borrow_pool_available: Number(raw.borrow_pool_available ?? 0),
     };
   },
 

@@ -256,17 +256,35 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
         return serialize_order(existing, stock.symbol), [], set()
     if not isinstance(req.quantity, int) or req.quantity <= 0:
         raise OrderValidationError("Order quantity must be a positive whole number.")
-    intent, price_type = req.intent.upper(), req.price_type.upper()
-    if intent not in {v.value for v in OrderIntent} or price_type not in {v.value for v in OrderPriceType}:
-        raise OrderValidationError("Unsupported order intent or price type.")
-    side = OrderSide.BUY.value if intent in (OrderIntent.BUY_LONG.value, OrderIntent.BUY_TO_COVER.value) else OrderSide.SELL.value
+    # A unified SELL arrives without an intent; it is resolved against the locked
+    # position below, exactly as in the legacy CDA path.
+    intent = (req.intent or "").strip().upper()
+    deferred_sell = req.is_sell_action
+    if not intent and not deferred_sell:
+        action = req.resolved_action()
+        if action == "BUY":
+            intent = OrderIntent.BUY_LONG.value
+        else:
+            raise OrderValidationError("An order needs action='BUY' or action='SELL'.")
+    price_type = req.price_type.upper()
+    if price_type not in {v.value for v in OrderPriceType}:
+        raise OrderValidationError("Unsupported price type.")
+    if not deferred_sell and intent not in {v.value for v in OrderIntent}:
+        raise OrderValidationError("Unsupported order intent.")
+    side = (
+        OrderSide.SELL.value
+        if deferred_sell or intent in (OrderIntent.SELL_LONG.value, OrderIntent.SHORT_SELL.value)
+        else OrderSide.BUY.value
+    )
     tif = TimeInForce.IOC.value if price_type == OrderPriceType.MARKET.value else req.time_in_force.upper()
     if tif not in {v.value for v in TimeInForce}:
         raise OrderValidationError("Unsupported time-in-force.")
     game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
     if game is None: raise ResourceNotFoundError("Game not found.")
     if game.status == GameStatus.SHORT_SETTLEMENT.value:
-        if intent not in (OrderIntent.SELL_LONG.value, OrderIntent.BUY_TO_COVER.value):
+        if deferred_sell:
+            pass  # resolved below; the closing check runs once the intent is known
+        elif intent not in (OrderIntent.SELL_LONG.value, OrderIntent.BUY_TO_COVER.value):
             raise InvalidGamePhaseError("Settlement phase only permits closing positions.")
     elif game.status != GameStatus.MAIN_TRADING.value:
         raise InvalidGamePhaseError(f"Trading is not permitted in {game.status}.")
@@ -333,6 +351,26 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     session.add(order); await session.flush()
     pf, holding, short = await _accounts(session, game_participant_id, stock.id)
     pool = await _pool(session, game_id, stock.id)
+    if deferred_sell:
+        # Authoritative resolution against the locked position.
+        from app.modules.matching.service import resolve_sell_intent
+
+        resolved, reason, long_available = await resolve_sell_intent(
+            session,
+            game=game,
+            game_participant_id=game_participant_id,
+            stock=stock,
+            quantity=req.quantity,
+        )
+        if game.status == GameStatus.SHORT_SETTLEMENT.value and resolved not in (
+            OrderIntent.SELL_LONG.value,
+            OrderIntent.BUY_TO_COVER.value,
+        ):
+            raise InvalidGamePhaseError("Settlement phase only permits closing positions.")
+        intent = resolved
+        order.intent = resolved
+        order.sell_resolution = reason
+        order.long_available_at_submit = long_available
     await _reserve(session, order, game, stock, pf, holding, short, pool, limit or collar)
     notices: list[SimulatedTradeNotice] = []
     if triggered:

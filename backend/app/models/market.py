@@ -51,6 +51,21 @@ class MarketReferencePrice(Base):
     rolling_vwap: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
     realized_volatility_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("0.0000"))
     last_simulation_bucket: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # ------------------------------------------------------------------
+    # Participant-driven impact overlay (see modules/market_data/impact.py)
+    #
+    # ``fundamental_ref_price`` above is the historical reference replayed from
+    # the immutable dataset. The columns below are the live simulation on top of
+    # it: they are written once per tick from actual executions only, and they
+    # never feed back into the reference.
+    # ------------------------------------------------------------------
+    live_simulated_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    impact_net_quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False, default=Decimal("0"))
+    impact_buy_quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False, default=Decimal("0"))
+    impact_sell_quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False, default=Decimal("0"))
+    impact_alpha: Mapped[Decimal | None] = mapped_column(Numeric(8, 6), nullable=True)
+
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
 

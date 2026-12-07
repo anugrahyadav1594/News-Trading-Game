@@ -1,6 +1,5 @@
 import hashlib
 import math
-import random
 import uuid
 from typing import Any
 from datetime import datetime, timedelta, timezone
@@ -116,108 +115,18 @@ def calculate_event_stock_impacts(
     return results
 
 
-async def apply_stochastic_market_tick(
-    session: AsyncSession,
-    *,
-    game: Game,
-    stock: Stock,
-    ref_row: MarketReferencePrice,
-    now: datetime,
-    profile_row: CompanyProfile | None = None,
-    defer_metrics: bool = False,
-    skip_internal_metrics: bool = False,
-) -> bool:
-    """Apply one deterministic, stock-specific simulated reference-price tick.
+async def apply_stochastic_market_tick(*args, **kwargs) -> bool:  # pragma: no cover
+    """REMOVED: the synthetic random-walk market tick.
 
-    The hash-seeded five-second factor draw makes retries/replays deterministic;
-    a persisted bucket cursor prevents duplicate application after reconnect/restart.
-    This only moves the reference/official mark, never the last-traded price.
+    Kept only as a tombstone so any stale caller fails loudly instead of silently
+    reintroducing random prices. The historical replay is now the single source of
+    the reference price, and only executed participant flow moves the live price.
     """
-    bucket = _floor_bucket(now, 5)
-    # A market-data game publishes its tape from the workbook candles: the hidden
-    # reference trajectory must never move the mark or the quotes, otherwise a fill
-    # could print at a price that is not on the chart.
-    from app.modules.market_data.configure import instrument_uses_market_data
-
-    if not await instrument_uses_market_data(session, game.id, stock.id):
-        if ref_row.last_simulation_bucket is not None and ref_row.last_simulation_bucket >= bucket:
-            return False
-        if game.scenario_id is not None and game.trajectory_generated_at is not None:
-            previous = to_dec(ref_row.fundamental_ref_price)
-            elapsed = scenario_elapsed_seconds(game, now)
-            trajectory_price = await replay_reference_at(
-                session, game=game, stock=stock, elapsed_sec=elapsed
-            )
-            if trajectory_price is None:
-                return False
-            ref_row.fundamental_ref_price = trajectory_price
-            ref_row.official_mtm_price = trajectory_price
-            ref_row.last_simulation_bucket = bucket
-            if not defer_metrics and not skip_internal_metrics:
-                await recompute_stock_market_metrics(
-                    session, game=game, stock=stock, ref_row=ref_row, now=now
-                )
-            return trajectory_price != previous
-    profile = profile_row or (await session.execute(
-        select(CompanyProfile).where(CompanyProfile.stock_id == stock.id)
-    )).scalar_one_or_none()
-    if profile is None:
-        return False
-
-    market_seed = int.from_bytes(
-        hashlib.sha256(f"{game.id}:market:{int(bucket.timestamp())}".encode()).digest()[:8], "big"
+    raise RuntimeError(
+        "apply_stochastic_market_tick has been removed: the historical replay is the "
+        "authoritative price source and participant fills drive the live price overlay "
+        "(see app/modules/market_data/impact.py)."
     )
-    market_rng = random.Random(market_seed)
-    stock_seed = int.from_bytes(
-        hashlib.sha256(f"{game.id}:{stock.symbol}:{int(bucket.timestamp())}".encode()).digest()[:8], "big"
-    )
-    stock_rng = random.Random(stock_seed)
-    exposures = profile.factor_exposures or {}
-    factor_keys = (
-        "fii_inflows", "interest_rate_hike", "usd_inr_depreciation",
-        "geopolitical_supply_shock", "domestic_capex_policy", "retail_consumer_demand",
-        "global_it_spending", "crude_oil_spike", "auto_demand", "pharma_export_demand",
-    )
-    shared_factor_shocks = {
-        key: market_rng.gauss(0.0, 0.00010 * float(game.simulation_sentiment_scale))
-        for key in factor_keys
-    }
-    factor_impulse = sum(
-        float(exposures.get(key, 0.0)) * shock for key, shock in shared_factor_shocks.items()
-    )
-    market_sentiment = market_rng.gauss(0.0, 0.00018 * float(game.simulation_sentiment_scale))
-    volatility = max(0.005, float(profile.base_volatility))
-    idiosyncratic = stock_rng.gauss(
-        0.0, volatility * float(game.simulation_volatility_scale) * math.sqrt(5.0 / 3600.0)
-    )
-    current = max(float(ref_row.fundamental_ref_price), 0.05)
-    opening = max(float(stock.opening_price), 0.05)
-    mean_reversion = -0.000015 * math.log(current / opening)
-
-    # Small pressure from actual, recently executed peer trades only.
-    recent = (await session.execute(
-        select(Trade.aggressor_side, Trade.quantity).where(
-            Trade.game_id == game.id,
-            Trade.stock_id == stock.id,
-            Trade.executed_at >= now - timedelta(seconds=5),
-        )
-    )).all()
-    signed_volume = sum(int(qty) * (1 if side == "BUY" else -1) for side, qty in recent)
-    total_volume = sum(int(qty) for _, qty in recent)
-    trade_pressure = 0.00045 * signed_volume / total_volume if total_volume else 0.0
-
-    simulated_return = max(-0.0035, min(0.0035,
-        idiosyncratic + market_sentiment + factor_impulse + mean_reversion + trade_pressure
-    ))
-    ref_row.permanent_log_shift = Decimal(str(round(
-        max(-0.85, min(0.85, float(ref_row.permanent_log_shift) + math.log1p(simulated_return))), 6
-    )))
-    ref_row.last_simulation_bucket = bucket
-    if not defer_metrics and not skip_internal_metrics:
-        await recompute_stock_market_metrics(
-            session, game=game, stock=stock, ref_row=ref_row, now=now
-        )
-    return True
 
 
 async def sync_price_history(
@@ -294,133 +203,32 @@ async def apply_released_news_to_market(
     event: NewsEvent,
     now: datetime,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """
-    Apply a newly released NewsEvent to all 5 stocks' MarketReferencePrice rows:
-      - Accounts for multi-stage event chains (incremental surprise only)
-      - Accounts for event reversals / denials
-      - Applies overlapping-event saturation dampening
-      - Updates Official MTM & candle records
-    Returns (pre_release_ref_prices, post_release_ref_prices).
+    """REMOVED: news no longer moves prices.
+
+    A headline is context for the participant, never a price shock, a decay or a
+    reversal. The historical replay owns the reference price and participant fills
+    own the live overlay, so this returns the *current* prices unchanged and keeps
+    the release record (headline, timestamp, mappings) purely for the audit trail.
     """
     stocks = (
-        await session.execute(select(Stock).where(Stock.game_id == game.id).order_by(Stock.symbol))
-    ).scalars().all()
-    mappings = {
-        m.stock_id: m
-        for m in (
-            await session.execute(
-                select(EventImpactMapping).where(EventImpactMapping.news_event_id == event.id)
-            )
-        ).scalars().all()
-    }
-
-    pre_prices: dict[str, str] = {}
-    post_prices: dict[str, str] = {}
-    eta = float(game.overlap_dampening_eta)
-    perm_frac = float(event.permanent_fraction)
-
-    for st in stocks:
-        ref_row = (
-            await session.execute(
-                select(MarketReferencePrice)
-                .where(MarketReferencePrice.game_id == game.id, MarketReferencePrice.stock_id == st.id)
-                .with_for_update()
-            )
-        ).scalar_one()
-
-        cur_ref, active_trans, recent_abs = compute_current_ref_price(
-            opening_price=st.opening_price,
-            tick_size=st.tick_size,
-            permanent_log_shift=ref_row.permanent_log_shift,
-            transient_impulses=list(ref_row.transient_impulses or []),
-            now=now,
+        await session.execute(
+            select(Stock).where(Stock.game_id == game.id).order_by(Stock.symbol)
         )
-        pre_prices[st.symbol] = str(cur_ref)
-
-        mapping = mappings.get(st.id)
-        raw_r = float(mapping.raw_log_impulse) if mapping else 0.0
-
-        chain_priced = dict(ref_row.chain_priced_impulses or {})
-        event_applied = dict(ref_row.event_applied_impulses or {})
-
-        # 1. Event Reversal / Denial handling
-        if event.reverses_event_id is not None:
-            target_key = str(event.reverses_event_id)
-            prev_applied = float(event_applied.get(target_key, 0.0))
-            rev_ratio = float(event.reversal_ratio) if float(event.reversal_ratio) > 0 else 1.0
-            delta_r = -rev_ratio * prev_applied
-        # 2. Multi-stage chain incremental pricing
-        elif event.chain_id is not None:
-            chain_key = str(event.chain_id)
-            already_priced = float(chain_priced.get(chain_key, 0.0))
-            # If same sign and larger conviction, apply only unpriced delta; if conflicting/opposite, apply shift
-            if already_priced * raw_r > 0 and abs(raw_r) >= abs(already_priced):
-                delta_r = raw_r - already_priced
-                chain_priced[chain_key] = round(raw_r, 6)
-            else:
-                delta_r = raw_r
-                chain_priced[chain_key] = round(already_priced + raw_r, 6)
-        else:
-            delta_r = raw_r
-
-        # 3. Overlapping-event saturation dampener (skipped for explicit reversals so reversals restore cleanly)
-        if event.reverses_event_id is not None:
-            damped_x = delta_r
-        else:
-            damped_x = delta_r / (1.0 + eta * float(recent_abs))
-
-        perm_delta = damped_x * perm_frac
-        trans_delta = damped_x * (1.0 - perm_frac)
-
-        new_perm = float(ref_row.permanent_log_shift) + perm_delta
-        max_bound = float(MAX_CUMULATIVE_LOG_SHIFT)
-        new_perm = max(-max_bound, min(max_bound, new_perm))
-
-        if abs(damped_x) > 1e-6:
-            active_trans.append(
-                {
-                    "event_id": str(event.id),
-                    "released_at": now.isoformat(),
-                    "duration_sec": int(event.expected_duration_sec),
-                    "transient_log": round(trans_delta, 6),
-                    "applied_log": round(damped_x, 6),
-                }
-            )
-            event_applied[str(event.id)] = round(damped_x, 6)
-
-        ref_row.permanent_log_shift = Decimal(str(round(new_perm, 6)))
-        ref_row.transient_impulses = active_trans
-        ref_row.chain_priced_impulses = chain_priced
-        ref_row.event_applied_impulses = event_applied
-
-        if mapping is not None:
-            mapping.applied_log_impulse = Decimal(str(round(damped_x, 6)))
-            mapping.estimated_pct_delta = Decimal(str(round((math.exp(damped_x) - 1.0) * 100.0, 4)))
-
-        await recompute_stock_market_metrics(session, game=game, stock=st, ref_row=ref_row, now=now)
-        if mapping is not None and abs(damped_x) > 1e-6:
-            for interval_sec in (5, 60):
-                candle = (await session.execute(
-                    select(MarketPriceHistory).where(
-                        MarketPriceHistory.game_id == game.id,
-                        MarketPriceHistory.stock_id == st.id,
-                        MarketPriceHistory.interval_sec == interval_sec,
-                        MarketPriceHistory.bucket_start == _floor_bucket(now, interval_sec),
-                    ).with_for_update()
-                )).scalar_one_or_none()
-                if candle is not None:
-                    markers = list(candle.event_markers or [])
-                    if not any(marker.get("event_id") == str(event.id) for marker in markers):
-                        markers.append({
-                            "event_id": str(event.id), "time": int(candle.bucket_start.timestamp()),
-                            "headline": event.headline, "news_type": event.news_type,
-                            "symbol": st.symbol,
-                        })
-                    candle.event_markers = markers
-        post_prices[st.symbol] = str(ref_row.fundamental_ref_price)
-
-    await session.flush()
-    return pre_prices, post_prices
+    ).scalars().all()
+    prices = {
+        st.symbol: str(
+            (
+                await session.execute(
+                    select(MarketReferencePrice.fundamental_ref_price).where(
+                        MarketReferencePrice.game_id == game.id,
+                        MarketReferencePrice.stock_id == st.id,
+                    )
+                )
+            ).scalar_one()
+        )
+        for st in stocks
+    }
+    return dict(prices), dict(prices)
 
 
 async def load_trade_aggregates(
@@ -508,21 +316,19 @@ async def recompute_stock_market_metrics(
     """
     ts = now or datetime.now(timezone.utc)
 
-    if game.scenario_id is not None and game.trajectory_generated_at is not None:
-        elapsed = scenario_elapsed_seconds(game, ts)
-        scenario_px = await replay_reference_at(session, game=game, stock=stock, elapsed_sec=elapsed)
-        cur_ref = scenario_px if scenario_px is not None else to_dec(ref_row.fundamental_ref_price)
-        ref_row.transient_impulses = []
-    else:
-        cur_ref, active_trans, _ = compute_current_ref_price(
-            opening_price=stock.opening_price,
-            tick_size=stock.tick_size,
-            permanent_log_shift=ref_row.permanent_log_shift,
-            transient_impulses=list(ref_row.transient_impulses or []),
-            now=ts,
-        )
-        ref_row.transient_impulses = active_trans
-    ref_row.fundamental_ref_price = cur_ref
+    # ------------------------------------------------------------------
+    # The reference price only ever comes from replaying the historical data.
+    #
+    # The legacy branches that used to run here -- the permanent log-shift plus
+    # decaying news impulses, and the scenario trajectory replay -- are gone from
+    # the price path. News is context, not a shock; the dataset is the tape.
+    #
+    # ``fundamental_ref_price`` is therefore *not* written here. The replay
+    # engine owns it (see the market-data worker), and this function only derives
+    # book/valuation metrics from it.
+    # ------------------------------------------------------------------
+    ref_row.transient_impulses = []
+    cur_ref = to_dec(ref_row.fundamental_ref_price)
 
     if latest_trade_price is not None and latest_trade_qty > 0:
         px = to_dec(latest_trade_price)
