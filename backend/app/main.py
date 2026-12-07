@@ -79,7 +79,10 @@ async def lifespan(app: FastAPI):
     async with factory() as session:
         async with session.begin():
             await ensure_default_scenarios(session)
-            historical_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else Path(__file__).resolve().parents[2] / "data" / "market" / "historical"
+            # Scans data/market and data/market/historical, so a workbook dropped
+            # in either place is imported.
+            market_root = Path(__file__).resolve().parents[2] / "data" / "market"
+            historical_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else market_root
             try:
                 results = await import_market_data_directory(session, historical_dir)
                 for result in results:

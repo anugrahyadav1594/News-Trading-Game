@@ -292,3 +292,67 @@ def test_ohlc_validation_still_accepts_bearish_and_doji_rows():
 def test_ohlc_module_still_exports_the_helpers_it_promises():
     for name in ("formation_ohlc", "formation_volume", "synthetic_source_candle"):
         assert hasattr(ohlc_module, name)
+
+
+# ---------------------------------------------------------------------------
+# Dataset ingestion: real workbooks come in more than one header style.
+# ---------------------------------------------------------------------------
+
+
+def _write_workbook(path, headers):
+    import pandas as pd
+
+    rows = []
+    price = 1000.0
+    for index in range(1, 25):
+        opening = round(price, 2)
+        closing = round(price * (1.004 if index % 3 else 0.997), 2)
+        rows.append(
+            {
+                headers[0]: index,
+                headers[1]: opening,
+                headers[2]: round(max(opening, closing) * 1.002, 2),
+                headers[3]: round(min(opening, closing) * 0.998, 2),
+                headers[4]: closing,
+            }
+        )
+        price = closing
+    pd.DataFrame(rows).to_excel(path, index=False)
+    return path
+
+
+def test_ingestion_accepts_the_intraday_header_style(tmp_path):
+    """``Candle/Open/High/Low/Close`` is a real export, not a typo."""
+    from app.modules.market_data.ingestion import read_ohlc_file
+
+    path = _write_workbook(
+        tmp_path / "intraday.xlsx", ["Candle", "Open", "High", "Low", "Close"]
+    )
+    parsed = read_ohlc_file(path)
+    assert parsed.record_count == 24
+    assert not parsed.rejected
+    assert parsed.rows[0].source_date_value == "1"
+    assert parsed.rows[0].open_price == Decimal("1000.0")
+
+
+def test_ingestion_accepts_the_beta_header_style(tmp_path):
+    from app.modules.market_data.ingestion import read_ohlc_file
+
+    path = _write_workbook(
+        tmp_path / "beta.xlsx",
+        ["Date", "Open Price", "High Price", "Low Price", "Close Price"],
+    )
+    parsed = read_ohlc_file(path)
+    assert parsed.record_count == 24
+    assert not parsed.rejected
+
+
+def test_ingestion_still_refuses_a_workbook_with_no_price_columns(tmp_path):
+    import pandas as pd
+    from app.modules.market_data.ingestion import MarketDataFileError, read_ohlc_file
+
+    path = tmp_path / "wrong.xlsx"
+    pd.DataFrame([{"Candle": 1, "Something": 2}]).to_excel(path, index=False)
+    with pytest.raises(MarketDataFileError) as exc:
+        read_ohlc_file(path)
+    assert "required columns missing" in str(exc.value)

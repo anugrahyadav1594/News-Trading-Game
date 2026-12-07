@@ -322,3 +322,30 @@ Tests:
 cd backend  && pytest -q
 cd frontend && npx tsc --noEmit && npx vitest run
 ```
+
+---
+
+## 10. Addendum — the 540-row intraday workbook
+
+A second workbook (`data/market/MTT_540_Intraday_OHLC_Updated.xlsx`, 540 rows) was
+added to the repository. Two ingestion gaps had to be closed before it could drive a
+game, both of which would have silently ignored a legitimate export:
+
+1. **Header style.** The new file uses `Candle / Open / High / Low / Close`; the loader
+   required `Date / Open Price / High Price / Low Price / Close Price`. Ingestion now
+   resolves each field from an alias list (`COLUMN_ALIASES`) with case- and
+   whitespace-insensitive matching, and still raises the same "required columns
+   missing" error for a file that has none of them. Covered by three tests.
+2. **Directory.** Only `data/market/historical` was scanned, so a workbook placed in
+   `data/market` — where this one was put — was invisible. `source_workbooks()` now
+   scans both, de-duplicating by resolved path, and the boot scan and the admin
+   listing/import endpoints all use it.
+
+Verified live: the dataset imports with **540 accepted, 0 rejected**; a game mapped to
+it serves 61 candles that are an **exact prefix of the workbook**
+(`1000.00 / 1001.47 / 998.79 / 1000.00` first, `1070.04` last at the time of reading),
+all `is_synthetic = false`; a 150-share buy left the reference at `1070.04` and moved
+the live price to `1076.25` (**+0.58 %**), inside the strict 5 % cap. `pytest -q` →
+**125 passed**.
+
+This workbook has no volume column either, so the OHLC-only limitation in §8 stands.

@@ -33,14 +33,49 @@ from app.modules.market_data.ohlc import Ohlc, validate_series
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SUFFIXES = (".xlsx", ".xlsm", ".xls", ".csv")
-REQUIRED_COLUMNS = {
-    "date": "Date",
-    "open price": "Open Price",
-    "high price": "High Price",
-    "low price": "Low Price",
-    "close price": "Close Price",
+#: Canonical column per required field. The first alias is the label reported in
+#: diagnostics; the rest are accepted spellings found in real workbooks (the
+#: intraday export ships ``Candle/Open/High/Low/Close``, the beta workbook ships
+#: ``Date/Open Price/...``). Matching is case- and whitespace-insensitive.
+COLUMN_ALIASES = {
+    "date": (
+        "Date", "Candle", "Candle No", "Candle Number", "Sequence", "Seq",
+        "Record", "Record No", "Time", "Timestamp", "Index",
+    ),
+    "open price": ("Open Price", "Open", "Open Price (₹)", "Open Value"),
+    "high price": ("High Price", "High", "High Price (₹)", "High Value"),
+    "low price": ("Low Price", "Low", "Low Price (₹)", "Low Value"),
+    "close price": ("Close Price", "Close", "Close Price (₹)", "Close Value"),
 }
-DEFAULT_HISTORICAL_DIR = Path(__file__).resolve().parents[4] / "data" / "market" / "historical"
+
+REQUIRED_COLUMNS = {key: aliases[0] for key, aliases in COLUMN_ALIASES.items()}
+MARKET_ROOT = Path(__file__).resolve().parents[4] / "data" / "market"
+DEFAULT_HISTORICAL_DIR = MARKET_ROOT / "historical"
+
+
+def source_workbooks(root: Path | None = None) -> list[Path]:
+    """Every supported workbook in the market data directory.
+
+    Administrators drop files either in ``data/market`` itself or in
+    ``data/market/historical``; both are scanned so a workbook placed in the
+    obvious top-level folder is not silently ignored.
+    """
+    base = Path(root) if root is not None else (
+        Path(DEFAULT_HISTORICAL_DIR).parent if Path(DEFAULT_HISTORICAL_DIR).name == "historical"
+        else DEFAULT_HISTORICAL_DIR
+    )
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for folder in (base, base / "historical"):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES:
+                resolved = path.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(path)
+    return found
 
 
 @dataclass(frozen=True)
@@ -126,7 +161,16 @@ def read_ohlc_file(path: str | Path) -> ParsedFile:
         raise MarketDataFileError(f"{file_path.name}: no rows found")
 
     columns = {str(name).strip().casefold(): name for name in frame.columns}
-    missing = [label for key, label in REQUIRED_COLUMNS.items() if key not in columns]
+    # Resolve each required field to whichever accepted spelling the file uses.
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for field_key, aliases in COLUMN_ALIASES.items():
+        for alias in aliases:
+            if alias.strip().casefold() in columns:
+                resolved[field_key] = alias.strip().casefold()
+                break
+        else:
+            missing.append(REQUIRED_COLUMNS[field_key])
     if missing:
         raise MarketDataFileError(
             f"{file_path.name}: required columns missing: {', '.join(missing)}"
@@ -139,7 +183,10 @@ def read_ohlc_file(path: str | Path) -> ParsedFile:
     )
     blank_rows = 0
     for position, (_, row) in enumerate(frame.iterrows(), start=1):
-        values = {label: row[columns[key]] for key, label in REQUIRED_COLUMNS.items()}
+        values = {
+            label: row[columns[resolved[field_key]]]
+            for field_key, label in REQUIRED_COLUMNS.items()
+        }
         if all(_is_blank(value) for value in values.values()):
             blank_rows += 1
             continue
@@ -268,9 +315,7 @@ async def import_market_data_directory(
     root.mkdir(parents=True, exist_ok=True)
     imported: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    present = sorted(
-        path for path in root.iterdir() if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
-    )
+    present = source_workbooks(root)
     for path in present:
         try:
             dataset, created = await import_ohlc_file(session, path)

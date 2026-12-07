@@ -42,6 +42,7 @@ from app.modules.market_data.playback import (
     snapshot_payload,
 )
 from app.modules.market_data.ingestion import (
+    source_workbooks,
     DEFAULT_HISTORICAL_DIR,
     describe_dataset,
     import_market_data_directory,
@@ -202,10 +203,7 @@ async def api_admin_list_market_datasets(
     ).scalars().all()
     settings = get_settings()
     directory = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else DEFAULT_HISTORICAL_DIR
-    present = sorted(
-        p.name for p in Path(directory).glob("*")
-        if p.is_file() and p.suffix.lower() in {".xlsx", ".xlsm", ".xls", ".csv"}
-    ) if Path(directory).exists() else []
+    present = sorted(path.name for path in source_workbooks(directory))
     return {
         "directory": str(directory),
         "files_on_disk": present,
