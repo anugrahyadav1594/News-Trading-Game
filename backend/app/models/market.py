@@ -11,6 +11,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -180,3 +181,74 @@ class MarketCandle(Base):
     source_volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class ReplayAuditTick(Base):
+    """One row per instrument per authoritative replay tick.
+
+    This is the "why did the price move?" record. It stores the value the engine
+    *used* (dataset, source sequence, previous close, current open/close), the
+    value it *derived* (reference, live price, applied flow and impact) and the
+    identity of the writer (tick number, simulation worker). A discontinuity can
+    therefore be classified after the fact instead of argued about:
+
+    * ``SOURCE_GAP``      the imported OHLC itself is discontinuous (legitimate,
+                          recorded, never rejected);
+    * ``SEQUENCE_GAP``    a source row was skipped;
+    * ``SEQUENCE_REPEAT`` a source row was consumed twice;
+    * ``PRICE_MISMATCH``  the served price is not the stored source close;
+    * ``IMPACT_WITHOUT_FILL`` the live price moved with no executed flow.
+
+    Rows are append-only and are pruned by the worker (see ``REPLAY_AUDIT_RETENTION``),
+    so this is a bounded, queryable diagnostic ledger rather than a log line.
+    """
+
+    __tablename__ = "replay_audit_ticks"
+    __table_args__ = (
+        UniqueConstraint(
+            "game_id", "stock_id", "replay_tick", name="uq_replay_audit_game_stock_tick"
+        ),
+        Index("ix_replay_audit_game_stock", "game_id", "stock_id", "replay_tick"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    game_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("games.id", ondelete="CASCADE"), nullable=False
+    )
+    stock_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("stocks.id", ondelete="CASCADE"), nullable=False
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    dataset_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("market_data_sets.id", ondelete="SET NULL"), nullable=True
+    )
+
+    #: Market-clock tick (``floor(market_elapsed_sec / CANDLE_INTERVAL_SEC)``); the
+    #: replay position is a pure function of it, so this is also the tick identity.
+    replay_tick: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    simulation_worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    simulated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    source_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    previous_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    previous_close: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    current_open: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    current_high: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    current_low: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    current_close: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+
+    reference_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    live_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    net_executed_flow: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
+    impact_fraction: Mapped[Decimal | None] = mapped_column(Numeric(12, 8), nullable=True)
+    impact_alpha: Mapped[Decimal | None] = mapped_column(Numeric(8, 6), nullable=True)
+
+    #: Open-to-open discontinuity against the previous source row, in percent.
+    gap_pct: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    #: ``NONE`` | ``SOURCE_GAP`` | ``SEQUENCE_GAP`` ... (see the module docstring).
+    anomaly: Mapped[str] = mapped_column(String(32), nullable=False, default="NONE")
+    anomaly_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )

@@ -1,11 +1,23 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ColorType, CrosshairMode, type IChartApi, type IPriceLine, type ISeriesApi,
   type CandlestickData, type Time, type UTCTimestamp, createChart } from "lightweight-charts";
 import { candleRecordLabel, formatPrice, formatQty, formatSignedPct, toNum } from "@/lib/format";
 import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
+import {
+  DEFAULT_RIGHT_OFFSET_BARS,
+  DEFAULT_VISIBLE_BARS,
+  isAtLiveEdge,
+  liveRange,
+  rangeWidth,
+  reduceViewport,
+  sameRange,
+  viewportActionFor,
+  type LogicalRange,
+  type ViewportState,
+} from "@/lib/chartViewport";
 import type { CandleBar, CandleWindow } from "@/types/exchange";
 
 interface Props { height?: number }
@@ -35,6 +47,22 @@ export function MarketLineChart({ height = 320 }: Props) {
   const liveLineRef = useRef<IPriceLine | null>(null);
   const loadedSymbolRef = useRef<string>("");
   const lastTimeRef = useRef<number | null>(null);
+  /**
+   * Viewport ownership.
+   *
+   * `viewportRef` is the authoritative state (kept in a ref so range callbacks and
+   * effects always read the latest value without re-subscribing); `viewMode` is a
+   * mirror that only exists to re-render the LIVE/PAUSED badge and the RETURN TO
+   * LIVE control. `applyingRangeRef` marks the ranges *we* set, so our own
+   * programmatic moves are never mistaken for the participant panning.
+   */
+  const viewportRef = useRef<ViewportState>({ mode: "LIVE", pinnedRange: null });
+  const [viewMode, setViewMode] = useState<"LIVE" | "PAUSED">("LIVE");
+  const applyingRangeRef = useRef(false);
+  const applyTimerRef = useRef<number | null>(null);
+  const wasPausedRef = useRef(false);
+  /** How many bars are currently in the series (drives the live-edge index). */
+  const loadedLengthRef = useRef(0);
 
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
   const stocks = useStableStocks();
@@ -73,11 +101,25 @@ export function MarketLineChart({ height = 320 }: Props) {
       },
       grid: { vertLines: { color: "#151D2B" }, horzLines: { color: "#151D2B" } },
       crosshair: { mode: CrosshairMode.Normal },
+      // Vertical insets only. The price *axis* gutter is created by the time-scale
+      // `rightOffset` below: it reserves bars of empty space at the right edge so
+      // the newest candle, its price label and the LTP/LIVE lines never sit on top
+      // of each other.
       rightPriceScale: { borderColor: "#1C2536", scaleMargins: { top: 0.12, bottom: 0.12 } },
       timeScale: {
         borderColor: "#1C2536",
         timeVisible: false,
         secondsVisible: false,
+        // THE auto-scroll fix, at the library level: the chart no longer shifts
+        // itself when a bar is appended. Only our viewport state may move the
+        // visible range, and it refuses while the participant is inspecting
+        // history. (`scrollToRealTime()` is also gone from the data effect.)
+        shiftVisibleRangeOnNewBar: false,
+        rightOffset: DEFAULT_RIGHT_OFFSET_BARS,
+        // Keep the range the participant chose when the container resizes.
+        lockVisibleTimeRangeOnResize: true,
+        fixLeftEdge: false,
+        fixRightEdge: false,
         tickMarkFormatter: (time: Time) =>
           candleRecordLabel(typeof time === "number" ? time : 0),
       },
@@ -117,6 +159,109 @@ export function MarketLineChart({ height = 320 }: Props) {
     };
   }, [height]);
 
+  const viewportCtx = useCallback(
+    () => ({ dataLength: loadedLengthRef.current, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS }),
+    [],
+  );
+
+  /**
+   * Apply one viewport instruction to the chart.
+   *
+   * Everything that can move the picture goes through here, so "did we move the
+   * viewport by accident?" has exactly one answer to audit: the action came from
+   * `viewportActionFor`, which returns `NONE` while paused.
+   */
+  const applyViewport = useCallback(
+    (action: ReturnType<typeof viewportActionFor>, dataLength: number) => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      const timeScale = chart.timeScale();
+      // Mark our own mutations so the range subscription does not read them as a
+      // participant pan (which would flip LIVE -> PAUSED on every auto-follow).
+      const markProgrammatic = () => {
+        applyingRangeRef.current = true;
+        if (applyTimerRef.current !== null) window.clearTimeout(applyTimerRef.current);
+        // The library reports the new range asynchronously; clear the flag after
+        // the event loop turn in which it fires.
+        applyTimerRef.current = window.setTimeout(() => {
+          applyingRangeRef.current = false;
+          applyTimerRef.current = null;
+        }, 0);
+      };
+
+      if (action.kind === "SCROLL_TO_LIVE") {
+        markProgrammatic();
+        // Anchor the viewport on the newest data, keeping a right gutter so the
+        // last candle and its price label stay clear of the edge.
+        const range = liveRange(
+          { dataLength, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS },
+          Math.min(DEFAULT_VISIBLE_BARS, Math.max(12, dataLength)),
+        );
+        timeScale.setVisibleLogicalRange(range);
+        return;
+      }
+      if (action.kind === "APPLY_RANGE") {
+        markProgrammatic();
+        timeScale.setVisibleLogicalRange(action.range);
+        if (action.animate) {
+          // Ease into place. The library has no animated range setter, so the
+          // "smooth" feel comes from one short CSS-independent step: apply the
+          // target once and let the crosshair settle. Deliberately not a rAF loop
+          // (that would fight the participant's own drags).
+        }
+      }
+    },
+    [],
+  );
+
+  /** RETURN TO LIVE: re-enable following and slide back to the newest bar. */
+  const returnToLive = useCallback(() => {
+    const before = viewportRef.current;
+    viewportRef.current = reduceViewport(before, { type: "RETURN_TO_LIVE" }, viewportCtx());
+    setViewMode("LIVE");
+    wasPausedRef.current = false;
+    const width = rangeWidth(before.pinnedRange) || DEFAULT_VISIBLE_BARS;
+    applyViewport(
+      viewportActionFor(viewportRef.current, "RETURN_TO_LIVE", viewportCtx(), width),
+      loadedLengthRef.current,
+    );
+  }, [applyViewport, viewportCtx]);
+
+  /**
+   * Read the participant's viewport intent.
+   *
+   * This is the ONLY input that can switch the chart into historical inspection.
+   * It is registered once, on the chart instance, and it ignores the ranges we set
+   * ourselves — otherwise "return to live" would immediately look like a pan.
+   */
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return undefined;
+    const timeScale = chart.timeScale();
+    const onRange = (range: LogicalRange | null) => {
+      if (!range || applyingRangeRef.current) return;
+      const ctx = { dataLength: loadedLengthRef.current, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS };
+      const before = viewportRef.current;
+      const next = reduceViewport(before, { type: "RANGE_CHANGED", range }, ctx);
+      if (next === before) return;
+      viewportRef.current = next;
+      if (next.mode !== before.mode) {
+        setViewMode(next.mode);
+        if (next.mode === "PAUSED" && next.pinnedRange) {
+          wasPausedRef.current = true;
+        }
+      }
+    };
+    timeScale.subscribeVisibleLogicalRangeChange(onRange);
+    return () => {
+      timeScale.unsubscribeVisibleLogicalRangeChange(onRange);
+      if (applyTimerRef.current !== null) {
+        window.clearTimeout(applyTimerRef.current);
+        applyTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // ------------------------------------------------- incremental chart updates
   useEffect(() => {
     const series = candleSeriesRef.current;
@@ -141,9 +286,17 @@ export function MarketLineChart({ height = 320 }: Props) {
       series.setData(data);
       loadedSymbolRef.current = selectedSymbol;
       lastTimeRef.current = visible.length ? visible[visible.length - 1].time : null;
-      chartRef.current?.timeScale().fitContent();
+      loadedLengthRef.current = visible.length;
+      // A new series is a new look: discard any pinned history range from the
+      // previous instrument and follow the new one.
+      viewportRef.current = reduceViewport(viewportRef.current, { type: "SERIES_RESET" }, {
+        dataLength: visible.length,
+      });
+      setViewMode(viewportRef.current.mode);
+      applyViewport({ kind: "SCROLL_TO_LIVE" }, visible.length);
     } else if (visible.length) {
       const previousLast = lastTimeRef.current;
+      const previousLength = loadedLengthRef.current;
       // Only the forming candle (or the newly opened one) can change between
       // ticks, so a single `update` call is sufficient — no full redraw.
       const tail = visible.filter((point) => previousLast === null || point.time >= previousLast);
@@ -157,8 +310,35 @@ export function MarketLineChart({ height = 320 }: Props) {
         });
       }
       lastTimeRef.current = visible[visible.length - 1].time;
-      if (candleWindow === "candles" || candleWindow === "session") {
-        chartRef.current?.timeScale().scrollToRealTime();
+      loadedLengthRef.current = visible.length;
+
+      // ---- viewport, decided in one place -------------------------------
+      // New bars extend the series in the data model either way; whether the
+      // picture moves is the participant's decision, not the tick's.
+      const appendedBars = visible.length > previousLength;
+      const ctx = { dataLength: visible.length, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS };
+      if (appendedBars) {
+        // A bar was appended: follow it, unless the participant is inspecting
+        // history, in which case this is a no-op and the picture stays put.
+        applyViewport(
+          viewportActionFor(
+            viewportRef.current,
+            "DATA_APPENDED",
+            ctx,
+            rangeWidth(viewportRef.current.pinnedRange),
+          ),
+          visible.length,
+        );
+      } else if (viewportRef.current.mode === "LIVE") {
+        // Nothing new, still following: keep the edge in view if the window
+        // shrank or the chart was just created.
+        const current = chartRef.current?.timeScale().getVisibleLogicalRange();
+        if (current && !isAtLiveEdge(current as LogicalRange, ctx)) {
+          applyViewport(
+            viewportActionFor(viewportRef.current, "PINNED_DRIFT", ctx, rangeWidth(current as LogicalRange)),
+            visible.length,
+          );
+        }
       }
     }
 
@@ -181,6 +361,9 @@ export function MarketLineChart({ height = 320 }: Props) {
         color: "#FF6B00",
         lineWidth: 1,
         lineStyle: 2,
+        // A price line (rather than the series' own last-value label) so the LTP
+        // and LIVE overlays can coexist: the axis reserves `rightOffset` bars of
+        // gutter for the newest bar, which keeps these labels off the candles.
         axisLabelVisible: true,
         title: "LTP",
       });
@@ -295,11 +478,55 @@ export function MarketLineChart({ height = 320 }: Props) {
             <div className="text-xs text-slate-200">{formatQty(poolRemaining)} / {formatQty(poolTotal)} sh</div>
           </div>
         </div>
-        <div className="flex items-center gap-1 font-mono text-xs">
+        <div className="flex items-center gap-2 font-mono text-xs">
+          {/* Live-follow state and the way back to it. The badge answers "why is
+              the chart not moving?"; the button is the explicit re-entry the brief
+              requires (reaching the right edge by dragging does not resume). */}
+          <span
+            role="status"
+            aria-live="polite"
+            title={
+              viewMode === "LIVE"
+                ? "Following the newest candle"
+                : "Viewport held while you inspect history; new candles keep arriving"
+            }
+            className={`inline-flex items-center gap-1 px-1.5 py-1 rounded border text-[10px] font-bold uppercase tracking-wide ${
+              viewMode === "LIVE"
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+            }`}
+          >
+            <i
+              className={`w-1.5 h-1.5 rounded-full ${
+                viewMode === "LIVE" ? "bg-emerald-400" : "bg-amber-400"
+              }`}
+            />
+            {viewMode === "LIVE" ? "LIVE" : "PAUSED"}
+          </span>
+          {viewMode === "PAUSED" && (
+            <button
+              type="button"
+              onClick={returnToLive}
+              className="px-2 py-1 rounded border border-terminal-orange bg-terminal-orange/15 text-[10px] font-black uppercase tracking-wide text-terminal-orange hover:bg-terminal-orange/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange"
+            >
+              Return to live
+            </button>
+          )}
+          <span className="w-px h-5 bg-terminal-border" />
           {WINDOWS.map((window) => (
             <button
               key={window.id}
-              onClick={() => void setCandleWindow(window.id)}
+              onClick={() => {
+                // A different window is a different series on screen, so it
+                // starts following the live edge again.
+                viewportRef.current = reduceViewport(
+                  viewportRef.current,
+                  { type: "WINDOW_CHANGED" },
+                  viewportCtx(),
+                );
+                setViewMode("LIVE");
+                void setCandleWindow(window.id);
+              }}
               className={`px-2 py-1 rounded border transition ${
                 candleWindow === window.id
                   ? "bg-terminal-orange text-black font-bold border-terminal-orange"
@@ -316,6 +543,11 @@ export function MarketLineChart({ height = 320 }: Props) {
         <span className="inline-flex items-center gap-1"><i className="w-2 h-2 rounded-full bg-green-500" /> Bullish</span>
         <span className="inline-flex items-center gap-1"><i className="w-2 h-2 rounded-full bg-red-500" /> Bearish</span>
         <span>{historicalCount} historical candles · {liveCandles.length} live candles</span>
+        {viewMode === "PAUSED" && (
+          <span className="text-amber-300/90">
+            PAUSED — viewport held while you inspect history; candles are still arriving
+          </span>
+        )}
         <span
           className={
             replayState === "EXHAUSTED" ? "text-amber-300" : "text-terminal-muted"

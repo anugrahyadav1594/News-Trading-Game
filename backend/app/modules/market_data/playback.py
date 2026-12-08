@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -754,6 +755,10 @@ class PlaybackResult:
     impact: ImpactQuote | None = None
     #: Sequential replay position derived from the authoritative clock.
     replay: object | None = None
+    #: The source record this tick served, for the audit ledger / gap classifier.
+    source_sequence_no: int | None = None
+    previous_sequence_no: int | None = None
+    dataset_id: uuid.UUID | None = None
 
 
 def historical_candles_payload(ctx: InstrumentContext) -> list[dict[str, Any]]:
@@ -953,6 +958,8 @@ async def playback_stock(
         current["source_volume"] = 0
         market_price = close
         prior_close = close
+        # Past the end of the data there is no new source record to audit against.
+        previous_sequence_no = None
     else:
         # THE FORMING CANDLE IS THE SOURCE RECORD. Its OHLC is served exactly as
         # the dataset gives it from the first second of its ten-second window:
@@ -988,6 +995,7 @@ async def playback_stock(
         # is normally already in the pre-loaded window, so this costs no query.
         prev = await existing.resolve(effective_index - 1) if effective_index > 0 else None
         prior_close = to_dec(prev.close_price) if prev is not None else None
+        previous_sequence_no = prev.source_sequence_no if prev is not None else None
 
         # Market price = the price currently on the tape: the source record's own
         # close, which is identical while forming and once finalised.
@@ -1043,6 +1051,11 @@ async def playback_stock(
         live_price=live_quote.live_price,
         impact=live_quote,
         replay=position,
+        source_sequence_no=(
+            live_row.source_sequence_no if live_row is not None else source_seq
+        ),
+        previous_sequence_no=previous_sequence_no,
+        dataset_id=ctx.mapping.dataset_id if ctx.mapping is not None else None,
     )
 
 

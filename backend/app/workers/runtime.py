@@ -48,6 +48,9 @@ from app.models.scenario import ScenarioNewsSchedule
 from app.models.shorting import BorrowingPoolInventory
 from app.models.stock import CompanyProfile, Stock
 from app.modules.matching.service import get_order_book_depth
+from app.core.decimal_utils import to_dec
+from app.modules.market_data.audit import TickAudit, prune, record_tick
+from app.modules.market_data.diagnostics import ReplayObservation, classify
 from app.modules.market_data.playback import (
     CANDLE_INTERVAL_SEC,
     CANDLE_UPDATE_SEC,
@@ -614,6 +617,16 @@ class BackgroundEngineLoops:
                             now=now,
                             reference_row=ref,
                         )
+                        # --- replay diagnostics (P7) -------------------------------
+                        # One append-only row per instrument per tick: the source
+                        # record served, the reference/live price, the executed flow
+                        # that moved it, the tick and the worker. The classifier is
+                        # pure, so "the price jumped" can be answered with data
+                        # instead of speculation. Never allowed to break the tape.
+                        await self._audit_tick(
+                            session, game=game, stock=st, ref=ref,
+                            state=candle_state, market_sec=market_sec, now=now,
+                        )
                         # Publish the two representations side by side. The reference
                         # (historical record) stays in ``fundamental_ref_price``; the
                         # live price with participant impact goes in its own columns, so
@@ -691,6 +704,77 @@ class BackgroundEngineLoops:
         await self._broadcast(gid, game, clock, now, market_sec_now, market_snapshot,
                               candle_updates, completed_candles, scenario_fills,
                               triggered, margin_events, phases, mark)
+
+    async def _audit_tick(self, session, *, game, stock, ref, state, market_sec, now) -> None:
+        """Classify and persist this tick's replay diagnostics."""
+        try:
+            observation = ReplayObservation(
+                source_sequence=getattr(state, "source_sequence_no", None),
+                previous_sequence=getattr(state, "previous_sequence_no", None),
+                previous_close=getattr(state, "prior_close", None),
+                current_open=(
+                    to_dec(state.current.get("open")) if state.current else None
+                ),
+                current_close=(
+                    to_dec(state.current.get("close")) if state.current else None
+                ),
+                served_price=state.market_price,
+                reference_price=(
+                    state.impact.reference_price if state.impact is not None else None
+                ),
+                live_price=state.live_price,
+                net_executed_flow=(
+                    state.impact.net_executed_quantity if state.impact is not None else None
+                ),
+            )
+            verdict = classify(observation)
+            replay_tick = int(market_sec // CANDLE_INTERVAL_SEC)
+            await record_tick(
+                session,
+                TickAudit(
+                    game_id=game.id,
+                    stock_id=stock.id,
+                    symbol=stock.symbol,
+                    dataset_id=getattr(state, "dataset_id", None),
+                    replay_tick=replay_tick,
+                    simulated_at=now,
+                    source_sequence=observation.source_sequence,
+                    previous_sequence=observation.previous_sequence,
+                    previous_close=observation.previous_close,
+                    current_open=observation.current_open,
+                    current_high=(
+                        to_dec(state.current.get("high")) if state.current else None
+                    ),
+                    current_low=(
+                        to_dec(state.current.get("low")) if state.current else None
+                    ),
+                    current_close=observation.current_close,
+                    reference_price=observation.reference_price,
+                    live_price=observation.live_price,
+                    net_executed_flow=observation.net_executed_flow,
+                    impact_fraction=(
+                        state.impact.impact_fraction if state.impact is not None else None
+                    ),
+                    impact_alpha=(
+                        state.impact.impact_alpha if state.impact is not None else None
+                    ),
+                    gap_pct=verdict.gap_pct,
+                    anomaly=verdict.anomaly,
+                    anomaly_detail=verdict.detail,
+                ),
+            )
+            if verdict.is_engine_defect:
+                # Loud, structured, rate-limited by tick uniqueness: this is a bug.
+                logger.error(
+                    "replay anomaly %s game=%s symbol=%s tick=%s detail=%s",
+                    verdict.anomaly, game.id, stock.symbol, replay_tick, verdict.detail,
+                )
+            if replay_tick % 60 == 0:
+                await prune(session, game_id=game.id, stock_id=stock.id)
+        except Exception:  # noqa: BLE001 - diagnostics must never stop the tape
+            logger.exception(
+                "replay diagnostics failed game=%s symbol=%s", game.id, stock.symbol
+            )
 
     # -- one conflated broadcast per tick --------------------------------
     async def _broadcast(self, gid, game, clock, now, market_sec_now, market_snapshot,

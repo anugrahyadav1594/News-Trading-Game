@@ -9,6 +9,7 @@ from sqlalchemy import asc, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_admin
+from app.modules.market_data.audit import TickAudit, recent_ticks, summarise
 from app.api.v1.games import _serialize_game_summary, build_stocks_watchlist
 from app.core.config import get_settings
 from app.core.decimal_utils import to_dec
@@ -289,6 +290,69 @@ async def api_admin_clear_market_dataset(
             before_state=before, after_state=result, reason=req.reason,
         )
         return result
+
+
+@router.get("/games/{game_id}/market-data/diagnostics")
+async def api_admin_market_diagnostics(
+    game_id: uuid.UUID,
+    symbol: str | None = None,
+    limit: int = 200,
+    anomalies_only: bool = False,
+    admin: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Explain every recent price on the tape, one row per instrument per tick.
+
+    Answers "was that the data or the engine?" without asking anyone to read logs:
+    each row carries the dataset, source sequence, previous close, current OHLC,
+    reference price, live price, the executed flow that moved it, the impact
+    fraction and the replay tick + worker that wrote it. ``summary.engine_defects``
+    is the number that must be zero; ``summary.source_gaps`` are gaps that are
+    already in the imported file and are informational only.
+    """
+    game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one_or_none()
+    if game is None:
+        raise ResourceNotFoundError("Game not found.")
+
+    stock_id = None
+    if symbol:
+        stock = (
+            await session.execute(
+                select(Stock).where(Stock.symbol == symbol.upper())
+            )
+        ).scalar_one_or_none()
+        if stock is None:
+            raise ResourceNotFoundError(f"Unknown symbol {symbol}.")
+        stock_id = stock.id
+
+    rows = await recent_ticks(
+        session, game_id=game_id, stock_id=stock_id,
+        limit=limit, only_anomalies=anomalies_only,
+    )
+    return {
+        "game_id": str(game_id),
+        "symbol": symbol.upper() if symbol else None,
+        "summary": summarise(rows),
+        "ticks": [
+            {
+                **TickAudit(
+                    game_id=r.game_id, stock_id=r.stock_id, symbol=r.symbol,
+                    dataset_id=r.dataset_id, replay_tick=r.replay_tick,
+                    simulated_at=r.simulated_at, source_sequence=r.source_sequence,
+                    previous_sequence=r.previous_sequence, previous_close=r.previous_close,
+                    current_open=r.current_open, current_high=r.current_high,
+                    current_low=r.current_low, current_close=r.current_close,
+                    reference_price=r.reference_price, live_price=r.live_price,
+                    net_executed_flow=r.net_executed_flow,
+                    impact_fraction=r.impact_fraction, impact_alpha=r.impact_alpha,
+                    gap_pct=r.gap_pct, anomaly=r.anomaly,
+                    anomaly_detail=r.anomaly_detail,
+                ).as_payload(),
+                "simulation_worker_id": r.simulation_worker_id,
+            }
+            for r in rows
+        ],
+    }
 
 
 @router.get("/scenarios")
