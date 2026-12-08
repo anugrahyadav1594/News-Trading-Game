@@ -166,7 +166,8 @@ def create_app() -> FastAPI:
             correlation_id_ctx.reset(token)
 
     @app.exception_handler(ExchangeError)
-    async def handle_exchange_error(_request: Request, exc: ExchangeError) -> JSONResponse:
+    async def handle_exchange_error(request: Request, exc: ExchangeError) -> JSONResponse:
+        cid = correlation_id_ctx.get()
         return JSONResponse(
             status_code=exc.status_code,
             content={
@@ -174,8 +175,48 @@ def create_app() -> FastAPI:
                     "code": exc.code,
                     "message": exc.message,
                     "details": exc.details,
+                    "correlation_id": cid,
                 }
             },
+            headers={"X-Correlation-ID": cid},
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        """Never let a bare 500 reach a participant, and never leak internals.
+
+        An unexpected exception used to surface as Starlette's plain
+        ``Internal Server Error`` with no code and no way to tie the participant's
+        report to a log line. A participant attempting a square-off during a live
+        tournament got a blank failure they could not describe to anyone.
+
+        The full traceback is logged server-side against the correlation id the
+        client receives, so support can find the exact request. The response body
+        carries only a stable code, a safe sentence, and that id -- never a stack
+        trace, SQL text, parameter values or table names.
+        """
+        cid = correlation_id_ctx.get()
+        logger.exception(
+            "Unhandled exception path=%s method=%s correlation_id=%s",
+            request.url.path,
+            request.method,
+            cid,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": (
+                        "The exchange could not complete this request. Nothing was "
+                        "changed. Please retry, and quote the reference below if it "
+                        "happens again."
+                    ),
+                    "details": {"correlation_id": cid},
+                    "correlation_id": cid,
+                }
+            },
+            headers={"X-Correlation-ID": cid},
         )
 
     @app.get("/")

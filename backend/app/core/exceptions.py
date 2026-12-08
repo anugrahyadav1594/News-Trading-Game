@@ -88,6 +88,25 @@ class SellExceedsLongPositionError(ExchangeError):
     code = "SELL_EXCEEDS_LONG_POSITION"
 
 
+class PositionSharesReservedError(ExchangeError):
+    """A square-off cannot proceed because resting orders hold the shares.
+
+    A close is an obligation to deliver the whole position, so the matching engine
+    correctly refuses when part of it is reserved by the participant's own resting
+    orders. The old behaviour surfaced that as a generic "insufficient shares",
+    which reads as a data bug and sends the participant hunting for a position
+    that is plainly visible in their blotter.
+
+    This is deliberately an *error*, not an automatic cancel: silently deleting a
+    participant's live order to make a close succeed would trade their instruction
+    away without consent. ``details`` names the reserved quantity and the blocking
+    orders so the UI can tell them exactly what to cancel.
+    """
+
+    status_code = 409
+    code = "POSITION_SHARES_RESERVED"
+
+
 class RateLimitExceededError(ExchangeError):
     status_code = 429
     code = "RATE_LIMIT_EXCEEDED"

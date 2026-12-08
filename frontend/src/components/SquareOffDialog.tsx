@@ -60,8 +60,23 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, submitting]);
 
+  /**
+   * Which book is actually being closed.
+   *
+   * ``target.side`` comes from the position row, never from a default: a stock can
+   * carry a long AND a short at the same time, and choosing the wrong one would
+   * close a real position the participant never pointed at. The preview is the
+   * authority -- it is computed server-side from the locked rows -- so once it
+   * disagrees with the row we opened the dialog from, we surface that instead of
+   * sending a request.
+   */
+  const previewSide = preview?.side ?? null;
+  const sideMismatch =
+    previewSide != null && previewSide !== target.side;
+
   useEffect(() => {
     let cancelled = false;
+    setPreviewError(null);
     void exchangeApi
       .previewSquareOff(gameId, target.symbol, {
         positionSide: target.side,
@@ -84,11 +99,15 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
   const unrealized = preview ? toNum(preview.unrealized_pnl) : null;
 
   const confirm = async () => {
-    if (submitting) return;
+    if (submitting || sideMismatch) return;
     setSubmitting(true);
     try {
+      // Name the book three ways when we can: the derived id (the server's own
+      // identity for it), the side as stated by the position record, and the side
+      // the preview confirmed. The backend still validates all three, so a stale
+      // row can never close the wrong book -- it is refused, not guessed.
       const result = await exchangeApi.squareOff(gameId, target.symbol, {
-        positionSide: target.side,
+        positionSide: (previewSide ?? target.side) as "LONG" | "SHORT",
         positionId: target.positionId ?? undefined,
         expectedSide: target.side,
       });
@@ -202,6 +221,13 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
                 : " The system buys the borrowed shares back at the executable ask and returns them to the borrowing pool."}
             </span>
           </div>
+          {sideMismatch && (
+            <div className="text-[10px] text-rose-300" role="alert">
+              The exchange now reports this as a {previewSide} position, but this dialog
+              was opened from your {target.side} row. Close and reopen it so the correct
+              position is selected — nothing has been sent.
+            </div>
+          )}
           {previewError && (
             <div className="text-[10px] text-amber-300">
               Live preview unavailable ({previewError}). You can still confirm the square off.
@@ -221,7 +247,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
           <button
             type="button"
             onClick={() => void confirm()}
-            disabled={submitting || target.quantity <= 0}
+            disabled={submitting || sideMismatch || target.quantity <= 0}
             className={`flex-1 py-2 rounded font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 disabled:opacity-50 ${
               isLong
                 ? "bg-rose-500 hover:bg-rose-400 text-white"

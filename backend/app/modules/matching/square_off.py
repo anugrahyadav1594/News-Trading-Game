@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.decimal_utils import ZERO, to_dec
 from app.core.exceptions import (
     OrderValidationError,
+    PositionSharesReservedError,
     ResourceNotFoundError,
 )
 from app.db.locks import acquire_stock_matching_lock
@@ -447,6 +448,72 @@ async def square_off_position(
     if quantity <= 0:  # defensive: resolve_position_side already checked
         raise OrderValidationError(f"No open {symbol_norm} {label} position to square off.")
 
+    # ------------------------------------------------------------------
+    # Some of this position may be held by the participant's OWN resting orders.
+    #
+    # A close must deliver the whole quantity, so the engine will refuse a SELL of
+    # `quantity` when only `available_shares` are free. That refusal used to arrive
+    # as a bare INSUFFICIENT_SHARES, which reads like a data defect: the position is
+    # plainly visible in the blotter, yet the exchange says the participant does not
+    # have it. Diagnose it here, while the position is locked, and name the orders
+    # that are blocking the close. The orders are NOT cancelled -- see
+    # ``PositionSharesReservedError``.
+    # ------------------------------------------------------------------
+    if label == "LONG":
+        reserved_for_close = (
+            int(holding.reserved_shares) if holding is not None else 0
+        )
+        free_for_close = (
+            int(holding.available_shares) if holding is not None else 0
+        )
+    else:
+        # Buying to cover needs no inventory; it needs cash, which the engine checks.
+        reserved_for_close = 0
+        free_for_close = quantity
+
+    if reserved_for_close > 0 and free_for_close < quantity:
+        blocking = (
+            await session.execute(
+                select(Order)
+                .where(
+                    Order.game_participant_id == participant_id,
+                    Order.stock_id == stock.id,
+                    Order.status.in_(
+                        [OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value]
+                    ),
+                )
+                .order_by(Order.sequence_num)
+            )
+        ).scalars().all()
+        raise PositionSharesReservedError(
+            f"{reserved_for_close} of the {quantity} share {label} position in "
+            f"{symbol_norm} are reserved by your own open order(s). Cancel "
+            f"{reserved_for_close} share(s) of resting {label.lower()} orders, then "
+            "square off again.",
+            details={
+                "symbol": symbol_norm,
+                "position_id": position_id_value,
+                "position_side": label,
+                "position_quantity": quantity,
+                "available_quantity": free_for_close,
+                "reserved_quantity": reserved_for_close,
+                "blocking_orders": [
+                    {
+                        "order_id": str(o.id),
+                        "sequence_num": o.sequence_num,
+                        "side": o.side,
+                        "intent": o.intent,
+                        "status": o.status,
+                        "quantity": o.quantity,
+                        "remaining_quantity": o.remaining_quantity,
+                        "limit_price": str(o.limit_price) if o.limit_price is not None else None,
+                    }
+                    for o in blocking
+                ],
+                "remediation": "CANCEL_RESTING_ORDERS",
+            },
+        )
+
     client_oid = square_off_client_order_id(
         game_id=game_id,
         participant_id=participant_id,
@@ -467,6 +534,13 @@ async def square_off_position(
     ).scalar_one_or_none()
     if prior is not None:
         realized = await _realized_pnl_for_order(session, order_id=prior.id, participant_id=participant_id)
+        # ``net_position_quantity`` is "how much of the closed book is still open".
+        # The old code referenced ``net_qty`` (long - short), which Phase D deleted
+        # along with the netting it came from -- every replay raised NameError and
+        # became an HTTP 500. It must never be resurrected as a net: the two books
+        # are independent, so the only honest value is the quantity still open on
+        # the side being closed, measured from the locked rows we already hold.
+        closed_side_remaining = long_qty if label == "LONG" else short_qty
         return SquareOffResult(
             symbol=symbol_norm,
             side=label,
@@ -478,9 +552,20 @@ async def square_off_position(
             remaining_quantity=prior.remaining_quantity,
             average_price=to_dec(prior.avg_fill_price) if prior.avg_fill_price is not None else None,
             realized_pnl=realized,
-            net_position_quantity=net_qty,
+            net_position_quantity=closed_side_remaining,
+            position_id=prior.position_id or position_id_value,
+            position_side=label,
+            long_position_quantity_after=long_qty,
+            short_position_quantity_after=short_qty,
             idempotent_replay=True,
-            warnings=[],
+            warnings=(
+                [
+                    f"{prior.remaining_quantity} of {prior.quantity} shares were not executed "
+                    "by the original close and the position keeps the unexecuted quantity."
+                ]
+                if prior.remaining_quantity > 0
+                else []
+            ),
             portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
         )
 
@@ -513,7 +598,19 @@ async def square_off_position(
         req=req,
     )
 
-    order_row = (await session.execute(select(Order).where(Order.id == order_resp.id))).scalar_one()
+    # Re-read the order from the database *forcibly*. ``place_order`` has already
+    # loaded this row into the session's identity map, and a plain SELECT would
+    # return those cached attributes -- which were captured before the fill. The
+    # receipt would then report a stale ``remaining_quantity`` (and could claim a
+    # close that never executed). ``populate_existing`` overwrites the cached
+    # instance with what the database actually committed.
+    order_row = (
+        await session.execute(
+            select(Order)
+            .where(Order.id == order_resp.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
     if order_row.remark != SQUARE_OFF_REMARK:
         order_row.remark = SQUARE_OFF_REMARK
     # Record which book this close was raised against, so the receipt and the

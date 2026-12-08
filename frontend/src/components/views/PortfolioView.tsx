@@ -32,6 +32,10 @@ export function PortfolioView() {
       .filter((h) => h.total_quantity > 0)
       .map((h) => ({
         side: "LONG" as const,
+        // Carried through to the square-off request. Older holdings have no stored
+        // id (the backend synthesises it), but when the server did send one we must
+        // forward it rather than dropping it and making the symbol do the work.
+        positionId: h.position_id ?? null,
         symbol: h.symbol,
         companyName: h.company_name,
         quantity: h.total_quantity,
@@ -45,6 +49,7 @@ export function PortfolioView() {
       .filter((p) => p.borrowed_quantity > 0)
       .map((p) => ({
         side: "SHORT" as const,
+        positionId: p.position_id ?? null,
         symbol: p.symbol,
         companyName: p.company_name,
         quantity: p.borrowed_quantity,
@@ -223,6 +228,7 @@ export function PortfolioView() {
                               setTarget({
                                 symbol: position.symbol,
                                 side: position.side,
+                                positionId: position.positionId,
                                 quantity: position.quantity,
                                 average: String(position.average),
                                 indicativePrice: position.ltp ?? null,

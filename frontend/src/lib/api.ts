@@ -651,11 +651,15 @@ export const exchangeApi = {
       `/api/v1/games/${gameId}/positions/${encodeURIComponent(symbol)}/square-off`,
       {
         method: "POST",
+        // Only send fields we actually know. An explicit ``null`` is not the same
+        // instruction as "unspecified": the backend rejects a null side outright,
+        // so defaulting here would turn "I don't know which book" into a refusal
+        // the UI reports as a failure of the exchange rather than of its own state.
         body: JSON.stringify({
-          position_side: options?.positionSide ?? options?.expectedSide ?? null,
-          position_id: options?.positionId ?? null,
-          expected_side: options?.expectedSide ?? null,
-          note: options?.note ?? null,
+          ...(options?.positionSide ? { position_side: options.positionSide } : {}),
+          ...(options?.positionId ? { position_id: options.positionId } : {}),
+          ...(options?.expectedSide ? { expected_side: options.expectedSide } : {}),
+          ...(options?.note ? { note: options.note } : {}),
         }),
       }
     );
