@@ -49,7 +49,8 @@ from app.models.shorting import BorrowingPoolInventory
 from app.models.stock import CompanyProfile, Stock
 from app.modules.matching.service import get_order_book_depth
 from app.core.decimal_utils import to_dec
-from app.modules.market_data.audit import TickAudit, prune, record_tick
+from app.modules.market_data.audit import TickAudit, prune, record_tick, worker_identity
+from app.modules.observability.trading_events import replay_anomaly, source_gap
 from app.modules.market_data.diagnostics import ReplayObservation, classify
 from app.modules.market_data.playback import (
     CANDLE_INTERVAL_SEC,
@@ -764,10 +765,20 @@ class BackgroundEngineLoops:
                 ),
             )
             if verdict.is_engine_defect:
-                # Loud, structured, rate-limited by tick uniqueness: this is a bug.
-                logger.error(
-                    "replay anomaly %s game=%s symbol=%s tick=%s detail=%s",
-                    verdict.anomaly, game.id, stock.symbol, replay_tick, verdict.detail,
+                # A defect nobody can explain from the data: always an error, always
+                # structured, and always carrying the tick + worker that produced it.
+                replay_anomaly(
+                    game_id=game.id, symbol=stock.symbol, replay_tick=replay_tick,
+                    anomaly=verdict.anomaly, detail=verdict.detail,
+                    worker_id=worker_identity(),
+                )
+            elif verdict.is_source:
+                # A gap that is in the imported workbook: informational, and never
+                # "repaired" -- that is the whole point of separating the two.
+                source_gap(
+                    game_id=game.id, symbol=stock.symbol, replay_tick=replay_tick,
+                    gap_pct=verdict.gap_pct,
+                    sequence_no=getattr(state, "source_sequence_no", None),
                 )
             if replay_tick % 60 == 0:
                 await prune(session, game_id=game.id, stock_id=stock.id)

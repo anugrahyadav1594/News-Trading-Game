@@ -554,6 +554,16 @@ async def square_off_position(
             "shown in the positions table."
         )
 
+    from app.modules.observability import trading_events as obs
+
+    obs.square_off(
+        game_id=game_id, symbol=symbol_norm, participant_id=participant_id,
+        position_side=label, position_id=position_id_value,
+        order_id=order_row.id, requested=quantity,
+        filled=order_row.filled_quantity, remaining=order_row.remaining_quantity,
+        average_price=exec_price, realized_pnl=realized,
+    )
+
     return SquareOffResult(
         symbol=symbol_norm,
         side=label,

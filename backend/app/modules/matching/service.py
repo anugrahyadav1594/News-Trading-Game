@@ -18,6 +18,7 @@ from app.core.exceptions import (
 )
 from app.db.locks import acquire_stock_matching_lock
 from app.modules.matching.status_machine import assert_legal_transition, is_live
+from app.modules.observability import trading_events as obs
 from app.models.enums import (
     CashLedgerType,
     ExecutionKind,
@@ -494,6 +495,12 @@ async def place_order(
     )
     session.add(order)
     await session.flush()
+
+    obs.order_submitted(
+        game_id=game_id, symbol=stock.symbol, participant_id=game_participant_id,
+        order_id=order.id, side=side, intent=intent, quantity=order.quantity,
+        price=limit_px if limit_px is not None else collar_px,
+    )
 
     # 4. Pre-Trade Validation & Balance/Inventory Reservation
     qty = req.quantity
@@ -1005,6 +1012,47 @@ async def place_order(
             ord_obj.status = next_status
             ord_obj.updated_at = now
 
+        # Position changes, per side, with the book's before/after quantity.
+        # ``position_side`` is explicit because long and short are separate books.
+        if buy_order.intent == OrderIntent.BUY_LONG.value:
+            obs.position_changed(
+                game_id=game_id, symbol=stock.symbol, participant_id=buyer_pid,
+                position_side="LONG",
+                before_quantity=buyer_holding.available_shares + buyer_holding.reserved_shares - fill_qty,
+                after_quantity=buyer_holding.available_shares + buyer_holding.reserved_shares,
+                reason="BUY_LONG_FILL", price=exec_price,
+                position_id=f"{game_id.hex[:8]}:{stock.id.hex[:8]}:LONG",
+            )
+        elif buy_order.intent == OrderIntent.BUY_TO_COVER.value:
+            obs.position_changed(
+                game_id=game_id, symbol=stock.symbol, participant_id=buyer_pid,
+                position_side="SHORT",
+                before_quantity=buyer_short.borrowed_shares + fill_qty,
+                after_quantity=buyer_short.borrowed_shares,
+                reason="BUY_TO_COVER_FILL", price=exec_price,
+                realized_pnl=buyer_rpnl,
+                position_id=f"{game_id.hex[:8]}:{stock.id.hex[:8]}:SHORT",
+            )
+        if sell_order.intent == OrderIntent.SELL_LONG.value:
+            obs.position_changed(
+                game_id=game_id, symbol=stock.symbol, participant_id=seller_pid,
+                position_side="LONG",
+                before_quantity=seller_holding.available_shares + seller_holding.reserved_shares + fill_qty,
+                after_quantity=seller_holding.available_shares + seller_holding.reserved_shares,
+                reason="SELL_LONG_FILL", price=exec_price,
+                realized_pnl=seller_rpnl,
+                position_id=f"{game_id.hex[:8]}:{stock.id.hex[:8]}:LONG",
+            )
+        elif sell_order.intent == OrderIntent.SHORT_SELL.value:
+            obs.position_changed(
+                game_id=game_id, symbol=stock.symbol, participant_id=seller_pid,
+                position_side="SHORT",
+                before_quantity=seller_short.borrowed_shares - fill_qty,
+                after_quantity=seller_short.borrowed_shares,
+                reason="SHORT_SELL_FILL", price=exec_price,
+                position_id=f"{game_id.hex[:8]}:{stock.id.hex[:8]}:SHORT",
+            )
+
         # Record per-participant OrderExecution legs
         session.add(
             OrderExecution(
@@ -1045,6 +1093,23 @@ async def place_order(
             )
         )
 
+        obs.execution(
+            game_id=game_id, symbol=stock.symbol, participant_id=buyer_pid,
+            order_id=buy_order.id, trade_id=trade.id, side=OrderSide.BUY.value,
+            price=exec_price, quantity=fill_qty, gross=gross_val, fee=buyer_fee,
+            executed_at=now, filled_quantity=buy_order.filled_quantity,
+            remaining_quantity=buy_order.remaining_quantity,
+            counterparty_code=tcode_map.get(seller_pid),
+        )
+        obs.execution(
+            game_id=game_id, symbol=stock.symbol, participant_id=seller_pid,
+            order_id=sell_order.id, trade_id=trade.id, side=OrderSide.SELL.value,
+            price=exec_price, quantity=fill_qty, gross=gross_val, fee=seller_fee,
+            executed_at=now, filled_quantity=sell_order.filled_quantity,
+            remaining_quantity=sell_order.remaining_quantity,
+            counterparty_code=tcode_map.get(buyer_pid),
+        )
+
         fill_notional_accum = to_dec(fill_notional_accum + gross_val)
         trades_executed.append(trade)
         affected_participants.add(buyer_pid)
@@ -1073,6 +1138,14 @@ async def place_order(
         else:
             order.cancel_reason = "NO_OPPOSITE_LIQUIDITY_WITHIN_COLLAR"
         order.updated_at = now
+
+    if is_live(order.status):
+        obs.order_resting(
+            game_id=game_id, symbol=stock.symbol,
+            participant_id=game_participant_id, order_id=order.id, side=side,
+            quantity=order.quantity, remaining=order.remaining_quantity,
+            limit_price=order.limit_price,
+        )
 
     # 7. Update stock quotes, VWAP, Official MTM, and candles
     if trades_executed:
@@ -1188,8 +1261,13 @@ async def cancel_order(
         reason_tag="cancel",
     )
     assert_legal_transition(order.status, OrderStatus.CANCELLED.value, order_id=order.id)
+    previous_status = order.status
     order.status = OrderStatus.CANCELLED.value
     order.cancel_reason = reason
+    obs.order_status_changed(
+        game_id=game_id, symbol=stock.symbol, order_id=order.id,
+        previous=previous_status, status=order.status, reason=reason,
+    )
     order.updated_at = datetime.now(timezone.utc)
 
     await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref_row)

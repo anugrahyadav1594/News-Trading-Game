@@ -272,6 +272,25 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     )
     order.updated_at = now
     ref.last_traded_price = price; ref.has_trades = True
+    from app.modules.observability import trading_events as obs
+
+    obs.execution(
+        game_id=game.id, symbol=stock.symbol,
+        participant_id=order.game_participant_id, order_id=order.id,
+        trade_id=None, side=order.side, price=price, quantity=qty, gross=gross,
+        fee=ZERO, executed_at=now, filled_quantity=order.filled_quantity,
+        remaining_quantity=order.remaining_quantity,
+        counterparty_code="SIMULATED-LIQUIDITY",
+    )
+    obs.position_changed(
+        game_id=game.id, symbol=stock.symbol,
+        participant_id=order.game_participant_id,
+        position_side="LONG" if order.intent in (
+            OrderIntent.BUY_LONG.value, OrderIntent.SELL_LONG.value
+        ) else "SHORT",
+        before_quantity=0, after_quantity=qty, reason=f"{order.intent}_FILL",
+        price=price, realized_pnl=realized,
+    )
     ex = OrderExecution(game_id=game.id, stock_id=stock.id, game_participant_id=order.game_participant_id,
         order_id=order.id, trade_id=None, execution_kind="SIMULATED_LIQUIDITY_TRADE", intent=order.intent,
         side=order.side, price=price, quantity=qty, gross_amount=gross, fee_amount=ZERO,
