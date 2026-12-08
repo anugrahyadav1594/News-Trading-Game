@@ -24,7 +24,7 @@ class CreateGameRequest(BaseModel):
 
     default_short_pool_shares: int = Field(default=15000, ge=0, le=10000000)
     short_position_limit_per_stock: int = Field(default=500, ge=0, le=1000000)
-    allow_simultaneous_long_short: bool = False
+    allow_simultaneous_long_short: bool = True
 
     market_order_collar_pct: Decimal = Field(default=Decimal("0.1000"), gt=Decimal("0.01"), le=Decimal("0.50"))
     settlement_vwap_window_sec: int = Field(default=300, ge=10, le=2700)

@@ -98,6 +98,13 @@ class Order(Base):
     sell_resolution: Mapped[str | None] = mapped_column(String(240), nullable=True)
     #: The long quantity that was available when the sell was resolved.
     long_available_at_submit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Which book a closing order was raised against: ``LONG`` or ``SHORT``.
+    #: A long and a short in the same stock are two independent positions, so the
+    #: side plus the position id -- never a netted quantity -- identifies what was
+    #: closed. NULL for ordinary opening orders.
+    position_side: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    #: Opaque, stable identity of that book: ``<game>:<stock>:<SIDE>``.
+    position_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     replaces_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     replaced_by_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     is_forced_liquidation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

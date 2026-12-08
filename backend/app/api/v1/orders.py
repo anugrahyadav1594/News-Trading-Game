@@ -31,6 +31,7 @@ from app.modules.matching.schemas import (
 )
 from app.modules.matching.square_off import (
     SQUARE_OFF_REMARK,
+    position_id_for,
     quote_square_off,
     square_off_position,
 )
@@ -350,13 +351,24 @@ async def api_cancel_order(
 async def api_square_off_preview(
     game_id: uuid.UUID,
     symbol: str,
+    position_side: str | None = None,
+    position_id: str | None = None,
     seat: GameParticipant = Depends(get_active_participant_seat),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    """Preview of a one-click close: whole quantity, the side to trade, indicative price."""
+    """Preview of a one-click close: whole quantity, the side to trade, indicative price.
+
+    ``?position_side=LONG|SHORT`` (or ``?position_id=...``) selects which book when
+    a seat holds both sides of the same instrument.
+    """
     async with atomic_tx(session):
         quote = await quote_square_off(
-            session, game_id=game_id, participant_id=seat.id, symbol=symbol
+            session,
+            game_id=game_id,
+            participant_id=seat.id,
+            symbol=symbol,
+            position_side=position_side,
+            position_id=position_id,
         )
     return quote.as_payload()
 
@@ -371,11 +383,14 @@ async def api_square_off(
     idem_key: str | None = Depends(get_idempotency_key),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    """Close the participant's entire open position with one immediate market order.
+    """Close one entire open position with one immediate market order.
 
-    The side, quantity and order type are derived on the server from the locked
-    position; the client cannot send a partial quantity. Duplicate submissions
-    collapse onto one execution.
+    The quantity and order type are derived on the server from the locked row; the
+    client cannot send a partial quantity, and it cannot choose a price. It *does*
+    choose the position: ``position_side``/``position_id``. A long and a short in
+    the same stock are separate books, so with both open the request must name one
+    (the server will not net them). Duplicate submissions collapse onto one
+    execution.
     """
     async def _square_off():
         async with atomic_tx(session):
@@ -386,6 +401,8 @@ async def api_square_off(
                 symbol=symbol,
                 note=req.note if req is not None else None,
                 expected_side=req.expected_side if req is not None else None,
+                position_side=req.position_side if req is not None else None,
+                position_id=req.position_id if req is not None else None,
             )
 
     # Same transient deadlock class as a manual order (see the submit endpoint);
@@ -479,6 +496,11 @@ async def api_my_portfolio(
         long_holdings.append(
             {
                 "symbol": st.symbol,
+                # Identity of this book. A long and a short in the same stock are
+                # independent positions, so the UI (and the square-off request)
+                # keys on the position, never on the symbol alone.
+                "position_id": position_id_for(game.id, st.id, "LONG"),
+                "position_side": "LONG",
                 "company_name": st.company_name,
                 "available_shares": h.available_shares,
                 "reserved_shares": h.reserved_shares,
@@ -495,6 +517,8 @@ async def api_my_portfolio(
         short_info = compute_short_position_metrics(sp, mark_px, game.maintenance_margin_ratio)
         short_info["symbol"] = st.symbol
         short_info["company_name"] = st.company_name
+        short_info["position_id"] = position_id_for(game.id, st.id, "SHORT")
+        short_info["position_side"] = "SHORT"
         short_info["last_traded_price"] = str(to_dec(ref.last_traded_price)) if ref.has_trades else None
         short_info["has_trades"] = ref.has_trades
         short_positions.append(short_info)

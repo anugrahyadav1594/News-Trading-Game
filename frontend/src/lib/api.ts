@@ -519,6 +519,7 @@ export const exchangeApi = {
       long_holdings: longs.map((h: Record<string, unknown>) => ({
         stock_id: String(h.symbol ?? ""),
         symbol: String(h.symbol ?? ""),
+        position_id: h.position_id == null ? null : String(h.position_id),
         available_quantity: Number(h.available_shares ?? 0),
         reserved_sell_quantity: Number(h.reserved_shares ?? 0),
         total_quantity: Number(h.total_shares ?? 0),
@@ -532,6 +533,7 @@ export const exchangeApi = {
       short_positions: shorts.map((sp: Record<string, unknown>) => ({
         stock_id: String(sp.symbol ?? ""),
         symbol: String(sp.symbol ?? ""),
+        position_id: sp.position_id == null ? null : String(sp.position_id),
         borrowed_quantity: Number(sp.borrowed_shares ?? 0),
         reserved_cover_quantity: Number(sp.pending_cover_shares ?? 0),
         avg_short_price: String(sp.opening_price ?? "0"),
@@ -613,28 +615,45 @@ export const exchangeApi = {
   },
 
   /**
-   * One-click close of an entire open position.
+   * One-click close of ONE open position.
    *
-   * The server derives the closing side, the whole quantity and MARKET execution
-   * from the locked position, so the client cannot send a partial quantity or a
-   * hand-picked price. `preview` returns the same derivation without trading.
+   * The server derives the closing quantity and MARKET execution from the locked
+   * position, so the client cannot send a partial quantity or a hand-picked price.
+   * It does send **which book** to close: a long and a short in the same stock are
+   * independent positions, and with both open the server refuses to guess rather
+   * than netting them. `preview` returns the same derivation without trading.
    */
-  previewSquareOff: async (gameId: string, symbol: string): Promise<SquareOffPreview> => {
+  previewSquareOff: async (
+    gameId: string,
+    symbol: string,
+    options?: { positionSide?: "LONG" | "SHORT"; positionId?: string }
+  ): Promise<SquareOffPreview> => {
+    const query = new URLSearchParams();
+    if (options?.positionSide) query.set("position_side", options.positionSide);
+    if (options?.positionId) query.set("position_id", options.positionId);
+    const suffix = query.toString() ? `?${query.toString()}` : "";
     return request<SquareOffPreview>(
-      `/api/v1/games/${gameId}/positions/${encodeURIComponent(symbol)}/square-off`
+      `/api/v1/games/${gameId}/positions/${encodeURIComponent(symbol)}/square-off${suffix}`
     );
   },
 
   squareOff: async (
     gameId: string,
     symbol: string,
-    options?: { expectedSide?: "LONG" | "SHORT"; note?: string }
+    options?: {
+      positionSide?: "LONG" | "SHORT";
+      positionId?: string;
+      expectedSide?: "LONG" | "SHORT";
+      note?: string;
+    }
   ): Promise<SquareOffResult> => {
     return request<SquareOffResult>(
       `/api/v1/games/${gameId}/positions/${encodeURIComponent(symbol)}/square-off`,
       {
         method: "POST",
         body: JSON.stringify({
+          position_side: options?.positionSide ?? options?.expectedSide ?? null,
+          position_id: options?.positionId ?? null,
           expected_side: options?.expectedSide ?? null,
           note: options?.note ?? null,
         }),

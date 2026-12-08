@@ -93,8 +93,12 @@ async def _create_short_test_game(session, *, pool_shares: int = 200, n_players:
 async def test_short_sale_zero_double_counting_cover_and_pool_exhaustion(db_session):
     async with db_session.begin():
         game, _, seats = await _create_short_test_game(db_session, pool_shares=150)
-
-        # 1. Cannot short while still holding long shares when allow_simultaneous_long_short=False
+        # 1. Cannot short while still holding long shares when the game forbids it.
+        #    (Two coexisting books are the *default* model since Phase D; an
+        #    administrator can still turn simultaneous positions off, and this is
+        #    the regression that proves the off-switch keeps working.)
+        game.allow_simultaneous_long_short = False
+        await db_session.flush()
         with pytest.raises(OrderValidationError):
             async with db_session.begin_nested():
                 await place_order(

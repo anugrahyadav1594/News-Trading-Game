@@ -51,14 +51,23 @@ class PlaceOrderRequest(BaseModel):
 class SquareOffRequest(BaseModel):
     """One-click close of an entire open position.
 
-    Only ``note`` is player-supplied; the side, quantity, price type and time in
-    force are all derived server-side from the locked position. A test/debug caller
-    may pin the closing side to prove the server does not trust it, in which case
-    a mismatch is rejected rather than obeyed.
+    Only the *identity* of the position is player-supplied; the quantity, price
+    type and time in force are derived server-side from the locked row.
+
+    ``position_side`` (or ``position_id``) says **which book** to close. A long
+    and a short in the same stock are independent positions, so when both are
+    open the server refuses to guess and asks for one of them. ``expected_side``
+    is the legacy spelling of the same field and is still honoured.
     """
 
     note: str | None = Field(default=None, max_length=160)
-    expected_side: str | None = Field(default=None, description="LONG | SHORT (optional assertion)")
+    expected_side: str | None = Field(default=None, description="LONG | SHORT (legacy assertion)")
+    position_side: str | None = Field(
+        default=None, description="LONG | SHORT — which independent book to close"
+    )
+    position_id: str | None = Field(
+        default=None, description="position id from the positions table (<game>:<stock>:<SIDE>)"
+    )
 
 
 class ModifyOrderRequest(BaseModel):

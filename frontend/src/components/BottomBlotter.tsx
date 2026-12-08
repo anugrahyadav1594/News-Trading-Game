@@ -66,6 +66,7 @@ export function BottomBlotter() {
       .filter((p) => p.total_quantity > 0)
       .map((p) => ({
         side: "LONG" as const,
+        positionId: p.position_id ?? null,
         symbol: p.symbol,
         quantity: p.total_quantity,
         average: p.avg_entry_price,
@@ -78,6 +79,7 @@ export function BottomBlotter() {
       .filter((p) => p.borrowed_quantity > 0)
       .map((p) => ({
         side: "SHORT" as const,
+        positionId: p.position_id ?? null,
         symbol: p.symbol,
         quantity: p.borrowed_quantity,
         average: p.avg_short_price,
@@ -132,6 +134,7 @@ export function BottomBlotter() {
     setSquareOffTarget({
       symbol: position.symbol,
       side: position.side,
+      positionId: position.positionId,
       quantity: position.quantity,
       average: String(position.average),
       indicativePrice: position.ltp ?? position.markPrice ?? null,
@@ -294,7 +297,7 @@ export function BottomBlotter() {
                     </td>
                     <td className="px-3 py-1.5 text-amber-300 text-[10px]">{position.note || "—"}</td>
                     <td className="px-3 py-1.5 text-right sticky right-0 bg-terminal-panel">
-                      {squaringOff === position.symbol ? (
+                      {squaringOff === `${position.side}-${position.symbol}` ? (
                         <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded border border-terminal-border bg-terminal-elevated text-[10px] font-bold text-terminal-muted">
                           <Loader2 className="w-3 h-3 animate-spin" /> PROCESSING
                         </span>

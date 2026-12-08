@@ -278,6 +278,12 @@ export interface CandleBar {
 export interface LongHoldingItem {
   stock_id: string;
   symbol: string;
+  /**
+   * Server-assigned identity of this book (`<game>:<stock>:LONG`). A long and a
+   * short in the same stock are independent positions, so a close request names
+   * the position instead of relying on the symbol.
+   */
+  position_id?: string | null;
   company_name?: string;
   available_quantity: number;
   reserved_sell_quantity: number;
@@ -293,6 +299,8 @@ export interface LongHoldingItem {
 export interface ShortPositionItem {
   stock_id: string;
   symbol: string;
+  /** Server-assigned identity of this book (`<game>:<stock>:SHORT`). */
+  position_id?: string | null;
   company_name?: string;
   borrowed_quantity: number;
   reserved_cover_quantity: number;

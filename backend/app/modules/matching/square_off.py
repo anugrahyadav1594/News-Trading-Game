@@ -82,6 +82,12 @@ class SquareOffResult:
     average_price: Decimal | None
     realized_pnl: Decimal
     net_position_quantity: int
+    #: Which book this receipt closed. ``LONG`` and ``SHORT`` are independent
+    #: positions, so the identity is (symbol, side) -- never a netted quantity.
+    position_id: str | None = None
+    position_side: str | None = None
+    long_position_quantity_after: int = 0
+    short_position_quantity_after: int = 0
     idempotent_replay: bool = False
     warnings: list[str] = field(default_factory=list)
     portfolio: dict = field(default_factory=dict)
@@ -107,6 +113,13 @@ class SquareOffResult:
             ),
             "realized_pnl": str(self.realized_pnl),
             "net_position_quantity": self.net_position_quantity,
+            # The side that was closed and the state of *both* books afterwards.
+            # ``fully_closed`` refers to the closed side only: the opposite side
+            # is a separate position and is deliberately left alone.
+            "position_id": self.position_id,
+            "position_side": self.position_side or self.side,
+            "long_position_quantity_after": self.long_position_quantity_after,
+            "short_position_quantity_after": self.short_position_quantity_after,
             "fully_closed": self.net_position_quantity == 0,
             "idempotent_replay": self.idempotent_replay,
             "warnings": list(self.warnings),
@@ -116,6 +129,89 @@ class SquareOffResult:
             "executed_at": order.updated_at.isoformat(),
             "portfolio": self.portfolio,
         }
+
+
+def position_id_for(game_id: uuid.UUID, stock_id: uuid.UUID, side: str) -> str:
+    """Stable identity of one side of one instrument's position.
+
+    A long and a short in the same stock are two independent books, so the only
+    safe key is ``(game, stock, side)``. This is what the client sends back when
+    it asks to close a position: a symbol alone cannot say which book to close,
+    and guessing from a net quantity is exactly the bug this replaces.
+    """
+    return f"{game_id.hex[:8]}:{stock_id.hex[:8]}:{(side or '').upper()}"
+
+
+def _position_quantities(holding, short_pos) -> tuple[int, int]:
+    long_qty = (
+        int(holding.available_shares) + int(holding.reserved_shares)
+        if holding is not None
+        else 0
+    )
+    short_qty = int(short_pos.borrowed_shares) if short_pos is not None else 0
+    return long_qty, short_qty
+
+
+def resolve_position_side(
+    *,
+    symbol: str,
+    long_qty: int,
+    short_qty: int,
+    position_side: str | None = None,
+    expected_side: str | None = None,
+    position_id: str | None = None,
+) -> str:
+    """Decide which book a square-off should close -- or refuse to guess.
+
+    * An explicit ``position_side`` (or the legacy ``expected_side``) wins, and is
+      validated against the books that actually exist.
+    * With **one** side open there is nothing to guess: that side is closed.
+    * With **both** sides open and no explicit side, this raises instead of
+      inventing a net. Netting ``long - short`` would silently close one side and
+      leave the other, which is not what "square off this position" means.
+    """
+    available = {
+        "LONG": int(long_qty) > 0,
+        "SHORT": int(short_qty) > 0,
+    }
+    wanted = (position_side or expected_side or "").strip().upper() or None
+
+    if position_id:
+        # The id is opaque to this function, but its last segment is the side; a
+        # mismatched id must not close the wrong book.
+        tail = position_id.strip().upper().rsplit(":", 1)[-1]
+        if tail in ("LONG", "SHORT"):
+            if wanted is not None and tail != wanted:
+                raise OrderValidationError(
+                    f"position_id refers to the {tail} position but position_side is {wanted}."
+                )
+            wanted = tail
+
+    if wanted is not None:
+        if wanted not in ("LONG", "SHORT"):
+            raise OrderValidationError(
+                f"position_side must be LONG or SHORT, not '{wanted}'."
+            )
+        if not available[wanted]:
+            other = "SHORT" if wanted == "LONG" else "LONG"
+            if available[other]:
+                raise OrderValidationError(
+                    f"{symbol} has no open {wanted} position; the open position is {other}."
+                )
+            raise OrderValidationError(f"No open {symbol} position to square off.")
+        return wanted
+
+    if available["LONG"] and available["SHORT"]:
+        raise OrderValidationError(
+            f"{symbol} has both a long ({long_qty}) and a short ({short_qty}) position. "
+            "Choose which one to square off: pass position_side='LONG' or 'SHORT' "
+            "(or the position_id from the positions table)."
+        )
+    if available["LONG"]:
+        return "LONG"
+    if available["SHORT"]:
+        return "SHORT"
+    raise OrderValidationError(f"No open {symbol} position to square off.")
 
 
 def square_off_client_order_id(*, game_id: uuid.UUID, participant_id: uuid.UUID,
@@ -206,6 +302,8 @@ async def square_off_position(
     symbol: str,
     note: str | None = None,
     expected_side: str | None = None,
+    position_side: str | None = None,
+    position_id: str | None = None,
 ) -> SquareOffResult:
     """Close an entire open long or short position at the executable market price.
 
@@ -286,11 +384,19 @@ async def square_off_position(
             realized = await _realized_pnl_for_order(
                 session, order_id=recent.id, participant_id=participant_id
             )
+            replayed_side = (
+                "LONG"
+                if (recent.position_side or "").upper() == "LONG"
+                else "SHORT"
+                if (recent.position_side or "").upper() == "SHORT"
+                # Legacy row without the column: a close that SOLD was a long.
+                else "LONG"
+                if recent.side == OrderSide.SELL.value
+                else "SHORT"
+            )
             return SquareOffResult(
                 symbol=symbol_norm,
-                side=(
-                    OrderSide.SELL.value if recent.side == OrderSide.SELL.value else OrderSide.BUY.value
-                ),
+                side=replayed_side,
                 closing_side=recent.side,
                 intent=recent.intent,
                 order=serialize_order(recent, stock.symbol),
@@ -300,41 +406,52 @@ async def square_off_position(
                 average_price=to_dec(recent.avg_fill_price) if recent.avg_fill_price is not None else None,
                 realized_pnl=realized,
                 net_position_quantity=0,
+                position_id=recent.position_id
+                or position_id_for(game_id, stock.id, replayed_side),
+                position_side=replayed_side,
                 idempotent_replay=True,
                 portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
             )
         raise OrderValidationError(f"No open {symbol_norm} position to square off.")
 
-    # A participant may hold both sides of the same instrument in games that allow it.
-    # Closing the merged net exposure is the only unambiguous reading of "square off",
-    # and it leaves exactly one flat position behind instead of two opposite ones.
-    net_qty = long_qty - short_qty
-    if net_qty == 0:
-        raise OrderValidationError(
-            f"{symbol_norm} long and short quantities offset exactly; there is no net position to close."
-        )
+    # ------------------------------------------------------------------
+    # Which book is being closed?
+    #
+    # A long and a short in the same stock are two independent positions with
+    # their own cost basis, borrow, margin and P&L. They are NEVER netted: the
+    # previous ``net_qty = long - short`` reading could close the long *and*
+    # leave a short behind (or refuse to act at all when the two happened to
+    # offset exactly), which is the reported symptom. The side is now explicit,
+    # or inferred only when exactly one side is open.
+    # ------------------------------------------------------------------
+    wanted_side = resolve_position_side(
+        symbol=symbol_norm,
+        long_qty=long_qty,
+        short_qty=short_qty,
+        position_side=position_side,
+        expected_side=expected_side,
+        position_id=position_id,
+    )
+    label = wanted_side
+    position_id_value = position_id_for(game_id, stock.id, wanted_side)
 
-    if net_qty > 0:
-        position_side = OrderSide.SELL.value
+    if wanted_side == "LONG":
+        position_side_enum = OrderSide.SELL.value
         intent = OrderIntent.SELL_LONG.value
-        quantity = net_qty
-        label = "LONG"
+        quantity = long_qty
     else:
-        position_side = OrderSide.BUY.value
+        position_side_enum = OrderSide.BUY.value
         intent = OrderIntent.BUY_TO_COVER.value
-        quantity = -net_qty
-        label = "SHORT"
+        quantity = short_qty
 
-    if expected_side and expected_side.strip().upper() != label:
-        raise OrderValidationError(
-            f"{symbol_norm} has a {label} position, not {expected_side.strip().upper()}."
-        )
+    if quantity <= 0:  # defensive: resolve_position_side already checked
+        raise OrderValidationError(f"No open {symbol_norm} {label} position to square off.")
 
     client_oid = square_off_client_order_id(
         game_id=game_id,
         participant_id=participant_id,
         stock_id=stock.id,
-        side=position_side,
+        side=position_side_enum,
         quantity=quantity,
     )
 
@@ -353,7 +470,7 @@ async def square_off_position(
         return SquareOffResult(
             symbol=symbol_norm,
             side=label,
-            closing_side=position_side,
+            closing_side=position_side_enum,
             intent=prior.intent,
             order=serialize_order(prior, stock.symbol),
             requested_quantity=prior.quantity,
@@ -399,6 +516,10 @@ async def square_off_position(
     order_row = (await session.execute(select(Order).where(Order.id == order_resp.id))).scalar_one()
     if order_row.remark != SQUARE_OFF_REMARK:
         order_row.remark = SQUARE_OFF_REMARK
+    # Record which book this close was raised against, so the receipt and the
+    # order history say LONG or SHORT instead of only BUY or SELL.
+    order_row.position_side = label
+    order_row.position_id = position_id_value
     if note and order_row.status != OrderStatus.FILLED.value:
         # A player note is kept only as the reject reason, where it is meaningful.
         order_row.cancel_reason = note[:160]
@@ -417,7 +538,9 @@ async def square_off_position(
         else 0
     )
     short_after_qty = int(short_after.borrowed_shares) if short_after is not None else 0
-    net_after = long_after - short_after_qty
+    # How much of the CLOSED side is left. The opposite side is a different
+    # position and must never make a successful close look like a failure.
+    closed_side_after = long_after if label == "LONG" else short_after_qty
 
     warnings: list[str] = []
     if order_row.remaining_quantity > 0:
@@ -425,15 +548,16 @@ async def square_off_position(
             f"{order_row.remaining_quantity} of {order_row.quantity} shares could not be executed "
             "and the position keeps the unexecuted quantity."
         )
-    if net_after != 0:
+    if closed_side_after > 0:
         warnings.append(
-            "Position is not fully flat; the remaining quantity is still shown in the positions table."
+            f"The {label} position is not fully flat; {closed_side_after} share(s) are still "
+            "shown in the positions table."
         )
 
     return SquareOffResult(
         symbol=symbol_norm,
         side=label,
-        closing_side=position_side,
+        closing_side=position_side_enum,
         intent=intent,
         order=serialize_order(order_row, stock.symbol),
         requested_quantity=quantity,
@@ -441,7 +565,11 @@ async def square_off_position(
         remaining_quantity=order_row.remaining_quantity,
         average_price=exec_price,
         realized_pnl=realized,
-        net_position_quantity=net_after,
+        net_position_quantity=closed_side_after,
+        position_id=position_id_value,
+        position_side=label,
+        long_position_quantity_after=long_after,
+        short_position_quantity_after=short_after_qty,
         warnings=warnings,
         portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
         trades=list(notices or []),
@@ -464,6 +592,7 @@ class SquareOffQuote:
     estimated_proceeds: Decimal | None
     unrealized_pnl: Decimal
     net_position_quantity: int
+    position_id: str | None = None
     execution: str = "MARKET (IMMEDIATE)"
     remark: str = SQUARE_OFF_REMARK
 
@@ -481,6 +610,8 @@ class SquareOffQuote:
             "spread": str(self.spread) if self.spread is not None else None,
             "unrealized_pnl": str(self.unrealized_pnl),
             "net_position_quantity": self.net_position_quantity,
+            "position_id": self.position_id,
+            "position_side": self.side,
             "execution": self.execution,
             "remark": self.remark,
             "price_is_indicative": True,
@@ -493,6 +624,9 @@ async def quote_square_off(
     game_id: uuid.UUID,
     participant_id: uuid.UUID,
     symbol: str,
+    position_side: str | None = None,
+    position_id: str | None = None,
+    expected_side: str | None = None,
 ) -> SquareOffQuote:
     """Read-only preview: what would be closed, and at roughly what price."""
     symbol_norm = (symbol or "").strip().upper()
@@ -516,21 +650,27 @@ async def quote_square_off(
         )
     ).scalar_one_or_none()
     holding, short_pos = await _load_position(session, participant_id=participant_id, stock_id=stock.id)
-    long_qty = int(holding.available_shares) + int(holding.reserved_shares) if holding is not None else 0
-    short_qty = int(short_pos.borrowed_shares) if short_pos is not None else 0
-    net_qty = long_qty - short_qty
-    if net_qty == 0:
-        raise OrderValidationError(f"No open {symbol_norm} position to square off.")
+    long_qty, short_qty = _position_quantities(holding, short_pos)
+    # Same rule as the execution path: an explicit side, else the only open side,
+    # else an error that asks which one -- never a guess from a net quantity.
+    label = resolve_position_side(
+        symbol=symbol_norm,
+        long_qty=long_qty,
+        short_qty=short_qty,
+        position_side=position_side,
+        expected_side=expected_side,
+        position_id=position_id,
+    )
 
     best_bid = to_dec(ref_row.best_bid) if ref_row is not None and ref_row.best_bid is not None else None
     best_ask = to_dec(ref_row.best_ask) if ref_row is not None and ref_row.best_ask is not None else None
 
-    if net_qty > 0:
-        label, closing_side, intent, quantity = "LONG", OrderSide.SELL.value, OrderIntent.SELL_LONG.value, net_qty
+    if label == "LONG":
+        closing_side, intent, quantity = OrderSide.SELL.value, OrderIntent.SELL_LONG.value, long_qty
         estimated = best_bid
         unrealized = to_dec((best_bid - to_dec(holding.avg_entry_price)) * Decimal(quantity)) if best_bid else ZERO
     else:
-        label, closing_side, intent, quantity = "SHORT", OrderSide.BUY.value, OrderIntent.BUY_TO_COVER.value, -net_qty
+        closing_side, intent, quantity = OrderSide.BUY.value, OrderIntent.BUY_TO_COVER.value, short_qty
         estimated = best_ask
         unrealized = (
             to_dec((to_dec(short_pos.weighted_avg_open_price) - best_ask) * Decimal(quantity))
@@ -551,5 +691,6 @@ async def quote_square_off(
         best_ask=best_ask,
         estimated_proceeds=to_dec(estimated * Decimal(quantity)) if estimated is not None else None,
         unrealized_pnl=unrealized,
-        net_position_quantity=net_qty,
+        net_position_quantity=quantity,
+        position_id=position_id_for(game_id, stock.id, label),
     )

@@ -10,6 +10,12 @@ import type { SquareOffPreview } from "@/types/exchange";
 export interface SquareOffTarget {
   symbol: string;
   side: "LONG" | "SHORT";
+  /**
+   * Identity of the book being closed (`<game>:<stock>:<SIDE>`). A long and a
+   * short in the same stock are separate positions, so the request names one
+   * instead of letting the server infer it from a net quantity.
+   */
+  positionId?: string | null;
   quantity: number;
   average: string;
   /** Price used for the indicative estimate before the live preview arrives. */
@@ -57,7 +63,10 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
   useEffect(() => {
     let cancelled = false;
     void exchangeApi
-      .previewSquareOff(gameId, target.symbol)
+      .previewSquareOff(gameId, target.symbol, {
+        positionSide: target.side,
+        positionId: target.positionId ?? undefined,
+      })
       .then((p) => {
         if (!cancelled) setPreview(p);
       })
@@ -67,7 +76,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [gameId, target.symbol]);
+  }, [gameId, target.symbol, target.side, target.positionId]);
 
   const estimated = preview?.estimated_price ?? target.indicativePrice;
   const estimatedProceeds =
@@ -79,6 +88,8 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
     setSubmitting(true);
     try {
       const result = await exchangeApi.squareOff(gameId, target.symbol, {
+        positionSide: target.side,
+        positionId: target.positionId ?? undefined,
         expectedSide: target.side,
       });
       const filled = result.filled_quantity;

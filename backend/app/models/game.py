@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+import sqlalchemy as sa
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -64,7 +65,14 @@ class Game(Base):
     margin_call_grace_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     default_short_pool_shares: Mapped[int] = mapped_column(BigInteger, nullable=False, default=15000)
     short_position_limit_per_stock: Mapped[int] = mapped_column(BigInteger, nullable=False, default=500)
-    allow_simultaneous_long_short: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: Whether one seat may hold a long *and* a short in the same stock at the same
+    #: time. They are two independent books (own cost basis, borrow, margin, P&L),
+    #: never netted, and closing one never touches the other. Enabled by default
+    #: because "long and short must coexist" is the documented trading model; an
+    #: administrator can still forbid it per game.
+    allow_simultaneous_long_short: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sa.true()
+    )
 
     # Market & settlement valuation model config
     market_order_collar_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("0.1000"))
