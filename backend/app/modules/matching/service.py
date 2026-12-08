@@ -17,6 +17,7 @@ from app.core.exceptions import (
     StockHaltedError,
 )
 from app.db.locks import acquire_stock_matching_lock
+from app.modules.matching.status_machine import assert_legal_transition, is_live
 from app.models.enums import (
     CashLedgerType,
     ExecutionKind,
@@ -690,6 +691,10 @@ async def place_order(
     for resting in resting_orders:
         if order.remaining_quantity <= 0:
             break
+        # Belt and braces: the query filters on live statuses, but a terminal
+        # order must never be allowed to trade even if it slips through.
+        if not is_live(resting.status) or not is_live(order.status):
+            continue
 
         # Self-Trade Prevention (STP): cancel own resting order & release its reservations
         if resting.game_participant_id == game_participant_id:
@@ -991,9 +996,13 @@ async def place_order(
             )
             ord_obj.filled_quantity = new_filled
             ord_obj.remaining_quantity -= fill_qty
-            ord_obj.status = (
-                OrderStatus.FILLED.value if ord_obj.remaining_quantity == 0 else OrderStatus.PARTIALLY_FILLED.value
+            next_status = (
+                OrderStatus.FILLED.value
+                if ord_obj.remaining_quantity == 0
+                else OrderStatus.PARTIALLY_FILLED.value
             )
+            assert_legal_transition(ord_obj.status, next_status, order_id=ord_obj.id)
+            ord_obj.status = next_status
             ord_obj.updated_at = now
 
         # Record per-participant OrderExecution legs
@@ -1052,11 +1061,14 @@ async def place_order(
             pool=pool,
             reason_tag="ioc_remainder",
         )
-        order.status = OrderStatus.CANCELLED.value if order.filled_quantity == 0 else OrderStatus.FILLED.value
+        assert_legal_transition(
+            order.status, OrderStatus.CANCELLED.value, order_id=order.id
+        )
+        order.status = OrderStatus.CANCELLED.value
         if order.filled_quantity > 0:
-            # Normalize partially filled IOC order quantities cleanly so filled + remaining = quantity constraint holds:
-            # keep status CANCELLED with cancel_reason = PARTIAL_IOC_REMAINDER_CANCELLED so filled_quantity is preserved!
-            order.status = OrderStatus.CANCELLED.value
+            # Keep status CANCELLED with a distinct reason so the filled quantity
+            # is preserved and the terminal state is honest: the order did not
+            # complete, part of it was cancelled.
             order.cancel_reason = "IOC_UNFILLED_REMAINDER_CANCELLED"
         else:
             order.cancel_reason = "NO_OPPOSITE_LIQUIDITY_WITHIN_COLLAR"
@@ -1175,6 +1187,7 @@ async def cancel_order(
         pool=pool,
         reason_tag="cancel",
     )
+    assert_legal_transition(order.status, OrderStatus.CANCELLED.value, order_id=order.id)
     order.status = OrderStatus.CANCELLED.value
     order.cancel_reason = reason
     order.updated_at = datetime.now(timezone.utc)

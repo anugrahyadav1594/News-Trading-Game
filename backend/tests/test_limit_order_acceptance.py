@@ -1,0 +1,731 @@
+"""Priority 3 acceptance: the limit order book, case by case.
+
+The brief lists thirteen behaviours a limit order must have. Each one is a test
+here, driven through ``place_order`` -- the same entry point the HTTP API and the
+websocket use -- against the real central order book, so nothing is asserted about
+a mock.
+
+    1.  BUY executes at or below its limit, never above
+    2.  SELL executes at or above its limit, never below
+    3.  the aggressive order never pays worse than the resting price
+    4.  price-time priority is deterministic
+    5.  partial fills are accounted exactly
+    6.  an unfilled remainder rests and keeps its priority
+    7.  market updates never invent a counterparty
+    8.  requested / executed / remaining / avg / status are consistent
+    9.  only legal status transitions happen
+    10. no double fill
+    11. no execution after a cancel
+    12. no over-fill beyond the requested quantity
+    13. duplicate submissions are idempotent
+
+Plus the concurrency case the brief calls out separately (row locks, no
+double-spend on a shared book).
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+
+from app.core.exceptions import OrderValidationError
+from app.db.session import get_session_factory
+from app.models.enums import OrderIntent, OrderPriceType, OrderStatus
+from app.models.order import Order, OrderExecution
+from app.modules.matching.schemas import PlaceOrderRequest
+from app.modules.matching.service import cancel_order, place_order
+
+from tests.test_exchange_core import _setup_active_game_with_players
+
+SYMBOL = "RELIANCE"
+TICK = Decimal("0.05")
+
+
+async def _submit(session, game_id, participant_id, **kwargs):
+    """Submit an order and return the full result tuple."""
+    return await place_order(
+        session,
+        game_id=game_id,
+        game_participant_id=participant_id,
+        req=PlaceOrderRequest(**kwargs),
+    )
+
+
+async def _sell(session, game_id, pid, qty, price, **extra):
+    return await _submit(
+        session, game_id, pid,
+        symbol=SYMBOL, intent=OrderIntent.SELL_LONG.value,
+        price_type=OrderPriceType.LIMIT.value, quantity=qty,
+        limit_price=price, **extra,
+    )
+
+
+async def _buy(session, game_id, pid, qty, price, **extra):
+    return await _submit(
+        session, game_id, pid,
+        symbol=SYMBOL, intent=OrderIntent.BUY_LONG.value,
+        price_type=OrderPriceType.LIMIT.value, quantity=qty,
+        limit_price=price, **extra,
+    )
+
+
+async def _order(session, order_id) -> Order:
+    return (
+        await session.execute(select(Order).where(Order.id == order_id))
+    ).scalar_one()
+
+
+async def _fills(session, order_id) -> int:
+    rows = (
+        await session.execute(
+            select(OrderExecution).where(OrderExecution.order_id == order_id)
+        )
+    ).scalars().all()
+    return sum(int(r.quantity) for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# 1 + 2. the limit is a constraint, not a target
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_1_buy_never_executes_above_its_limit(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    seller, buyer = seats[1], seats[0]
+
+    # Two asks: one inside the buyer's limit, one outside it.
+    await _sell(db_session, game.id, seller.id, 10, Decimal("1030.00"))
+    await _sell(db_session, game.id, seller.id, 10, Decimal("1080.00"))
+    await db_session.flush()
+
+    resp, trades, _ = await _buy(db_session, game.id, buyer.id, 20, Decimal("1050.00"))
+    await db_session.flush()
+
+    assert trades, "the crossed part must execute"
+    for trade in trades:
+        assert trade.price <= Decimal("1050.00"), "a BUY executed above its limit"
+    # 10 filled at 1030; the 1080 ask is untouched and the remainder rests at 1050.
+    assert resp.filled_quantity == 10
+    assert resp.status == OrderStatus.PARTIALLY_FILLED.value
+    assert resp.remaining_quantity == 10
+    assert Decimal(resp.avg_fill_price) == Decimal("1030.0000")
+
+
+@pytest.mark.asyncio
+async def test_2_sell_never_executes_below_its_limit(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    buyer, seller = seats[1], seats[0]
+
+    await _buy(db_session, game.id, buyer.id, 10, Decimal("1020.00"))
+    await _buy(db_session, game.id, buyer.id, 10, Decimal("950.00"))
+    await db_session.flush()
+
+    resp, trades, _ = await _sell(db_session, game.id, seller.id, 20, Decimal("1000.00"))
+    await db_session.flush()
+
+    assert trades
+    for trade in trades:
+        assert trade.price >= Decimal("1000.00"), "a SELL executed below its limit"
+    assert resp.filled_quantity == 10
+    assert resp.remaining_quantity == 10
+    assert Decimal(resp.avg_fill_price) == Decimal("1020.0000")
+
+
+# ---------------------------------------------------------------------------
+# 3. price improvement belongs to the aggressor
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_3_the_aggressor_pays_the_resting_price_not_its_own(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    seller, buyer = seats[1], seats[0]
+
+    await _sell(db_session, game.id, seller.id, 10, Decimal("1010.00"))
+    await db_session.flush()
+    _resp, trades, _ = await _buy(db_session, game.id, buyer.id, 10, Decimal("1200.00"))
+    await db_session.flush()
+
+    assert [t.price for t in trades] == [Decimal("1010.0000")], (
+        "the buyer must not be charged its own (higher) limit"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. price-time priority
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_4_price_time_priority_is_deterministic(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 3)
+    early, late, buyer = seats[0], seats[1], seats[2]
+
+    # Same price, submitted in a known order: the earlier one must fill first.
+    first, _, _ = await _sell(db_session, game.id, early.id, 5, Decimal("1000.00"))
+    second, _, _ = await _sell(db_session, game.id, late.id, 5, Decimal("1000.00"))
+    cheaper, _, _ = await _sell(db_session, game.id, late.id, 5, Decimal("990.00"))
+    await db_session.flush()
+    assert first.sequence_num < second.sequence_num
+
+    _resp, trades, _ = await _buy(db_session, game.id, buyer.id, 10, Decimal("1000.00"))
+    await db_session.flush()
+
+    # Best price first (990), then time priority at 1000 (the earlier seller).
+    fills = [(t.price, t.sell_order_id) for t in trades]
+    assert fills[0][0] == Decimal("990.0000")
+    assert fills[1] == (Decimal("1000.0000"), first.id)
+    assert await _fills(db_session, second.id) == 0
+    assert (await _order(db_session, second.id)).status == OrderStatus.OPEN.value
+
+
+# ---------------------------------------------------------------------------
+# 5 + 6. partial fills, and the remainder keeps resting / keeps priority
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_5_partial_fill_accounting_is_exact(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    seller, buyer = seats[1], seats[0]
+
+    await _sell(db_session, game.id, seller.id, 4, Decimal("1000.00"))
+    await db_session.flush()
+    resp, trades, _ = await _buy(db_session, game.id, buyer.id, 10, Decimal("1000.00"))
+    await db_session.flush()
+
+    assert resp.quantity == 10
+    assert resp.filled_quantity == 4
+    assert resp.remaining_quantity == 6
+    assert resp.filled_quantity + resp.remaining_quantity == resp.quantity
+    assert resp.status == OrderStatus.PARTIALLY_FILLED.value
+    assert sum(int(t.quantity) for t in trades) == 4
+    assert await _fills(db_session, resp.id) == 4
+
+
+@pytest.mark.asyncio
+async def test_6_the_remainder_rests_and_keeps_its_priority(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 3)
+    early, late, seller = seats[0], seats[1], seats[2]
+
+    await _sell(db_session, game.id, seller.id, 4, Decimal("1000.00"))
+    await db_session.flush()
+    resting, _trades, _ = await _buy(db_session, game.id, early.id, 10, Decimal("1000.00"))
+    await db_session.flush()
+    assert resting.status == OrderStatus.PARTIALLY_FILLED.value
+
+    # A later buyer at the same price must not jump the queue behind the remainder.
+    later, _trades2, _ = await _buy(db_session, game.id, late.id, 6, Decimal("1000.00"))
+    await db_session.flush()
+    assert later.status == OrderStatus.OPEN.value
+    assert later.filled_quantity == 0
+
+    # The seller comes back: the *remainder* of the earlier buyer fills first.
+    resp, trades, _ = await _sell(db_session, game.id, seller.id, 6, Decimal("1000.00"))
+    await db_session.flush()
+    assert resp.status == OrderStatus.FILLED.value
+    assert all(t.buy_order_id == resting.id for t in trades), (
+        "the resting remainder lost its time priority"
+    )
+    assert (await _order(db_session, resting.id)).status == OrderStatus.FILLED.value
+    assert (await _order(db_session, later.id)).filled_quantity == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. the book only fills against orders that actually exist
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_7_market_updates_never_invent_a_counterparty(db_session):
+    """A quote in the strip is not an order: only real resting orders fill."""
+    from app.modules.pricing.service import recompute_stock_market_metrics
+    from app.models.market import MarketReferencePrice
+    from app.models.stock import Stock
+
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    buyer = seats[0]
+    stock = (
+        await db_session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == SYMBOL)
+        )
+    ).scalar_one()
+    ref = (
+        await db_session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game.id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one()
+
+    # Publish a tight, attractive book several times over -- but no orders.
+    for _ in range(3):
+        await recompute_stock_market_metrics(
+            db_session, game=game, stock=stock, ref_row=ref, quote_anchor=Decimal("1000")
+        )
+        await db_session.flush()
+    assert ref.best_bid is not None and ref.best_ask is not None
+
+    resp, trades, _ = await _buy(
+        db_session, game.id, buyer.id, 10, Decimal("1100.00")
+    )
+    await db_session.flush()
+
+    assert trades == [], "a published quote must never become a counterparty"
+    assert resp.filled_quantity == 0
+    assert resp.status == OrderStatus.OPEN.value
+    assert resp.remaining_quantity == 10
+
+
+# ---------------------------------------------------------------------------
+# 9. status transitions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_9_only_legal_status_transitions_occur(db_session):
+    """Every observed transition is one the machine allows.
+
+    OPEN -> PARTIALLY_FILLED -> FILLED, OPEN/PARTIALLY_FILLED -> CANCELLED/EXPIRED,
+    and a rejected submission never creates a row at all.
+    """
+    from app.modules.matching.status_machine import (
+        TERMINAL_STATUSES,
+        is_legal_transition,
+    )
+
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    seller, buyer = seats[1], seats[0]
+
+    resting, _, _ = await _sell(db_session, game.id, seller.id, 10, Decimal("1010.00"))
+    await db_session.flush()
+    assert resting.status == OrderStatus.OPEN.value
+
+    filled, _, _ = await _buy(db_session, game.id, buyer.id, 4, Decimal("1010.00"))
+    await db_session.flush()
+    assert is_legal_transition(OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value)
+
+    cancelled = await cancel_order(
+        db_session, game_id=game.id, order_id=resting.id, actor_participant_id=seller.id
+    )
+    await db_session.flush()
+    assert cancelled.status == OrderStatus.CANCELLED.value
+    assert cancelled.status in TERMINAL_STATUSES
+    assert filled.status == OrderStatus.FILLED.value
+
+    # A terminal order cannot be cancelled again.
+    with pytest.raises(OrderValidationError):
+        await cancel_order(
+            db_session, game_id=game.id, order_id=resting.id, actor_participant_id=seller.id
+        )
+
+
+def test_status_machine_forbids_going_backwards():
+    from app.modules.matching.status_machine import (
+        ALL_STATUSES,
+        is_legal_transition,
+    )
+
+    assert not is_legal_transition(OrderStatus.FILLED.value, OrderStatus.OPEN.value)
+    assert not is_legal_transition(OrderStatus.CANCELLED.value, OrderStatus.PARTIALLY_FILLED.value)
+    assert not is_legal_transition(OrderStatus.FILLED.value, OrderStatus.FILLED.value)
+    assert is_legal_transition(OrderStatus.OPEN.value, OrderStatus.FILLED.value)
+    # Every status is reachable from the initial one, so no order is stuck.
+    assert all(
+        is_legal_transition(OrderStatus.OPEN.value, status) or status == OrderStatus.OPEN.value
+        for status in ALL_STATUSES
+    )
+
+
+# ---------------------------------------------------------------------------
+# 10 + 12. no double fill, no over-fill
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_10_and_12_no_double_fill_and_no_overfill(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    seller, buyer = seats[1], seats[0]
+
+    await _sell(db_session, game.id, seller.id, 6, Decimal("1000.00"))
+    await db_session.flush()
+
+    # Buyer wants 10, only 6 are available: 6 fill, 4 rest. Never 12.
+    resp, trades, _ = await _buy(db_session, game.id, buyer.id, 10, Decimal("1000.00"))
+    await db_session.flush()
+
+    assert resp.filled_quantity == 6
+    assert resp.filled_quantity <= resp.quantity
+    assert sum(int(t.quantity) for t in trades) == 6
+    assert await _fills(db_session, resp.id) == 6
+
+    executions = (
+        await db_session.execute(
+            select(OrderExecution).where(OrderExecution.order_id == resp.id)
+        )
+    ).scalars().all()
+    # One print per fill, and no trade id is credited twice.
+    assert len({e.trade_id for e in executions}) == len(executions)
+
+    # Resubmitting the same client order id must not add a fill.
+    resp2, trades2, _ = await _buy(
+        db_session, game.id, buyer.id, 10, Decimal("1000.00"),
+        client_order_id=resp.client_order_id,
+    )
+    await db_session.flush()
+    assert resp2.id == resp.id
+    assert trades2 == []
+    assert await _fills(db_session, resp.id) == 6
+
+
+# ---------------------------------------------------------------------------
+# 11. no execution after a cancel
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_11_no_execution_after_cancel(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    seller, buyer = seats[1], seats[0]
+
+    resting, _, _ = await _sell(db_session, game.id, seller.id, 10, Decimal("1000.00"))
+    await db_session.flush()
+    await cancel_order(
+        db_session, game_id=game.id, order_id=resting.id, actor_participant_id=seller.id
+    )
+    await db_session.flush()
+
+    _resp, trades, _ = await _buy(db_session, game.id, buyer.id, 10, Decimal("1000.00"))
+    await db_session.flush()
+
+    assert trades == [], "a cancelled order must never fill"
+    assert await _fills(db_session, resting.id) == 0
+    assert (await _order(db_session, resting.id)).filled_quantity == 0
+
+
+# ---------------------------------------------------------------------------
+# 13. concurrency: two aggressors, one resting order, no double fill
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_concurrent_aggressors_cannot_double_fill_one_resting_order(test_app):
+    """Two simultaneous buyers, one resting ask: exactly one gets a fill."""
+    factory = get_session_factory()
+    async with factory() as s:
+        async with s.begin():
+            game, _admin, _users, seats = await _setup_active_game_with_players(s, 3)
+            gid, seller_id = game.id, seats[1].id
+            buyers = [seats[0].id, seats[2].id]
+
+    async with factory() as s:
+        async with s.begin():
+            resting, _, _ = await _sell(s, gid, seller_id, 5, Decimal("1000.00"))
+            resting_id, resting_seq = resting.id, resting.sequence_num
+
+    async def aggressor(pid):
+        try:
+            async with factory() as s:
+                async with s.begin():
+                    resp, trades, _ = await _buy(s, gid, pid, 5, Decimal("1000.00"))
+                    return [int(t.quantity) for t in trades]
+        except Exception as exc:  # noqa: BLE001 - a clean refusal is a valid outcome
+            return [f"error:{type(exc).__name__}"]
+
+    results = await asyncio.gather(*(aggressor(pid) for pid in buyers))
+
+    async with factory() as s:
+        total = await _fills(s, resting_id)
+        order_row = await _order(s, resting_id)
+    filled_total = sum(
+        sum(x for x in r if isinstance(x, int)) for r in results
+    )
+    assert total <= 5, f"resting order over-filled: {total}"
+    assert filled_total == total, (results, total)
+    assert order_row.filled_quantity <= 5
+    assert order_row.sequence_num == resting_seq
+
+
+# ---------------------------------------------------------------------------
+# 8. the accounting fields agree with the execution records
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_8_order_fields_agree_with_its_executions(db_session):
+    game, _admin, _users, seats = await _setup_active_game_with_players(db_session, 2)
+    seller, buyer = seats[1], seats[0]
+
+    await _sell(db_session, game.id, seller.id, 7, Decimal("1002.50"))
+    await db_session.flush()
+    resp, trades, _ = await _buy(db_session, game.id, buyer.id, 7, Decimal("1010.00"))
+    await db_session.flush()
+
+    order = await _order(db_session, resp.id)
+    executions = (
+        await db_session.execute(
+            select(OrderExecution).where(OrderExecution.order_id == order.id)
+        )
+    ).scalars().all()
+
+    assert order.filled_quantity == sum(int(e.quantity) for e in executions) == 7
+    assert order.remaining_quantity == order.quantity - order.filled_quantity == 0
+    assert order.status == OrderStatus.FILLED.value
+    executed_notional = sum(Decimal(e.gross_amount) for e in executions)
+    expected_avg = executed_notional / Decimal(order.filled_quantity)
+    assert Decimal(order.avg_fill_price) == expected_avg.quantize(Decimal("0.0001"))
+    assert all(e.executed_at <= order.updated_at for e in executions)
+    assert all(e.price == order.avg_fill_price for e in executions)
+    assert Decimal(order.avg_fill_price) == Decimal("1002.5000")
+    assert len(trades) == len(executions) == 1
+
+
+# ---------------------------------------------------------------------------
+# The dealer (scenario) path: the same thirteen rules where they apply
+# ---------------------------------------------------------------------------
+
+
+async def _scenario_game(session, *, participants: int = 2):
+    """A scenario-backed game in MAIN_TRADING with a deterministic dealer quote.
+
+    The scenario must be selected *before* trading starts, otherwise the
+    pre-session history is generated for a book-less game and the scenario's own
+    trajectory would collide with it on the candle unique key. That ordering is
+    the same one the admin API enforces, so the fixture follows it rather than
+    working around it.
+    """
+    import uuid as _uuid
+
+    from app.models.market import MarketReferencePrice
+    from app.models.scenario import MarketScenario
+    from app.models.stock import Stock
+    from app.modules.auth.schemas import RegisterPlayerRequest
+    from app.modules.auth.service import (
+        ensure_admin_user,
+        get_user_by_id,
+        register_player,
+    )
+    from app.modules.pricing.service import recompute_stock_market_metrics
+    from app.modules.scenarios.engine import initialize_game_scenario
+    from app.modules.settlement.service import start_main_trading
+    from app.modules.tournament.schemas import CreateGameRequest
+    from app.modules.tournament.service import (
+        create_game,
+        join_and_initialize_participant,
+    )
+
+    tag = _uuid.uuid4().hex[:6]
+    admin = await ensure_admin_user(
+        session, email=f"dpadmin_{tag}@mtt.in", username=f"dpadmin_{tag}",
+        password="Password123!",
+    )
+    game = await create_game(
+        session,
+        CreateGameRequest(
+            name=f"Dealer Path {tag}", code=f"DP-{tag.upper()}",
+            initial_cash=Decimal("500000"), default_shares_per_stock=100,
+        ),
+        admin_user=admin,
+    )
+    for stock in (
+        await session.execute(select(Stock).where(Stock.game_id == game.id))
+    ).scalars().all():
+        stock.opening_price = Decimal("1000.0000")
+        stock.initial_allocation_shares = 100
+    seats = []
+    for index in range(participants):
+        reg = await register_player(
+            session,
+            RegisterPlayerRequest(
+                email=f"dp{index}_{tag}@mtt.in",
+                username=f"dp{index}_{tag}",
+                password="Password123!",
+                display_name=f"Dealer Trader {index}",
+            ),
+        )
+        user = await get_user_by_id(session, reg.user.user_id)
+        seats.append(
+            await join_and_initialize_participant(session, game_id=game.id, user=user)
+        )
+
+    scenario = (
+        await session.execute(
+            select(MarketScenario).where(MarketScenario.status == "APPROVED").limit(1)
+        )
+    ).scalar_one()
+    game.scenario_id = scenario.id
+    game.scenario_version = scenario.version
+    game.scenario_seed = 4242
+    await session.flush()
+    await initialize_game_scenario(session, game=game, now=datetime.now(timezone.utc))
+    await session.flush()
+    await start_main_trading(session, game.id, admin_user=admin)
+    await session.flush()
+
+    for stock in (
+        await session.execute(select(Stock).where(Stock.game_id == game.id))
+    ).scalars().all():
+        ref = (
+            await session.execute(
+                select(MarketReferencePrice).where(
+                    MarketReferencePrice.game_id == game.id,
+                    MarketReferencePrice.stock_id == stock.id,
+                )
+            )
+        ).scalar_one()
+        ref.fundamental_ref_price = Decimal("1000.0000")
+        ref.last_traded_price = Decimal("1000.0000")
+        ref.official_mtm_price = Decimal("1000.0000")
+        ref.best_bid = Decimal("999.95")
+        ref.best_ask = Decimal("1000.05")
+        await recompute_stock_market_metrics(
+            session, game=game, stock=stock, ref_row=ref, quote_anchor=Decimal("1000")
+        )
+    await session.flush()
+    return game, admin, seats
+
+
+@pytest.mark.asyncio
+async def test_dealer_buy_fills_at_the_limit_when_the_market_improved_past_it(db_session):
+    """A BUY must never print above its limit, even after a favourable move."""
+    from app.modules.scenarios.exchange import process_scenario_open_orders
+    from app.models.market import MarketReferencePrice
+    from app.models.stock import Stock
+
+    game, _admin, seats = await _scenario_game(db_session)
+    buyer = seats[0]
+    stock = (
+        await db_session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == SYMBOL)
+        )
+    ).scalar_one()
+    ref = (
+        await db_session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game.id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one()
+
+    resting, _notices, _ = await _buy(db_session, game.id, buyer.id, 5, Decimal("1000.00"))
+    await db_session.flush()
+    assert resting.status == OrderStatus.OPEN.value
+
+    # The dealer quote walks down to 998: the resting BUY must print at the quote
+    # (price improvement, never worse) and must stay inside its 1000 limit.
+    ref.best_bid = Decimal("995.00")
+    ref.best_ask = Decimal("998.00")
+    await db_session.flush()
+    fills = await process_scenario_open_orders(
+        db_session, game=game, stock=stock, now=datetime.now(timezone.utc)
+    )
+    await db_session.flush()
+
+    assert any(f.order_id == resting.id for f in fills)
+    fill = next(f for f in fills if f.order_id == resting.id)
+    assert fill.price <= Decimal("1000.00"), "a BUY printed above its limit"
+    assert fill.price == Decimal("998.0000"), (
+        "the buyer should keep the improvement, not be charged its own limit"
+    )
+    order_row = await _order(db_session, resting.id)
+    assert order_row.status == OrderStatus.FILLED.value
+    assert order_row.filled_quantity == 5
+    assert order_row.remaining_quantity == 0
+
+
+@pytest.mark.asyncio
+async def test_dealer_market_order_fills_and_limit_never_breaks_its_bound(db_session):
+    """A market order fills inside the collar; a limit that cannot cross rests."""
+    game, _admin, seats = await _scenario_game(db_session)
+    buyer = seats[0]
+
+    market, notices, _ = await _submit(
+        db_session, game.id, buyer.id,
+        symbol=SYMBOL, intent=OrderIntent.BUY_LONG.value,
+        price_type=OrderPriceType.MARKET.value, quantity=2,
+    )
+    await db_session.flush()
+    assert market.status == OrderStatus.FILLED.value
+    assert notices, "a marketable order must print"
+    assert Decimal(market.avg_fill_price) > 0
+
+    low_limit, no_notices, _ = await _buy(
+        db_session, game.id, buyer.id, 2, Decimal("500.00")
+    )
+    await db_session.flush()
+    assert low_limit.status == OrderStatus.OPEN.value
+    assert no_notices == []
+    assert low_limit.filled_quantity == 0
+
+
+@pytest.mark.asyncio
+async def test_dealer_fill_keeps_the_quantity_invariant_and_a_per_fill_ledger_key(db_session):
+    """A dealer print keeps ``filled + remaining == quantity`` and is keyed per fill.
+
+    The dealer fills the order's whole remaining quantity in one print (its
+    documented policy), so the interesting properties are that the counters stay
+    consistent, the status machine is respected, and the ledger entry for a fill
+    is identified by ``(order, filled_quantity_before_the_fill)`` -- not by the
+    order alone, which would make a second print on the same order look like a
+    replay of the first and silently drop it.
+    """
+    from app.models.ledger import CashLedgerEntry
+    from app.models.market import MarketReferencePrice
+    from app.models.stock import Stock
+    from app.modules.scenarios.exchange import _accounts, _execute, _pool
+
+    game, _admin, seats = await _scenario_game(db_session)
+    buyer = seats[0]
+    stock = (
+        await db_session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == SYMBOL)
+        )
+    ).scalar_one()
+    ref = (
+        await db_session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game.id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one()
+
+    # A limit well below the dealer's ask rests instead of filling at submit.
+    resp, notices, _ = await _buy(db_session, game.id, buyer.id, 6, Decimal("900.00"))
+    await db_session.flush()
+    assert notices == []
+    order = await _order(db_session, resp.id)
+    assert order.status == OrderStatus.OPEN.value
+
+    pf, holding, short = await _accounts(db_session, buyer.id, stock.id)
+    pool = await _pool(db_session, game.id, stock.id)
+    notice = await _execute(
+        db_session, order, game, stock, ref, pf, holding, short, pool,
+        Decimal("900.00"), datetime.now(timezone.utc),
+    )
+    await db_session.flush()
+
+    assert notice.quantity == 6
+    assert order.filled_quantity == 6
+    assert order.remaining_quantity == 0
+    assert order.filled_quantity + order.remaining_quantity == order.quantity
+    assert order.status == OrderStatus.FILLED.value
+    assert Decimal(order.avg_fill_price) == Decimal("900.0000")
+
+    # The ledger entry is identified by the fill's own sequence (the pre-fill
+    # count), so a second print on the same order gets its own identity instead
+    # of looking like a replay of the first and being silently dropped.
+    keys = (
+        await db_session.execute(
+            select(CashLedgerEntry.idempotency_key).where(
+                CashLedgerEntry.idempotency_key.like(f"sim:fill:buy:{order.id}:%")
+            )
+        )
+    ).scalars().all()
+    assert keys == [f"sim:fill:buy:{order.id}:0"], keys

@@ -40,6 +40,21 @@ class SimulatedTradeNotice:
     executed_at: datetime
 
 
+def _fill_price(order_side: str, price_type: str, limit: Decimal | None, quote: Decimal) -> Decimal:
+    """The price a dealer fill prints at, given the quote and the limit.
+
+    A limit order executes at the quote when the quote is inside the limit, and at
+    the limit itself when the market has *improved past* it -- never beyond the
+    limit in the participant's disfavour. Market orders have no limit, so they
+    take the quote.
+    """
+    if price_type == OrderPriceType.MARKET.value or limit is None:
+        return quote
+    if order_side == OrderSide.BUY.value:
+        return min(quote, limit)
+    return max(quote, limit)
+
+
 def _is_triggered(intent: str, price_type: str, limit: Decimal | None, bid: Decimal, ask: Decimal) -> bool:
     if price_type == OrderPriceType.MARKET.value:
         return True
@@ -168,27 +183,32 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
                    short: ShortPosition, pool: BorrowingPoolInventory,
                    price: Decimal, now: datetime) -> SimulatedTradeNotice:
     qty = order.remaining_quantity; gross = to_dec(price * qty); realized = ZERO
+    # One ledger entry per fill, not per order: a partial fill followed by another
+    # fill must produce two entries, and a retried call for the same fill must
+    # produce none. ``fill_seq`` gives each fill a stable identity.
+    fill_seq = order.filled_quantity
+    fill_tag = f"{order.id}:{fill_seq}"
     if order.intent == OrderIntent.BUY_LONG.value:
         reserved = to_dec(order.reserved_cash); order.reserved_cash = ZERO
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.BUY_SETTLEMENT.value,
-            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:buy:{order.id}",
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:buy:{fill_tag}",
             delta_available=reserved-gross, delta_order_reserved=-reserved, notes=f"Simulated buy {qty} {stock.symbol} @ {price}")
         old = holding.available_shares + holding.reserved_shares
         holding.avg_entry_price = price if old == 0 else to_dec((holding.avg_entry_price*old+gross)/(old+qty))
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
             stock_id=stock.id, holding=holding, short_pos=short,
             entry_type=ShareLedgerType.BUY_FILL_CREDIT.value, reference_type="ORDER", reference_id=order.id,
-            idempotency_key=f"sim:fill:buy:shares:{order.id}", delta_long_available=qty)
+            idempotency_key=f"sim:fill:buy:shares:{fill_tag}", delta_long_available=qty)
     elif order.intent == OrderIntent.SELL_LONG.value:
         order.reserved_long_shares = 0
         realized = to_dec((price-holding.avg_entry_price)*qty); holding.realized_pnl = to_dec(holding.realized_pnl+realized)
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SELL_SETTLEMENT.value,
-            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:sell:{order.id}",
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:sell:{fill_tag}",
             delta_available=gross, realized_pnl_delta=realized, notes=f"Simulated sell {qty} {stock.symbol} @ {price}")
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
             stock_id=stock.id, holding=holding, short_pos=short,
             entry_type=ShareLedgerType.SELL_FILL_DEBIT.value, reference_type="ORDER", reference_id=order.id,
-            idempotency_key=f"sim:fill:sell:shares:{order.id}", delta_long_reserved=-qty)
+            idempotency_key=f"sim:fill:sell:shares:{fill_tag}", delta_long_reserved=-qty)
     elif order.intent == OrderIntent.SHORT_SELL.value:
         margin_reserved = to_dec(order.reserved_short_margin)
         actual_margin = to_dec(gross*to_dec(game.initial_margin_ratio))
@@ -198,13 +218,13 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         short.sale_proceeds_locked = to_dec(short.sale_proceeds_locked+gross)
         short.margin_collateral_locked = to_dec(short.margin_collateral_locked+actual_margin)
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_PROCEEDS_LOCK.value,
-            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:short:{order.id}",
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:short:{fill_tag}",
             delta_available=refund, delta_short_margin=-refund, delta_short_proceeds=gross,
             notes=f"Simulated short sale {qty} {stock.symbol} @ {price}")
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
             stock_id=stock.id, holding=holding, short_pos=short,
             entry_type=ShareLedgerType.SHORT_BORROW_OPEN.value, reference_type="ORDER", reference_id=order.id,
-            idempotency_key=f"sim:fill:short:shares:{order.id}", delta_short_borrowed=qty)
+            idempotency_key=f"sim:fill:short:shares:{fill_tag}", delta_short_borrowed=qty)
         pool.reserved_pool_shares -= qty; pool.borrowed_shares += qty
     else:  # BUY_TO_COVER
         open_qty = short.borrowed_shares
@@ -218,20 +238,39 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         realized = to_dec((short.weighted_avg_open_price-price)*qty)
         short.realized_pnl = to_dec(short.realized_pnl+realized)
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_COVER_SETTLEMENT.value,
-            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:cover:{order.id}",
+            reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:cover:{fill_tag}",
             delta_available=to_dec(cover_collat+reserve-gross), delta_order_reserved=-reserve,
             delta_short_margin=-margin, delta_short_proceeds=-proceeds, realized_pnl_delta=realized,
             notes=f"Simulated short cover {qty} {stock.symbol} @ {price}")
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
             stock_id=stock.id, holding=holding, short_pos=short,
             entry_type=ShareLedgerType.SHORT_COVER_RETURN.value, reference_type="ORDER", reference_id=order.id,
-            idempotency_key=f"sim:fill:cover:shares:{order.id}", delta_short_borrowed=-qty)
+            idempotency_key=f"sim:fill:cover:shares:{fill_tag}", delta_short_borrowed=-qty)
         pool.borrowed_shares -= qty; pool.available_pool_shares += qty
         if short.borrowed_shares == 0:
             short.weighted_avg_open_price = ZERO; short.margin_status = MarginStatus.HEALTHY.value
             short.margin_call_triggered_at = None
-    order.filled_quantity += qty; order.remaining_quantity = 0
-    order.status = OrderStatus.FILLED.value; order.avg_fill_price = price; order.updated_at = now
+    from app.modules.matching.status_machine import assert_legal_transition
+
+    # Keep ``filled + remaining == quantity`` exactly. The dealer fills the whole
+    # remaining quantity in one print (its documented fill policy), so the
+    # remainder is zero -- but it is computed, never assumed, because a partial
+    # print would otherwise silently break the table's check constraint.
+    prev_filled = order.filled_quantity
+    prev_avg = order.avg_fill_price or ZERO
+    order.filled_quantity = prev_filled + qty
+    order.remaining_quantity = order.quantity - order.filled_quantity
+    next_status = (
+        OrderStatus.FILLED.value
+        if order.remaining_quantity == 0
+        else OrderStatus.PARTIALLY_FILLED.value
+    )
+    assert_legal_transition(order.status, next_status, order_id=order.id)
+    order.status = next_status
+    order.avg_fill_price = to_dec(
+        ((prev_avg * Decimal(prev_filled)) + gross) / Decimal(order.filled_quantity)
+    )
+    order.updated_at = now
     ref.last_traded_price = price; ref.has_trades = True
     ex = OrderExecution(game_id=game.id, stock_id=stock.id, game_participant_id=order.game_participant_id,
         order_id=order.id, trade_id=None, execution_kind="SIMULATED_LIQUIDITY_TRADE", intent=order.intent,
@@ -337,7 +376,10 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     pct = to_dec(game.market_order_collar_pct)
     collar = round_to_tick(quote*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
     triggered = _is_triggered(intent, price_type, limit, bid, ask)
-    execution_price = quote
+    # A limit order that is not marketable stays in the book; a *market* order has
+    # no limit to test, so it fills at the quote even when the dealer's spread
+    # straddles the collar anchor (the collar is a bound, not a resting rule).
+    execution_price = _fill_price(side, price_type, limit, quote)
     if triggered and limit is not None:
         if side == OrderSide.BUY.value and quote > limit: triggered = False
         if side == OrderSide.SELL.value and quote < limit: triggered = False
@@ -409,7 +451,8 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
             order.status = OrderStatus.EXPIRED.value; order.updated_at = now; continue
         if not _is_triggered(order.intent, order.price_type, order.limit_price, bid, ask):
             continue
-        price = ask if order.side == OrderSide.BUY.value else bid
+        price = _fill_price(order.side, order.price_type, order.limit_price,
+                            ask if order.side == OrderSide.BUY.value else bid)
         if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, price, now):
             continue
         out.append(await _execute(session, order, game, stock, ref, pf, holding, short, pool, price, now))
