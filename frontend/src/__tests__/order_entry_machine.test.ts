@@ -5,6 +5,10 @@ import {
   parseLimitPrice,
   parseQuantity,
   promptFor,
+  nextActionFor,
+  overlayKeyEvent,
+  orderEntryStep,
+  orderEntryStepLabels,
   reduceOrderEntry,
   type OrderEntryContext,
   type OrderEntryEvent,
@@ -304,15 +308,236 @@ describe("state-machine safety", () => {
 });
 
 describe("prompts", () => {
-  it("mirrors the brief's wording for each step", () => {
-    expect(promptFor(run([buy])).body).toBe("Choose the order type:");
-    expect(promptFor(run([buy, market])).body).toBe("Enter share quantity:");
-    expect(promptFor(run([buy, limit, ...digits("10"), enter])).body).toContain(
-      "Quantity: 10 shares",
+  it("uses the brief's exact wording at every step", () => {
+    // F1 opens BUY on the order-type step.
+    const opened = run([buy]);
+    expect(promptFor(opened).title).toBe("BUY ORDER");
+    expect(promptFor(opened).body).toBe("How would you like to buy?");
+
+    // F2 opens SELL, and the sell wording matches.
+    expect(promptFor(run([sell])).body).toBe("How would you like to sell?");
+
+    expect(promptFor(run([buy, market])).body).toBe("Enter number of shares");
+    expect(promptFor(run([buy, limit, ...digits("10"), enter])).body).toBe(
+      "Enter limit price",
     );
-    expect(promptFor(run([buy, limit, ...digits("10"), enter])).body).toContain(
-      "Enter limit price:",
+  });
+
+  it("labels the review step with the quantity the participant entered", () => {
+    const review = run([buy, limit, ...digits("10"), enter, ...digits("1250"), enter]);
+    expect(review.state).toBe("VALIDATION");
+    expect(promptFor(review).body).toContain("Quantity: 10 shares");
+    expect(promptFor(review).body).toContain("Limit: ₹1250.00");
+    expect(promptFor(review).hint).toContain("ENTER to submit");
+
+    const marketReview = run([buy, market, ...digits("7"), enter]);
+    expect(marketReview.state).toBe("VALIDATION");
+    expect(promptFor(marketReview).body).toContain("Market order");
+  });
+
+  it("uses the server-resolved sell label when one is supplied", () => {
+    const selling = run([sell, market]);
+    expect(promptFor(selling, "SHORT SELL").title).toBe("SHORT SELL · MARKET");
+    expect(promptFor(selling, "SELL POSITION").title).toBe("SELL POSITION · MARKET");
+    // Without a label it falls back to the local side, never to an empty string.
+    expect(promptFor(selling).title).toContain("SELL");
+  });
+
+  it("shows the confirmed order only when the server answered", () => {
+    const submitting = run([buy, market, ...digits("10"), enter, enter]);
+    const completed = run(
+      [
+        {
+          type: "SUBMITTED",
+          result: {
+            intent: "BUY_LONG",
+            status: "FILLED",
+            symbol: "INFY",
+            quantity: 10,
+            filledQuantity: 10,
+            averagePrice: "1250.5000",
+            sellResolution: null,
+          },
+        },
+      ],
+      LONG_CTX,
+      submitting,
     );
-    expect(promptFor(initialOrderEntry()).hint).toContain("F1");
+    expect(completed.state).toBe("COMPLETED");
+    expect(completed.result?.status).toBe("FILLED");
+    const prompt = promptFor(completed);
+    expect(prompt.title).toBe("BUY FILLED");
+    expect(prompt.body).toContain("10 INFY");
+    expect(prompt.body).toContain("10 filled");
+  });
+
+  it("never claims a fill when the server reported none", () => {
+    const submitting = run([buy, market, ...digits("10"), enter, enter]);
+    const completed = run(
+      [
+        {
+          type: "SUBMITTED",
+          result: {
+            intent: "BUY_LONG",
+            status: "OPEN",
+            symbol: "INFY",
+            quantity: 10,
+            filledQuantity: 0,
+            averagePrice: null,
+            sellResolution: null,
+          },
+        },
+      ],
+      LONG_CTX,
+      submitting,
+    );
+    expect(promptFor(completed).body).toContain("nothing filled");
+  });
+
+  it("names a short sale from the server's resolved intent", () => {
+    const submitting = run([sell, market, ...digits("5"), enter, enter], FLAT_CTX);
+    const completed = run(
+      [
+        {
+          type: "SUBMITTED",
+          result: {
+            intent: "SHORT_SELL",
+            status: "FILLED",
+            symbol: "INFY",
+            quantity: 5,
+            filledQuantity: 5,
+            averagePrice: "999.0000",
+            sellResolution: "No long position",
+          },
+        },
+      ],
+      FLAT_CTX,
+      submitting,
+    );
+    expect(promptFor(completed).title).toBe("SHORT SELL FILLED");
+  });
+});
+
+describe("step indicator", () => {
+  it("numbers the limit workflow 1-2-3-4", () => {
+    expect(orderEntryStep(run([buy]))).toMatchObject({ index: 1, total: 3 });
+    const limitQty = run([buy, limit]);
+    expect(orderEntryStep(limitQty)).toMatchObject({
+      index: 2,
+      total: 4,
+      label: "ENTER QUANTITY",
+    });
+    const limitPrice = run([buy, limit, ...digits("10"), enter]);
+    expect(orderEntryStep(limitPrice)).toMatchObject({
+      index: 3,
+      total: 4,
+      label: "ENTER LIMIT PRICE",
+    });
+    const review = run([buy, limit, ...digits("10"), enter, ...digits("1250"), enter]);
+    expect(orderEntryStep(review)).toMatchObject({
+      index: 4,
+      total: 4,
+      label: "REVIEW / SUBMIT",
+    });
+  });
+
+  it("skips the limit-price step for a market order", () => {
+    const labels = orderEntryStepLabels(run([buy, market]));
+    expect(labels).toEqual(["SELECT ORDER TYPE", "ENTER QUANTITY", "REVIEW / SUBMIT"]);
+    const review = run([buy, market, ...digits("10"), enter]);
+    expect(orderEntryStep(review)).toMatchObject({ index: 3, total: 3 });
+  });
+
+  it("has no step while the workflow is closed", () => {
+    expect(orderEntryStep(initialOrderEntry()).active).toBe(false);
+    expect(orderEntryStepLabels(initialOrderEntry())).toEqual([]);
+  });
+});
+
+describe("next-action guidance", () => {
+  it("always names the next key", () => {
+    expect(nextActionFor(run([buy]))).toBe("Press L for Limit or M for Market");
+    expect(nextActionFor(run([buy, limit]))).toBe(
+      "Type the number of shares, then press Enter",
+    );
+    expect(nextActionFor(run([buy, limit, ...digits("10"), enter]))).toBe(
+      "Type the limit price, then press Enter",
+    );
+    expect(nextActionFor(run([buy, limit, ...digits("10"), enter, ...digits("1250"), enter]))).toBe(
+      "Press Enter to submit",
+    );
+    expect(nextActionFor(initialOrderEntry())).toContain("F1");
+  });
+});
+
+describe("overlay lifecycle safety", () => {
+  it("Escape is a no-op while the order is in flight", () => {
+    const submitting = run([buy, market, ...digits("10"), enter, enter]);
+    expect(run([esc], LONG_CTX, submitting).state).toBe("SUBMITTING");
+  });
+
+  it("Escape dismisses the completed state", () => {
+    const submitting = run([buy, market, ...digits("10"), enter, enter]);
+    const completed = run([{ type: "SUBMITTED" }], LONG_CTX, submitting);
+    const dismissed = run([esc], LONG_CTX, completed);
+    expect(dismissed.state).toBe("IDLE");
+    expect(dismissed.result).toBeNull();
+  });
+
+  it("RESET cannot drop an in-flight submission on the floor", () => {
+    const submitting = run([buy, market, ...digits("10"), enter, enter]);
+    expect(run([{ type: "RESET" }], LONG_CTX, submitting).state).toBe("SUBMITTING");
+    const completed = run([{ type: "SUBMITTED" }], LONG_CTX, submitting);
+    expect(run([{ type: "RESET" }], LONG_CTX, completed).state).toBe("IDLE");
+  });
+
+  it("a failed submission never shows a result and stays on the review step", () => {
+    const submitting = run([buy, market, ...digits("10"), enter, enter]);
+    const failed = run([{ type: "FAILED", message: "rejected" }], LONG_CTX, submitting);
+    expect(failed.state).toBe("VALIDATION");
+    expect(failed.result).toBeNull();
+    expect(orderEntryStep(failed).active).toBe(true);
+  });
+});
+
+describe("typed keystrokes", () => {
+  it("accepts digits only where a value can be typed", () => {
+    expect(overlayKeyEvent("5", "QUANTITY")).toEqual({ type: "DIGIT", value: "5" });
+    expect(overlayKeyEvent("5", "LIMIT_PRICE")).toEqual({ type: "DIGIT", value: "5" });
+    expect(overlayKeyEvent("5", "ORDER_TYPE")).toBeNull();
+    expect(overlayKeyEvent("5", "VALIDATION")).toBeNull();
+    expect(overlayKeyEvent("5", "SUBMITTING")).toBeNull();
+    expect(overlayKeyEvent("x", "QUANTITY")).toBeNull();
+  });
+
+  it("puts the decimal point in prices, never in share quantities", () => {
+    expect(overlayKeyEvent(".", "LIMIT_PRICE")).toEqual({ type: "DIGIT", value: "." });
+    expect(overlayKeyEvent(".", "QUANTITY")).toBeNull();
+  });
+
+  it("deletes only from a typed value", () => {
+    expect(overlayKeyEvent("Backspace", "QUANTITY")).toEqual({ type: "BACKSPACE" });
+    expect(overlayKeyEvent("Backspace", "LIMIT_PRICE")).toEqual({ type: "BACKSPACE" });
+    expect(overlayKeyEvent("Backspace", "ORDER_TYPE")).toBeNull();
+    expect(overlayKeyEvent("Backspace", "COMPLETED")).toBeNull();
+  });
+
+  it("leaves the application's own keys alone", () => {
+    // F1/F2/L/M/Enter/Escape belong to the shortcut table; 'n'/'s' open panels.
+    for (const key of ["F1", "F2", "l", "m", "Enter", "Escape", "n", "s", " "]) {
+      expect(overlayKeyEvent(key, "QUANTITY")).toBeNull();
+    }
+  });
+
+  it("types a quantity and a price through the machine", () => {
+    let snap = run([buy, limit]);
+    for (const k of "150") snap = reduceOrderEntry(snap, overlayKeyEvent(k, snap.state)!, LONG_CTX);
+    expect(snap.quantityInput).toBe("150");
+    snap = reduceOrderEntry(snap, { type: "SUBMIT" }, LONG_CTX);
+    expect(snap.state).toBe("LIMIT_PRICE");
+    for (const k of "1249.5") snap = reduceOrderEntry(snap, overlayKeyEvent(k, snap.state)!, LONG_CTX);
+    expect(snap.priceInput).toBe("1249.5");
+    snap = reduceOrderEntry(snap, overlayKeyEvent("Backspace", snap.state)!, LONG_CTX);
+    expect(snap.priceInput).toBe("1249.");
   });
 });

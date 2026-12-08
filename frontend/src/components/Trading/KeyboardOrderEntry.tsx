@@ -1,34 +1,61 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CornerDownLeft, Delete, Keyboard } from "lucide-react";
+import {
+  AlertCircle,
+  CornerDownLeft,
+  Delete,
+  Keyboard,
+  Loader2,
+  ShieldCheck,
+} from "lucide-react";
 import { exchangeApi } from "@/lib/api";
 import { formatINR, formatQty } from "@/lib/format";
 import {
   draftFromSnapshot,
   initialOrderEntry,
+  nextActionFor,
+  orderEntryStep,
+  orderEntryStepLabels,
+  overlayKeyEvent,
   parseQuantity,
-  promptFor,
   reduceOrderEntry,
   type OrderEntryContext,
   type OrderEntryEvent,
+  type OrderEntryResult,
   type OrderEntrySnapshot,
 } from "@/lib/orderEntryMachine";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { useTerminalStore } from "@/store/terminalStore";
 import type { SellPreview } from "@/types/exchange";
+import {
+  ContextRow,
+  KeyOption,
+  StepRail,
+  TradingOverlay,
+  ValueDisplay,
+} from "@/components/ui/TradingOverlay";
 
 interface Props {
   /** Shortcuts are only live on the terminal tab, while trading is permitted. */
   enabled: boolean;
 }
 
+const isModal = (state: OrderEntrySnapshot["state"]) =>
+  state !== "IDLE" && state !== "COMPLETED";
+
 /**
- * Keyboard-first order entry: F1/F2 → L/M → quantity → ENTER → [price → ENTER].
+ * Keyboard-first order entry.
  *
- * The workflow lives in `orderEntryMachine` (pure, unit-tested). This component
- * owns three things only: the server-provided context (position/buying power),
- * the POST, and the rendering.
+ * F1/F2 open a **centred overlay** that walks the participant through
+ * `orderEntryMachine` (pure, unit-tested): ORDER TYPE → QUANTITY → [LIMIT PRICE]
+ * → REVIEW → SUBMITTING → COMPLETED. The component owns only the server-provided
+ * context, the POST, and rendering.
+ *
+ * This is a presentation change on top of the existing machine: there is no
+ * second state machine and no second path to the exchange. The previous corner
+ * panel is now the launcher below, and its behaviour is preserved — F1/F2 still
+ * open the workflow, and the buttons still do exactly what the keys do.
  */
 export function KeyboardOrderEntry({ enabled }: Props) {
   const activeGame = useTerminalStore((s) => s.activeGame);
@@ -40,6 +67,7 @@ export function KeyboardOrderEntry({ enabled }: Props) {
   const refreshPrivateData = useTerminalStore((s) => s.refreshPrivateData);
   const refreshSymbolData = useTerminalStore((s) => s.refreshSymbolData);
   const squareOffOpen = useTerminalStore((s) => s.squareOffDialogOpen);
+  const setOrderOverlayOpen = useTerminalStore((s) => s.setOrderOverlayOpen);
 
   const [snapshot, setSnapshot] = useState<OrderEntrySnapshot>(initialOrderEntry);
   const [sellPreview, setSellPreview] = useState<SellPreview | null>(null);
@@ -48,10 +76,12 @@ export function KeyboardOrderEntry({ enabled }: Props) {
   const status = clock?.status || activeGame?.status || "LOBBY";
   const tradingLive = status === "MAIN_TRADING" || status === "SHORT_SETTLEMENT";
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
+
   const longAvailable = useMemo(() => {
     const row = portfolio?.long_holdings.find((h) => h.symbol === selectedSymbol);
     return Math.max(0, row?.available_quantity ?? 0);
   }, [portfolio, selectedSymbol]);
+
   const availableCash = Number(portfolio?.available_cash ?? 0);
   const referencePrice =
     Number(stock?.best_ask ?? stock?.market_price ?? stock?.opening_price ?? 0) || 0;
@@ -67,8 +97,39 @@ export function KeyboardOrderEntry({ enabled }: Props) {
     [longAvailable, availableCash, referencePrice, stock?.best_bid],
   );
 
-  // The server, not the browser, decides what a SELL means. Refresh whenever the
-  // workflow opens on the sell side so the prompt shows the authoritative label.
+  const dispatch = useCallback(
+    (event: OrderEntryEvent) => {
+      setSnapshot((current) => reduceOrderEntry(current, event, context));
+    },
+    [context],
+  );
+
+  // Published so the rest of the terminal knows a modal owns the screen (the
+  // launcher hides, and nothing else should start a second order surface).
+  const overlayUp = isModal(snapshot.state) || snapshot.state === "COMPLETED";
+  useEffect(() => {
+    setOrderOverlayOpen(overlayUp);
+    return () => setOrderOverlayOpen(false);
+  }, [overlayUp, setOrderOverlayOpen]);
+
+  /**
+   * The keyboard "latch" that Escape releases.
+   *
+   * Once the overlay is up the participant's next keystrokes belong to the order,
+   * not to the application (otherwise F1 would restart a half-typed order and "l"
+   * would open the watchlist). The latch stays set through the whole workflow —
+   * including SUBMITTING, where Escape must not drop an in-flight POST — and is
+   * released only by Escape, by cancelling, or by leaving the terminal.
+   */
+  const [latched, setLatched] = useState(false);
+  useEffect(() => {
+    setLatched(overlayUp);
+  }, [overlayUp]);
+  const latchRef = useRef(latched);
+  latchRef.current = latched;
+
+  // The server, not the browser, decides what a SELL means. Ask it whenever the
+  // workflow opens on the sell side so the label shown is the authoritative one.
   useEffect(() => {
     let cancelled = false;
     if (!activeGame || snapshot.side !== "SELL") {
@@ -90,15 +151,9 @@ export function KeyboardOrderEntry({ enabled }: Props) {
     };
   }, [activeGame, snapshot.side, selectedSymbol]);
 
-  const dispatch = useCallback(
-    (event: OrderEntryEvent) => {
-      setSnapshot((current) => reduceOrderEntry(current, event, context));
-    },
-    [context],
-  );
-
-  // Submit exactly once per committed draft. The machine refuses to commit twice
-  // and this guard refuses to fire twice, so a held-down Enter cannot double-trade.
+  // Submit exactly once per committed attempt. The machine refuses to commit a
+  // second time and this guard refuses to fire twice, so a held-down Enter can
+  // never place two orders.
   useEffect(() => {
     if (snapshot.state !== "SUBMITTING") return;
     if (submitGuard.current) return;
@@ -127,14 +182,25 @@ export function KeyboardOrderEntry({ enabled }: Props) {
           detail:
             res.status === "FILLED"
               ? `${formatQty(res.filled_quantity)} ${symbol} @ ${res.avg_fill_price ?? "—"}`
-              : `${formatQty(res.quantity)} ${symbol} ${res.status} · ${res.cancel_reason ?? "resting"}`,
+              : `${formatQty(res.quantity)} ${symbol} ${res.status}`,
         });
-        dispatch({ type: "SUBMITTED" });
+        // What the overlay shows is the server's answer, never a local guess.
+        const result: OrderEntryResult = {
+          intent: res.intent,
+          status: res.status,
+          symbol: res.symbol || symbol,
+          quantity: res.quantity,
+          filledQuantity: res.filled_quantity,
+          averagePrice: res.avg_fill_price ? String(res.avg_fill_price) : null,
+          sellResolution: res.sell_resolution ?? null,
+        };
+        dispatch({ type: "SUBMITTED", result });
         await refreshPrivateData();
         await refreshSymbolData(symbol);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Order rejected.";
         pushToast({ tone: "error", title: "Order rejected", detail: message });
+        // FAILED keeps the draft: the overlay stays open, the error stays visible.
         dispatch({ type: "FAILED", message });
         await refreshPrivateData();
       } finally {
@@ -143,225 +209,524 @@ export function KeyboardOrderEntry({ enabled }: Props) {
     })();
   }, [snapshot, activeGame, selectedSymbol, dispatch, pushToast, refreshPrivateData, refreshSymbolData]);
 
-  // F1/F2 are global on the terminal; L/M/ENTER/ESC belong to an active workflow.
-  const onAction = useCallback(
-    (action: Parameters<typeof dispatch>[0] extends never ? never : OrderEntryEvent["type"]) => {
+  const isSell = snapshot.side === "SELL";
+
+  /**
+   * The one entry point for both keys and buttons, so neither can drift from the
+   * other. Returns true when the key was consumed by the order workflow.
+   */
+  const perform = useCallback(
+    (action: OrderEntryEvent["type"]) => {
       switch (action) {
         case "BUY":
+        case "SELL": {
+          if (snapshot.state === "SUBMITTING") return false;
+          // Opening a side inside an active workflow switches the side without
+          // ever submitting — F1/F2 alone can never trade.
+          const wasOpen = isModal(snapshot.state) || snapshot.state === "COMPLETED";
           if (!tradingLive) {
-            pushToast({ tone: "warning", title: "Trading closed", detail: `Order entry is disabled (${status}).` });
-            return;
+            pushToast({
+              tone: "warning",
+              title: "Trading closed",
+              detail: `Order entry is disabled (${status}).`,
+            });
+            return wasOpen;
           }
-          dispatch({ type: "BUY" });
-          return;
-        case "SELL":
-          if (!tradingLive) {
-            pushToast({ tone: "warning", title: "Trading closed", detail: `Order entry is disabled (${status}).` });
-            return;
-          }
-          dispatch({ type: "SELL" });
-          return;
+          if (wasOpen) setLatched(true);
+          dispatch({ type: action });
+          return wasOpen;
+        }
         case "LIMIT":
-          dispatch({ type: "LIMIT" });
-          return;
-        case "MARKET":
-          dispatch({ type: "MARKET" });
-          return;
+        case "MARKET": {
+          // The machine itself refuses these outside the order-type step, which is
+          // what stops L/M from silently changing an order mid-entry.
+          if (snapshot.state !== "ORDER_TYPE") return false;
+          dispatch({ type: action });
+          return true;
+        }
         case "SUBMIT":
+          // Enter only means "submit" on the review step; earlier steps advance.
+          if (!isModal(snapshot.state)) return false;
           dispatch({ type: "SUBMIT" });
-          return;
+          return true;
         case "CANCEL":
+          if (snapshot.state === "IDLE") return false;
+          // Escape always releases the latch, even if the machine (correctly)
+          // refuses to cancel a submission already in flight.
+          setLatched(false);
           dispatch({ type: "CANCEL" });
-          return;
+          return true;
         default:
-          return;
+          return false;
       }
     },
-    [dispatch, tradingLive, status, pushToast],
+    [dispatch, tradingLive, status, pushToast, snapshot.state],
   );
 
   useKeyboardShortcuts({
     enabled,
-    // An unrelated modal (the square-off confirmation) owns the keyboard while open.
+    // A different modal (the square-off confirmation) owns the keyboard while open.
     blocked: !enabled || squareOffOpen,
-    onAction,
+    onAction: perform,
+    // While latched, the overlay's own keys are read even if the browser happens
+    // to have focus in a text field, so a stray click cannot cut the workflow off.
+    allowWhenFocused: () => latchRef.current,
   });
 
-  // One listener owns the keys the workflow needs *beyond* the six documented
-  // shortcuts: digits (quantity/price), Backspace, and the Enter/Escape that the
-  // prompt itself displays. It runs in the bubble phase, so the global manager
-  // (capture, F1/F2/L/M) has already had its say and preventDefault() will have
-  // stopped this one from also acting on the same event.
+  // F1/F2/L/M/Enter/Escape are owned by the shared table above (it calls
+  // preventDefault, and this handler skips prevented keys). Digits, the decimal
+  // point and Backspace are not in that table, so the overlay adds them here. The capture-phase listener is registered only while a
+  // workflow is active, and it yields to anything that already handled the key
+  // (F1/F2/L/M/Enter/Escape), so the two listeners can never double-dispatch.
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!enabled || !overlayUp) return undefined;
     const onKey = (event: KeyboardEvent) => {
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.defaultPrevented) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (squareOffOpen) return;
-      if (snapshot.state === "IDLE" || snapshot.state === "COMPLETED") return;
-
-      if (/^[0-9]$/.test(event.key)) {
-        event.preventDefault();
-        dispatch({ type: "DIGIT", value: event.key });
-      } else if (event.key === "." && snapshot.state === "LIMIT_PRICE") {
-        event.preventDefault();
-        dispatch({ type: "DIGIT", value: "." });
-      } else if (event.key === "Backspace") {
-        event.preventDefault();
-        dispatch({ type: "BACKSPACE" });
-      }
-      // Enter and Escape are in the shortcut table, so the *global* manager
-      // handles them (and preventDefaults them). This listener only adds the keys
-      // the workflow needs beyond that table: digits and Backspace.
+      // Only digits, one decimal point and Backspace are read here; every other
+      // key is left to the shared shortcut table (or to the browser, untouched).
+      const orderEvent = overlayKeyEvent(event.key, snapshot.state);
+      if (!orderEvent) return;
+      event.preventDefault();
+      dispatch(orderEvent);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [enabled, squareOffOpen, snapshot.state, dispatch]);
+    window.addEventListener("keydown", onKey, { capture: true });
+    return () => window.removeEventListener("keydown", onKey, { capture: true });
+  }, [enabled, overlayUp, squareOffOpen, snapshot.state, dispatch]);
 
-  const prompt = promptFor(snapshot);
-  const activeSide = snapshot.side;
-  const isSell = activeSide === "SELL";
-  const sideLabel =
-    !isSell ? "BUY" : sellPreview?.side_effect === "SHORT_SELL" || context.sellOpensShort
+  // ---- derived view state --------------------------------------------------
+  const sideLabel: string = !isSell
+    ? "BUY"
+    : sellPreview?.label === "SHORT SELL" || (sellPreview === null && context.sellOpensShort)
       ? "SHORT SELL"
-      : "SELL POSITION";
-  const inputValue =
+      : sellPreview?.label === "SELL POSITION" || longAvailable > 0
+        ? "SELL POSITION"
+        : "SELL";
+
+  const step = orderEntryStep(snapshot);
+  const stepLabels = orderEntryStepLabels(snapshot);
+  const side: "BUY" | "SELL" = isSell ? "SELL" : "BUY";
+  const submitting = snapshot.state === "SUBMITTING";
+  const completed = snapshot.state === "COMPLETED";
+  const typingValue =
     snapshot.state === "LIMIT_PRICE" ? snapshot.priceInput : snapshot.quantityInput;
-  const stepIndex = ["IDLE", "ORDER_TYPE", "QUANTITY", "LIMIT_PRICE", "VALIDATION", "SUBMITTING", "COMPLETED"].indexOf(
-    snapshot.state,
-  );
 
-  return (
-    <section
-      // NOTE: deliberately NOT `data-keyboard-shortcuts="off"`. This panel is the
-      // dedicated order-entry surface, so it owns digits/Enter/Escape while a
-      // workflow is active; clicking it moves focus here (tabIndex) so keystrokes
-      // land on the panel rather than the document.
-      tabIndex={-1}
-      onMouseDown={(e) => e.currentTarget.focus()}
-      className="rounded-lg border border-terminal-border bg-terminal-panel outline-none"
-      aria-label="Keyboard order entry"
-    >
-      <header className="flex items-center justify-between border-b border-terminal-border px-3 py-1.5">
-        <span className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-terminal-muted">
-          <Keyboard className="h-3 w-3" /> Keyboard Entry
-        </span>
-        <span className="text-[9px] font-bold uppercase tracking-wide text-terminal-muted">
-          {tradingLive ? "LIVE" : status}
-        </span>
-      </header>
+  // Frozen at validation, so the review screen cannot re-price itself mid-tick.
+  const pricedAt = snapshot.limitPrice ?? snapshot.referencePrice ?? 0;
+  const estimatedValue =
+    snapshot.state === "LIMIT_PRICE"
+      ? (parseQuantity(snapshot.quantityInput) ?? 0) * (Number(snapshot.priceInput) || 0)
+      : (snapshot.quantity ?? 0) * pricedAt;
 
-      <div className="space-y-2 px-3 py-2.5">
-        {/* Side + step indicator */}
+  // A backdrop click behaves like Escape: harmless mid-entry, inert mid-flight.
+  const closeOverlay = useCallback(() => {
+    if (snapshot.state === "SUBMITTING") return;
+    setLatched(false);
+    dispatch({ type: "CANCEL" });
+  }, [dispatch, snapshot.state]);
+
+  // ---- corner launcher (closed state) --------------------------------------
+  if (!overlayUp) {
+    return (
+      <section
+        className="rounded-lg border border-terminal-border bg-terminal-panel px-3 py-2"
+        aria-label="Keyboard order entry launcher"
+      >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex gap-1">
-            <button
-              type="button"
-              onClick={() => onAction("BUY")}
-              disabled={!enabled || !tradingLive}
-              className="rounded border border-emerald-500/50 bg-emerald-500/10 px-2 py-1 text-[10px] font-black uppercase tracking-wide text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
-            >
-              F1 Buy
-            </button>
-            <button
-              type="button"
-              onClick={() => onAction("SELL")}
-              disabled={!enabled || !tradingLive}
-              className="rounded border border-rose-500/50 bg-rose-500/10 px-2 py-1 text-[10px] font-black uppercase tracking-wide text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
-            >
-              F2 Sell
-            </button>
-          </div>
-          <span className="font-mono text-[10px] text-terminal-muted">
-            {selectedSymbol} · {stepIndex <= 1 ? "IDLE" : `${snapshot.state}`}
+          <span className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-terminal-muted">
+            <Keyboard className="h-3 w-3" /> Keyboard Entry
+          </span>
+          <span
+            className={`font-mono text-[9px] font-bold uppercase tracking-wide ${
+              tradingLive ? "text-emerald-400" : "text-terminal-muted"
+            }`}
+          >
+            {tradingLive ? "LIVE" : status}
           </span>
         </div>
+        <div className="mt-2 flex gap-1.5">
+          <button
+            type="button"
+            onClick={() => perform("BUY")}
+            disabled={!enabled || !tradingLive}
+            className="flex-1 rounded border border-emerald-500/50 bg-emerald-500/10 px-2 py-1.5 text-[10px] font-black uppercase tracking-wide text-emerald-300 transition-colors hover:bg-emerald-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange disabled:opacity-40"
+          >
+            F1 Buy
+          </button>
+          <button
+            type="button"
+            onClick={() => perform("SELL")}
+            disabled={!enabled || !tradingLive}
+            className="flex-1 rounded border border-rose-500/50 bg-rose-500/10 px-2 py-1.5 text-[10px] font-black uppercase tracking-wide text-rose-300 transition-colors hover:bg-rose-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange disabled:opacity-40"
+          >
+            F2 Sell
+          </button>
+        </div>
+        <p className="mt-1.5 text-[10px] leading-relaxed text-terminal-muted">
+          <Kbd>F1</Kbd>/<Kbd>F2</Kbd> opens the order overlay in the centre of the screen.
+        </p>
+      </section>
+    );
+  }
 
-        {snapshot.state === "IDLE" ? (
-          <p className="text-[11px] leading-relaxed text-terminal-muted">
-            Press <Kbd>F1</Kbd> to buy or <Kbd>F2</Kbd> to sell. SELL uses your long
-            position if you hold shares, otherwise it opens a short.
-          </p>
+  // ---- the centred overlay -------------------------------------------------
+  return (
+    <TradingOverlay
+      open
+      side={side}
+      title={isSell ? `${sideLabel} ORDER` : "BUY ORDER"}
+      subtitle={`${selectedSymbol} · ${snapshot.priceType ?? "choose type"} · ${
+        tradingLive ? "market open" : status
+      }`}
+      onClose={closeOverlay}
+      closeDisabled={submitting}
+      labelledBy="order-overlay-title"
+    >
+      <div className="space-y-3">
+        {/* Step indicator — four steps for a limit order, three for a market. */}
+        <StepRail
+          labels={stepLabels}
+          index={completed ? stepLabels.length + 1 : step.index}
+          tone={side}
+        />
+
+        {completed ? (
+          <CompletedBlock snapshot={snapshot} side={side} onClose={closeOverlay} />
         ) : (
-          <div className="space-y-1.5">
-            <p
-              className={`text-[10px] font-black uppercase tracking-widest ${
-                isSell ? "text-rose-300" : "text-emerald-300"
-              }`}
-            >
-              {sideLabel}
-            </p>
-            <pre className="whitespace-pre-wrap font-mono text-[11px] leading-snug text-white">
-              {prompt.body}
-            </pre>
+          <>
+            <div className="flex items-baseline justify-between gap-3">
+              <h3 className="font-mono text-[11px] font-black uppercase tracking-widest text-white">
+                {step.active && step.index > 0 ? `STEP ${step.index} — ` : ""}
+                {step.label}
+              </h3>
+              <span className="font-mono text-[9px] uppercase tracking-wide text-terminal-muted">
+                {selectedSymbol}
+              </span>
+            </div>
 
-            {/* The input line: shows the digits typed so far, or what is expected. */}
-            {(snapshot.state === "QUANTITY" || snapshot.state === "LIMIT_PRICE") && (
-              <div className="flex items-center justify-between rounded border border-terminal-accent/50 bg-terminal-bg px-2 py-1">
-                <span className="font-mono text-sm text-white">
-                  {inputValue || <span className="text-terminal-muted">_</span>}
-                </span>
-                <span className="font-mono text-[9px] uppercase text-terminal-muted">
-                  {snapshot.state === "LIMIT_PRICE" ? "limit price" : "shares"}
-                </span>
+            {snapshot.state === "ORDER_TYPE" ? (
+              <OrderTypeStep snapshot={snapshot} side={side} isSell={isSell} perform={perform} />
+            ) : snapshot.state === "QUANTITY" ? (
+              <QuantityStep value={snapshot.quantityInput} side={side} />
+            ) : snapshot.state === "LIMIT_PRICE" ? (
+              <LimitPriceStep
+                value={snapshot.priceInput}
+                side={side}
+                quantity={snapshot.quantity ?? 0}
+                bestBid={context.bestBid ?? null}
+                referencePrice={referencePrice}
+              />
+            ) : snapshot.state === "VALIDATION" ? (
+              <ReviewStep
+                snapshot={snapshot}
+                side={side}
+                isSell={isSell}
+                sideLabel={sideLabel}
+                estimatedValue={estimatedValue}
+                availableCash={availableCash}
+                longAvailable={longAvailable}
+                sellPreview={sellPreview}
+              />
+            ) : (
+              <div className="flex items-center gap-2 rounded border border-terminal-border bg-terminal-bg px-3 py-3 font-mono text-xs text-terminal-muted">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Sending the order to the exchange…
               </div>
             )}
 
-            <p className="font-mono text-[9px] uppercase tracking-wide text-terminal-muted">
-              {prompt.hint}
-            </p>
-          </div>
-        )}
+            {/* The next expected key command, always on screen. */}
+            <div className="flex items-center justify-between gap-3 rounded border border-terminal-border bg-[#070A10] px-3 py-2">
+              <span className="font-mono text-[11px] text-slate-200">{nextActionFor(snapshot)}</span>
+              <KeyHints state={snapshot.state} />
+            </div>
 
-        {/* Live context the participant needs to size the order safely. */}
-        <dl className="grid grid-cols-2 gap-x-2 gap-y-1 border-t border-terminal-border/60 pt-2 text-[10px]">
-          <dt className="text-terminal-muted">Buying power</dt>
-          <dd className="text-right font-mono text-white">{formatINR(availableCash)}</dd>
-          <dt className="text-terminal-muted">Long position</dt>
-          <dd className="text-right font-mono text-white">{formatQty(longAvailable)} shares</dd>
-          <dt className="text-terminal-muted">Max sellable</dt>
-          <dd className="text-right font-mono text-white">{formatQty(longAvailable)}</dd>
-          {snapshot.state !== "IDLE" && snapshot.priceType === "LIMIT" && (
-            <>
-              <dt className="text-terminal-muted">Est. value</dt>
-              <dd className="text-right font-mono text-white">
-                {formatINR(
-                  (snapshot.limitPrice ?? parseQuantity(snapshot.quantityInput) ?? 0) *
-                    (snapshot.limitPrice ?? 0),
+            {/* Validation errors stay inside the overlay; the overlay never closes. */}
+            {snapshot.error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-[11px] leading-relaxed text-rose-200"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>{snapshot.error}</span>
+              </div>
+            )}
+
+            {/* The numbers needed to size the order safely. */}
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-1 rounded border border-terminal-border/70 bg-terminal-panel px-3 py-2 text-[10px]">
+              <ContextRow label="Buying power" value={formatINR(availableCash)} />
+              <ContextRow label="Long position" value={`${formatQty(longAvailable)} sh`} />
+              <ContextRow
+                label={isSell ? "Max long sell" : "Live ask"}
+                value={
+                  isSell
+                    ? `${formatQty(longAvailable)} sh`
+                    : referencePrice > 0
+                      ? `₹${referencePrice.toFixed(2)}`
+                      : "—"
+                }
+              />
+              <ContextRow
+                label={isSell ? "Est. proceeds" : "Est. cost"}
+                value={estimatedValue > 0 ? formatINR(estimatedValue) : "—"}
+              />
+            </dl>
+
+            {/* The keyboard is primary; the mouse is an equal alternative. */}
+            <div className="flex items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => perform("SUBMIT")}
+                disabled={submitting || snapshot.state === "ORDER_TYPE"}
+                className={`flex items-center justify-center gap-1.5 rounded px-3 py-2 text-[11px] font-black uppercase tracking-wide text-black transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange disabled:cursor-not-allowed disabled:opacity-40 ${
+                  side === "BUY"
+                    ? "bg-emerald-500 hover:bg-emerald-400"
+                    : "bg-rose-500 hover:bg-rose-400"
+                }`}
+              >
+                {submitting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CornerDownLeft className="h-3.5 w-3.5" />
                 )}
-              </dd>
-            </>
-          )}
-        </dl>
-
-        {snapshot.error && (
-          <p className="rounded border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-200">
-            {snapshot.error}
-          </p>
-        )}
-
-        {(snapshot.state === "VALIDATION" || snapshot.state === "SUBMITTING") && (
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => dispatch({ type: "SUBMIT" })}
-              disabled={snapshot.state === "SUBMITTING"}
-              className="flex flex-1 items-center justify-center gap-1 rounded border border-terminal-accent bg-terminal-accent/20 px-2 py-1 text-[10px] font-black uppercase tracking-wide text-white disabled:opacity-50"
-            >
-              <CornerDownLeft className="h-3 w-3" />
-              {snapshot.state === "SUBMITTING" ? "Submitting" : "Confirm"}
-            </button>
-            <button
-              type="button"
-              onClick={() => dispatch({ type: "CANCEL" })}
-              className="flex items-center gap-1 rounded border border-terminal-border px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-terminal-muted hover:text-white"
-            >
-              <Delete className="h-3 w-3" /> Cancel
-            </button>
-          </div>
+                {snapshot.state === "VALIDATION" ? "Submit order" : "Continue"}
+              </button>
+              <button
+                type="button"
+                onClick={closeOverlay}
+                disabled={submitting}
+                className="flex items-center justify-center gap-1.5 rounded border border-terminal-border px-3 py-2 text-[11px] font-bold uppercase tracking-wide text-terminal-muted transition-colors hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange disabled:opacity-40"
+              >
+                <Delete className="h-3.5 w-3.5" /> Cancel
+              </button>
+              <span className="ml-auto flex items-center gap-1 font-mono text-[9px] uppercase tracking-wide text-terminal-muted">
+                <ShieldCheck className="h-3 w-3" /> server-validated
+              </span>
+            </div>
+          </>
         )}
       </div>
-    </section>
+    </TradingOverlay>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------
+
+function OrderTypeStep({
+  snapshot,
+  side,
+  isSell,
+  perform,
+}: {
+  snapshot: OrderEntrySnapshot;
+  side: "BUY" | "SELL";
+  isSell: boolean;
+  perform: (action: OrderEntryEvent["type"]) => unknown;
+}) {
+  return (
+    <div className="space-y-2">
+      <p className="text-[13px] text-slate-200">
+        {isSell ? "How would you like to sell?" : "How would you like to buy?"}
+      </p>
+      <div className="flex gap-2">
+        <KeyOption
+          hotkey="L"
+          label="Limit"
+          description="Set your own price"
+          selected={snapshot.priceType === "LIMIT"}
+          tone={side}
+          onSelect={() => perform("LIMIT")}
+        />
+        <KeyOption
+          hotkey="M"
+          label="Market"
+          description="Fill at the best price now"
+          selected={snapshot.priceType === "MARKET"}
+          tone={side}
+          onSelect={() => perform("MARKET")}
+        />
+      </div>
+    </div>
+  );
+}
+
+function QuantityStep({ value, side }: { value: string; side: "BUY" | "SELL" }) {
+  return (
+    <div className="space-y-1.5">
+      <p className="text-[13px] text-slate-200">Enter number of shares</p>
+      <ValueDisplay value={value} placeholder="0" unit="SHARES" tone={side} />
+    </div>
+  );
+}
+
+function LimitPriceStep({
+  value,
+  side,
+  quantity,
+  bestBid,
+  referencePrice,
+}: {
+  value: string;
+  side: "BUY" | "SELL";
+  quantity: number;
+  bestBid: number | null;
+  referencePrice: number;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <p className="text-[13px] text-slate-200">
+        Enter limit price{" "}
+        <span className="font-mono text-[11px] text-terminal-muted">
+          for {formatQty(quantity)} shares
+        </span>
+      </p>
+      <ValueDisplay value={value} placeholder="0.00" unit="₹ / SHARE" tone={side} />
+      <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wide text-terminal-muted">
+        <span>
+          Reference{" "}
+          <span className="text-slate-200">
+            {referencePrice > 0 ? `₹${referencePrice.toFixed(2)}` : "—"}
+          </span>
+        </span>
+        {bestBid !== null && (
+          <span>
+            Bid <span className="text-slate-200">₹{bestBid.toFixed(2)}</span>
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ReviewStep({
+  snapshot,
+  side,
+  isSell,
+  sideLabel,
+  estimatedValue,
+  availableCash,
+  longAvailable,
+  sellPreview,
+}: {
+  snapshot: OrderEntrySnapshot;
+  side: "BUY" | "SELL";
+  isSell: boolean;
+  sideLabel: string;
+  estimatedValue: number;
+  availableCash: number;
+  longAvailable: number;
+  sellPreview: SellPreview | null;
+}) {
+  return (
+    <div className="space-y-2">
+      <p className="text-[13px] text-slate-200">Review the order, then press Enter to submit.</p>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded border border-terminal-borderBright bg-terminal-bg px-3 py-2.5 font-mono text-[11px]">
+        <ContextRow
+          label="Action"
+          value={sideLabel}
+          tone={side === "BUY" ? "text-emerald-300" : "text-rose-300"}
+        />
+        <ContextRow label="Type" value={snapshot.priceType ?? "—"} />
+        <ContextRow label="Quantity" value={`${formatQty(snapshot.quantity ?? 0)} shares`} />
+        <ContextRow
+          label="Price"
+          value={snapshot.limitPrice !== null ? `₹${snapshot.limitPrice.toFixed(2)}` : "Market"}
+        />
+        <ContextRow
+          label={isSell ? "Est. proceeds" : "Est. cost"}
+          value={estimatedValue > 0 ? formatINR(estimatedValue) : "—"}
+        />
+        <ContextRow label="Buying power" value={formatINR(availableCash)} />
+        {isSell && <ContextRow label="Long available" value={`${formatQty(longAvailable)} sh`} />}
+      </dl>
+      {isSell && sellPreview?.reason && (
+        <p className="rounded border border-terminal-border bg-terminal-panel px-3 py-2 font-mono text-[10px] leading-relaxed text-terminal-muted">
+          {sellPreview.reason}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function CompletedBlock({
+  snapshot,
+  side,
+  onClose,
+}: {
+  snapshot: OrderEntrySnapshot;
+  side: "BUY" | "SELL";
+  onClose: () => void;
+}) {
+  const result = snapshot.result;
+  const label =
+    result?.intent === "SHORT_SELL"
+      ? "SHORT SELL"
+      : result?.intent === "SELL_LONG"
+        ? "SELL"
+        : result?.intent === "BUY_LONG"
+          ? "BUY"
+          : side;
+  return (
+    <div className="space-y-2" role="status" aria-live="polite">
+      <div className="flex items-center gap-2">
+        <span
+          className={`flex h-6 w-6 items-center justify-center rounded-full ${
+            side === "BUY" ? "bg-emerald-500/20" : "bg-rose-500/20"
+          }`}
+        >
+          <CornerDownLeft
+            className={`h-3.5 w-3.5 ${side === "BUY" ? "text-emerald-300" : "text-rose-300"}`}
+          />
+        </span>
+        <h3 className="font-mono text-[12px] font-black uppercase tracking-widest text-white">
+          {label} {result?.status ?? "SUBMITTED"}
+        </h3>
+      </div>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded border border-terminal-borderBright bg-terminal-bg px-3 py-2.5 font-mono text-[11px]">
+        <ContextRow label="Symbol" value={result?.symbol ?? "—"} />
+        <ContextRow label="Order qty" value={`${formatQty(result?.quantity ?? 0)} sh`} />
+        <ContextRow label="Filled" value={`${formatQty(result?.filledQuantity ?? 0)} sh`} />
+        <ContextRow
+          label="Avg price"
+          value={result?.averagePrice ? `₹${result.averagePrice}` : "—"}
+        />
+      </dl>
+      {result?.sellResolution && (
+        <p className="rounded border border-terminal-border bg-terminal-panel px-3 py-2 font-mono text-[10px] leading-relaxed text-terminal-muted">
+          {result.sellResolution}
+        </p>
+      )}
+      <div className="flex gap-2 pt-0.5">
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded bg-terminal-elevated px-3 py-2 text-[11px] font-black uppercase tracking-wide text-white transition-colors hover:bg-terminal-borderBright focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange"
+        >
+          Close
+        </button>
+        <span className="self-center font-mono text-[10px] uppercase tracking-wide text-terminal-muted">
+          ESC closes · F1/F2 for another order
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function KeyHints({ state }: { state: OrderEntrySnapshot["state"] }) {
+  if (state === "ORDER_TYPE") {
+    return (
+      <span className="flex shrink-0 items-center gap-1">
+        <Kbd>L</Kbd>
+        <Kbd>M</Kbd>
+      </span>
+    );
+  }
+  return (
+    <span className="flex shrink-0 items-center gap-1">
+      <Kbd>ENTER</Kbd>
+    </span>
   );
 }
 

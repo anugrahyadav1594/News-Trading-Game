@@ -36,3 +36,49 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: #ff6b00;
 }
+
+/* ---------------------------------------------------------------------------
+   Trading overlay transitions.
+   Deliberately short (120–140 ms) and non-oscillating: a dialog that slides or
+   bounces would be distracting on a trading screen. `prefers-reduced-motion`
+   removes them entirely.
+   --------------------------------------------------------------------------- */
+@keyframes overlay-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes overlay-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes caret-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

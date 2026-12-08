@@ -64,6 +64,13 @@ interface TerminalState {
    * shortcuts stand down so a stray F1/F2 cannot fire behind a dialog.
    */
   squareOffDialogOpen: boolean;
+  /**
+   * True while the central keyboard order overlay is on screen. The corner
+   * launcher hides itself and the terminal stops treating the panel as the
+   * primary order entry, so there is exactly one order surface at a time.
+   */
+  orderOverlayOpen: boolean;
+  setOrderOverlayOpen: (open: boolean) => void;
   setSquareOffDialogOpen: (open: boolean) => void;
 
   setActiveTab: (tab: PlayerTab) => void;
@@ -287,6 +294,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     quantity: "10",
   },
   squareOffDialogOpen: false,
+  orderOverlayOpen: false,
+  setOrderOverlayOpen: (open) => set({ orderOverlayOpen: open }),
   setSquareOffDialogOpen: (open) => set({ squareOffDialogOpen: open }),
 
   setActiveTab: (tab) => set({ activeTab: tab }),

@@ -348,3 +348,20 @@ checked at reducer/listener/build level and by rendered-string inspection of the
 page, not by driving a real browser. The workbook has no volume column, so "preserve
 OHLCV" is "preserve OHLC", and with one workbook only one of the five equities has a
 tape — the rest hold their seeded opening price flat.
+
+## Round 6 — central context-aware keyboard overlay (UI/UX only)
+
+* F1/F2 now open a centred modal overlay (portal, translucent backdrop, chart still
+  visible) instead of filling the corner panel; the corner card remains a launcher.
+* Step model surfaced in the UI: SELECT TYPE → ENTER QTY → LIMIT PRICE (skipped for
+  market) → REVIEW / SUBMIT, with the current action, entered values and the next
+  expected key always on screen; sell label is position-aware and server-derived.
+* Safety: Escape never submits and is inert while `SUBMITTING`; no duplicate POSTs
+  (machine + `submitGuard`); errors stay inside the overlay; the receipt prints only
+  the server's result. Focus trap, focus restoration, `aria-hidden` background,
+  visible focus rings, reduced-motion support.
+* No trading logic touched: one state machine, same API payloads, same execution.
+* Verified: `tsc` clean, vitest 6 files / 95 tests, production build ok, and a live
+  replay game through the frontend proxy (BUY/LIMIT/SELL, oversell → 422).
+* Not verified: browser interaction (no Chromium downloadable here) and lint (the
+  repository has no ESLint config).

@@ -24,6 +24,7 @@ export default function TradingTerminalPage() {
   const activeTab = useTerminalStore((s) => s.activeTab);
   const loadGamesAndSelectDefault = useTerminalStore((s) => s.loadGamesAndSelectDefault);
   const disconnectStream = useTerminalStore((s) => s.disconnectStream);
+  const orderOverlayOpen = useTerminalStore((s) => s.orderOverlayOpen);
 
   useEffect(() => {
     hydrate();
@@ -54,7 +55,10 @@ export default function TradingTerminalPage() {
   }
 
   return (
-    <div className="min-h-screen bg-terminal-bg flex flex-col">
+    // `terminal-root` is what the order overlay marks aria-hidden while it is up:
+    // the overlay itself is portalled to <body>, so the entire application behind
+    // it becomes invisible to assistive tech without hiding the dialog too.
+    <div id="terminal-root" className="min-h-screen bg-terminal-bg flex flex-col">
       <SimulationBanner />
       <TopCommandBar />
 
@@ -78,7 +82,19 @@ export default function TradingTerminalPage() {
             {/* Right Column (3 cols): L2 Order Book, click-through ticket, keyboard entry */}
             <div className="lg:col-span-3 space-y-2.5">
               <OrderBookLadder />
-              <OrderTicket />
+              {/* While the keyboard overlay is open it is the only order surface:
+                  the click-through ticket goes inert rather than competing for
+                  clicks and keystrokes behind the dialog. */}
+              <div
+                className={
+                  orderOverlayOpen
+                    ? "pointer-events-none opacity-40 transition-opacity"
+                    : "transition-opacity"
+                }
+                aria-hidden={orderOverlayOpen || undefined}
+              >
+                <OrderTicket />
+              </div>
               <KeyboardOrderEntry enabled />
             </div>
           </div>

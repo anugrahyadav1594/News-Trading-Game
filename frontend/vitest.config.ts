@@ -13,7 +13,12 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    environmentMatchGlobs: [["**/*.dom.test.ts", "jsdom"]],
-    include: ["src/__tests__/**/*.test.ts"],
+    // Anything with `.dom.` in its name runs in jsdom (listeners, focus, portals,
+    // rendered components); everything else stays in plain node.
+    environmentMatchGlobs: [
+      ["**/*.dom.test.ts", "jsdom"],
+      ["**/*.dom.test.tsx", "jsdom"],
+    ],
+    include: ["src/__tests__/**/*.test.ts", "src/__tests__/**/*.test.tsx"],
   },
 });
