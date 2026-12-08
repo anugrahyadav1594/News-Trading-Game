@@ -365,3 +365,6 @@ tape — the rest hold their seeded opening price flat.
   replay game through the frontend proxy (BUY/LIMIT/SELL, oversell → 422).
 * Not verified: browser interaction (no Chromium downloadable here) and lint (the
   repository has no ESLint config).
+* Upstream `data5` swapped the 540-row workbook for five 540-row CSVs: no code change
+  needed (the importer already accepts `.csv` and scans both folders). Verified
+  540/0 per file, replay prefix exact, and reference price unchanged after a fill.

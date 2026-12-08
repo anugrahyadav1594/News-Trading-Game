@@ -154,3 +154,34 @@ component sends:
   footer legend is below the fold until the participant scrolls.
 * `/preview/order-overlay` is a design reference, not part of the application
   flow — it is unlinked and renders no live data.
+
+## 8. Addendum — the new CSV datasets (upstream commit `21a01f2`, "data5")
+
+The branch owner replaced the 540-row workbook with five 540-row CSV sets
+(`data/market/historical/MTT_Set_01…05_*.csv`, header `Candle,Open,High,Low,Close`)
+and removed `data/market/MTT_540_Intraday_OHLC_Updated.xlsx`. No ingestion change was
+needed: `SUPPORTED_SUFFIXES` already lists `.csv` and `source_workbooks()` scans both
+`data/market` and `data/market/historical`.
+
+Verified against the new files:
+
+| File | Accepted | Rejected |
+| ---- | -------- | -------- |
+| `MTT beta data.xlsx` | 478 | 0 |
+| `MTT_Set_01_Bullish_Recovery.csv` | 540 | 0 |
+| `MTT_Set_02_Volatile_Rally.csv` | 540 | 0 |
+| `MTT_Set_03_Staircase_Bull.csv` | 540 | 0 |
+| `MTT_Set_04_Deep_Pullback_Recovery.csv` | 540 | 0 |
+| `MTT_Set_05_Choppy_Bullish.csv` | 540 | 0 |
+
+Live replay of `MTT_Set_02_Volatile_Rally.csv` through the frontend proxy, with the
+overlay's exact order payload:
+
+* 61 served candles, all `is_synthetic: false`, byte-equal to the CSV prefix;
+* reference 969.87 → **unchanged** 969.87 after a 150-share market BUY;
+* live 969.87 → 975.50 (+0.58 %), i.e. the bounded impact moved only from the fill;
+* backend suite: **125 passed** with the new data in the tree.
+
+Note for future scripts: the admin APIs validate `name` (≥3 chars) and `reason`
+(≥3 chars), so a short literal silently turns the market-data assignment into a 422
+and the game then replays the default 625/800 prices. Check the response, as below.
