@@ -410,6 +410,15 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
         status=OrderStatus.OPEN.value, is_forced_liquidation=is_forced_liquidation,
         expires_at=now+timedelta(seconds=req.expires_in_sec) if req.expires_in_sec else None)
     session.add(order); await session.flush()
+    # Same event vocabulary as the legacy CDA path, so an operator reads one log
+    # whichever kind of game is running.
+    from app.modules.observability import trading_events as obs
+
+    obs.order_submitted(
+        game_id=game_id, symbol=stock.symbol, participant_id=game_participant_id,
+        order_id=order.id, side=side, intent=intent, quantity=order.quantity,
+        price=limit if limit is not None else collar,
+    )
     pf, holding, short = await _accounts(session, game_participant_id, stock.id)
     pool = await _pool(session, game_id, stock.id)
     if deferred_sell:
@@ -444,6 +453,12 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
         order.status = OrderStatus.CANCELLED.value; order.cancel_reason = "LIMIT_NOT_MARKETABLE"; order.updated_at = now
     else:
         order.status = OrderStatus.OPEN.value
+        obs.order_resting(
+            game_id=game_id, symbol=stock.symbol,
+            participant_id=game_participant_id, order_id=order.id, side=side,
+            quantity=order.quantity, remaining=order.remaining_quantity,
+            limit_price=order.limit_price,
+        )
     await session.flush()
     value = await compute_participant_valuation(session, game_id=game_id,
         game_participant_id=game_participant_id, initial_net_worth=game.initial_net_worth)

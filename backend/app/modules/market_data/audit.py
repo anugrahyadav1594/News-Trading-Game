@@ -120,6 +120,13 @@ async def record_tick(session: AsyncSession, audit: TickAudit) -> None:
     """
     if not REPLAY_AUDIT_ENABLED:
         return
+    # The row is written inside a SAVEPOINT. A swallowed exception is not enough:
+    # in PostgreSQL the *transaction* is already aborted from the moment the
+    # statement fails, so the next statement on the caller's session (the
+    # playback's own UPDATEs) would raise "current transaction is aborted" and the
+    # whole tape would die. Rolling back to the savepoint discards only the audit
+    # row and leaves the transaction healthy.
+    savepoint = await session.begin_nested()
     try:
         statement = (
             pg_insert(ReplayAuditTick)
@@ -174,9 +181,11 @@ async def record_tick(session: AsyncSession, audit: TickAudit) -> None:
             )
         )
         await session.execute(statement)
+        await savepoint.commit()
     except Exception:  # noqa: BLE001 - diagnostics must never break the tape
         # The caller's transaction is already in flight; a failure here would roll
-        # the tape back. Swallow and report instead.
+        # the tape back. Discard only this row and report instead.
+        await savepoint.rollback()
         logger.exception(
             "replay audit write failed game=%s symbol=%s tick=%s",
             audit.game_id,

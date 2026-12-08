@@ -11,7 +11,9 @@ from app.api.deps import (
     get_idempotency_key,
 )
 from app.core.decimal_utils import to_dec
-from app.core.exceptions import ResourceNotFoundError, SellExceedsLongPositionError
+from app.core.exceptions import (
+    ExchangeError, ResourceNotFoundError, SellExceedsLongPositionError,
+)
 from app.db.retry import run_with_deadlock_retry
 from app.db.session import atomic_tx, get_db_session
 from app.models.enums import GameStatus
@@ -42,6 +44,7 @@ from app.modules.matching.service import (
     resolve_sell_intent,
     serialize_order,
 )
+from app.modules.observability.trading_events import order_rejected
 from app.modules.realtime.hub import ws_hub
 from app.modules.shorting.service import compute_short_position_metrics
 from app.modules.tournament.service import compute_clock_state
@@ -270,9 +273,21 @@ async def api_place_order(
                 idempotency_key=idem_key,
             )
 
-    order_resp, trades, affected = await run_with_deadlock_retry(
-        _submit, label=f"order submit {game_id}"
-    )
+    try:
+        order_resp, trades, affected = await run_with_deadlock_retry(
+            _submit, label=f"order submit {game_id}"
+        )
+    except ExchangeError as exc:
+        # Every refusal the player actually sees is recorded with the same code
+        # the API returns, so "why was my order rejected?" is answerable from the
+        # log alone -- for validation, inventory, phase and margin alike.
+        order_rejected(
+            game_id=game_id, symbol=getattr(req, "symbol", "") or "",
+            participant_id=participant_id, code=exc.code,
+            reason=exc.message, quantity=getattr(req, "quantity", None),
+            intent=getattr(req, "intent", None),
+        )
+        raise
     async with atomic_tx(session):
         affected_set = set(affected) | {participant_id}
         await _notify_after_order_change(

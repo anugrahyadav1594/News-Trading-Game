@@ -708,17 +708,24 @@ class BackgroundEngineLoops:
 
     async def _audit_tick(self, session, *, game, stock, ref, state, market_sec, now) -> None:
         """Classify and persist this tick's replay diagnostics."""
+        def candle_price(key: str) -> Decimal | None:
+            # ``state.current`` is the chart payload: it is deliberately float
+            # shaped because it goes to the browser. For the audit we go
+            # float -> str -> Decimal, which recovers the 4-decimal source value
+            # exactly (an OHLC price has few significant digits). ``to_dec``
+            # refuses floats outright, and rightly so, so it is not used here.
+            if not state.current:
+                return None
+            value = state.current.get(key)
+            return None if value is None else to_dec(str(value))
+
         try:
             observation = ReplayObservation(
                 source_sequence=getattr(state, "source_sequence_no", None),
                 previous_sequence=getattr(state, "previous_sequence_no", None),
                 previous_close=getattr(state, "prior_close", None),
-                current_open=(
-                    to_dec(state.current.get("open")) if state.current else None
-                ),
-                current_close=(
-                    to_dec(state.current.get("close")) if state.current else None
-                ),
+                current_open=candle_price("open"),
+                current_close=candle_price("close"),
                 served_price=state.market_price,
                 reference_price=(
                     state.impact.reference_price if state.impact is not None else None
@@ -743,12 +750,8 @@ class BackgroundEngineLoops:
                     previous_sequence=observation.previous_sequence,
                     previous_close=observation.previous_close,
                     current_open=observation.current_open,
-                    current_high=(
-                        to_dec(state.current.get("high")) if state.current else None
-                    ),
-                    current_low=(
-                        to_dec(state.current.get("low")) if state.current else None
-                    ),
+                    current_high=candle_price("high"),
+                    current_low=candle_price("low"),
                     current_close=observation.current_close,
                     reference_price=observation.reference_price,
                     live_price=observation.live_price,

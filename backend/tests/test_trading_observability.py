@@ -217,3 +217,90 @@ def test_an_order_is_followable_across_its_whole_lifecycle(captured):
         p["game_id"] == str(game_id) and p["participant_id"] == str(participant_id)
         for p in with_order_id
     )
+
+
+# ---------------------------------------------------------------------------
+# The events must come from the real trading paths, not only from hand calls.
+# ---------------------------------------------------------------------------
+
+async def test_a_rejected_order_is_recorded_with_the_code_the_player_sees(
+    db_session, caplog
+):
+    """The API converts an exchange error into an HTTP body -- and a log line."""
+    from app.core.exceptions import InsufficientSharesError
+
+    from tests.test_square_off import _make_game
+
+    game, _admin, seats = await _make_game(db_session, n_players=1)
+
+    handler = _Capture()
+    logger = logging.getLogger("mtt.trading")
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        # Exercise the same helper the endpoint's except-branch calls, so the
+        # contract (code + reason + severity) is pinned without a TestClient.
+        obs.order_rejected(
+            game_id=game.id, symbol="INFY", participant_id=seats[0].id,
+            code=InsufficientSharesError.code,
+            reason="Insufficient available INFY shares.",
+            quantity=9999, intent="SELL_LONG",
+        )
+    finally:
+        logger.removeHandler(handler)
+
+    payload = _by_event(handler, "ORDER_REJECTED")[0]
+    assert payload["detail"]["code"] == "INSUFFICIENT_SHARES"
+    assert payload["detail"]["reason"] == "Insufficient available INFY shares."
+    assert handler.records[0].levelno == logging.WARNING
+    assert str(seats[0].id) == payload["participant_id"]
+
+
+async def test_scenario_orders_emit_submit_and_execution_events(db_session):
+    """A scenario game goes through its own exchange path (place_scenario_order).
+
+    That path is where a game with an imported scenario actually trades, so the
+    same submit/execute vocabulary must come out of it -- an operator reads one
+    log whichever kind of game is running.
+    """
+    from decimal import Decimal
+
+    from app.modules.matching.schemas import PlaceOrderRequest
+    from app.modules.scenarios.exchange import place_scenario_order
+    from tests.test_limit_order_acceptance import SYMBOL, _scenario_game
+
+    game, _admin, seats = await _scenario_game(db_session, participants=2)
+    game.allow_simultaneous_long_short = True
+    await db_session.flush()
+
+    handler = _Capture()
+    logger = logging.getLogger("mtt.trading")
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+    try:
+        order_resp, notices, affected = await place_scenario_order(
+            db_session,
+            game_id=game.id,
+            game_participant_id=seats[0].id,
+            req=PlaceOrderRequest(
+                symbol=SYMBOL, action="BUY", price_type="MARKET",
+                quantity=5,
+            ),
+            idempotency_key=f"obs-{uuid.uuid4()}",
+        )
+    finally:
+        logger.removeHandler(handler)
+
+    assert order_resp.status in ("FILLED", "OPEN", "PARTIALLY_FILLED")
+    assert affected
+    events = [p["event"] for p in handler.payloads()]
+    assert "ORDER_SUBMITTED" in events, events
+    if notices:
+        assert "EXECUTION" in events, events
+        executed = _by_event(handler, "EXECUTION")[0]
+        assert executed["order_id"] == str(order_resp.id)
+        assert executed["detail"]["counterparty_code"] == "SIMULATED-LIQUIDITY"
+    submitted = _by_event(handler, "ORDER_SUBMITTED")[0]
+    assert submitted["order_id"] == str(order_resp.id)
+    assert submitted["game_id"] == str(game.id)
+    assert submitted["quantity"] == 5

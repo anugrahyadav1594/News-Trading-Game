@@ -368,3 +368,120 @@ tape — the rest hold their seeded opening price flat.
 * Upstream `data5` swapped the 540-row workbook for five 540-row CSVs: no code change
   needed (the importer already accepts `.csv` and scans both folders). Verified
   540/0 per file, replay prefix exact, and reference price unchanged after a fill.
+
+## Round 8 — the seven priorities from `requiremnts tpo implement.txt`
+
+Status of every claim below is backed by a command that was actually run at the end of
+the round. Anything not verified is listed in §8.9.
+
+| # | Priority | Where | Result |
+|---|---|---|---|
+| 1 | Chart must follow the live edge, never drift during a replay | `lib/chartViewport.ts`, `MarketLineChart.tsx` | exact |
+| 2 | Replay must be provably exact, and a jump explained by data not speculation | `market_data/{playback,diagnostics,audit}.py`, `ReplayAuditTick`, admin diagnostics API | proven |
+| 3 | A LIMIT order is a constraint, not a display value | `matching/status_machine.py`, `matching/service.py`, `scenarios/exchange.py` | proven |
+| 4 | Long and short in one stock are independent positions — never netted | `matching/square_off.py`, `orders.position_side/position_id`, migration `0011` | proven |
+| 5 | Terminal tells the truth: no optimistic rows, explicit rejections, honest reconnect | `lib/orderFeedback.ts`, `terminalStore.ts`, order ticket + keyboard entry | proven |
+| 6 | 2 / 5 / 15 / 50 concurrent seats | `tests/test_multiplayer_regression.py` | proven |
+| 7 | Structured, correlated, credential-free diagnostics | `modules/observability/trading_events.py` | proven |
+
+### 8.1 Chart auto-scroll (P1)
+
+Root cause: the viewport was unconditionally scrolled to "now" on every update while a
+second path shifted the visible range on each new bar, so the two fought and the chart
+drifted. The contract is now explicit — `liveEdgeIndex = dataLength - 1 + rightOffset(4)`
+with `EDGE_TOLERANCE_BARS = 0.5`. Only a user drag leaves the edge; a programmatic
+update, a reconnect snapshot or a symbol switch re-attaches. 12 viewport unit tests.
+
+### 8.2 Replay exactness and audit (P2)
+
+* 100 consecutive instants: sequences **21…120**, CSV-equal OHLC to 4 dp, no duplicate
+  and no skipped sequence; with zero flow, `live_price == reference_price` exactly.
+* Dataset continuity: `open[i] == close[i-1]` for all 539 transitions in each of the five
+  CSVs (worst close→close move 11.12 on `Set_05`), so no *source* gaps exist in the data.
+* `ReplayAuditTick` + a pure classifier
+  (`NONE / SOURCE_GAP / SEQUENCE_GAP / SEQUENCE_REPEAT / PRICE_MISMATCH /
+  IMPACT_WITHOUT_FILL`, gap threshold 0.15 %, price tolerance 1e-4) answer "was that the
+  data or the engine?" from stored rows. `GET
+  /admin/games/{id}/market-data/diagnostics` returns the rows plus a summary whose
+  `engine_defects` must be zero; `replay_source_gap` is informational only.
+
+### 8.3 Limit orders (P3)
+
+Price bound honoured, the aggressor pays the resting price, strict price-time priority,
+partial fills, remainder keeps priority, no double or over fill, no fill after cancel —
+all asserted in `tests/test_limit_order_acceptance.py` (16 cases), and the 50-seat sweep
+re-proves price-time priority at scale.
+
+### 8.4 Independent long and short books (P4)
+
+`position_id = "{game8}:{stock8}:{LONG|SHORT}"`, `orders.position_side/position_id`,
+migration `20261208_0011`. Closing one side leaves the other side's borrow, proceeds and
+margin untouched; with both sides open and no side named the server **refuses to guess**
+(422 with the exact message) instead of netting `long - short`.
+
+### 8.5 Honest terminal feedback (P5)
+
+No row appears until the server confirms it. Tones: FILLED → success, PARTIAL/CANCELLED/
+EXPIRED → warning, REJECTED → error, resting → info. A rejection shows `code`, the server
+message and a labelled hint (`{error:{code,message,details}}` handled, plus the plain
+`Error` fallback). Reconnect reports drift against the authoritative snapshot instead of
+merging stale rows. 17 tests in `order_feedback.test.ts`.
+
+### 8.6 Scale to 50 seats (P6)
+
+`tests/test_multiplayer_regression.py` (9 cases): cohorts of **2 / 5 / 15 / 50** trade
+across symbols with per-seat cash, per-seat valuations, shared marks and accounting
+invariants intact; 50 resting sellers of one share, then a 10-share sweep → contiguous
+lowest sequences, `avg_fill_price = 1500.0000`, unique sequence numbers, own order
+excluded by self-trade prevention; a private frame reaches only its owner; repeated reads
+are identical; `playback_stock` at one instant agrees across readers.
+
+**Do not raise the replica count.** The simulation itself is already multi-instance safe
+(PostgreSQL advisory lock elects one leader, the second replica stands by), but
+`RealtimeGameHub` fans out only to its in-process `_connections_by_game` and
+`redis_bus` has no subscriber, so a participant on a second replica would see a frozen
+market. The finding is asserted in `test_multi_instance_safety_analysis`; the fix would be
+a Redis pub/sub bridge, deliberately not implemented here.
+
+### 8.7 Diagnostics (P7)
+
+One JSON object per event on the `mtt.trading` logger, sharing the replay audit's
+correlation keys (`game_id`, `symbol`, `participant_id`, `order_id`, `trade_id`,
+`position_side`, `position_id`), so `grep <order_id>` reconstructs the whole lifecycle.
+Events: `ORDER_SUBMITTED`, `ORDER_REJECTED` (WARNING, carrying the API's own `code`),
+`ORDER_RESTING`, `ORDER_STATUS_CHANGED`, `EXECUTION`, `POSITION_CHANGED`, `SQUARE_OFF`,
+`BALANCE_CHANGED`, `INCONSISTENCY`, `REPLAY_TICK` (DEBUG), `REPLAY_SOURCE_GAP` (INFO),
+`REPLAY_ANOMALY` (ERROR). Credentials are scrubbed by key name at any depth, Decimals are
+stringified (never floats), and every emit is total — a logging failure can never abort an
+order. Trading events are deliberately **not** written to the hash-chained admin audit log.
+
+### 8.8 Two bugs the live walk found (both fixed, both now regression-tested)
+
+1. **Diagnostics recorded nothing while looking healthy.** `playback_stock` builds the
+   chart candle as floats (it goes to the browser) and financial code is forbidden from
+   touching floats, so `to_dec` raised on every tick; the "never stop the tape" guard
+   swallowed it and the endpoint reported `ticks: 0`. Now the float → str → Decimal
+   conversion recovers the 4-decimal source value exactly (`tests/test_replay_audit_payload.py`).
+2. **A failed audit write poisoned the tick's transaction.** Swallowing the Python
+   exception is not enough in PostgreSQL — the transaction is already aborted, so the
+   next statement failed and the whole tape with it (observed once as a transient 500 on
+   square-off). The write is now wrapped in a SAVEPOINT and only the audit row is lost.
+
+### 8.9 Verified / not verified
+
+**Verified.** `pytest -q` → **204 passed**; `npx tsc --noEmit` → clean;
+`npx vitest run` → **131 passed in 9 files**; `alembic` at head (28 tables) on a fresh
+database; and a live two-player walk through the API: identical candle timelines for both
+seats, diagnostics `ticks: 10, engine_defects: 0`, a resting LIMIT that did not move the
+tape, a market order that did, long and short open simultaneously in `TATAMOTORS`, an
+ambiguous square-off refused with 422, the explicit `SHORT` close leaving the long intact,
+an oversell rejected `INSUFFICIENT_SHARES`, and a log audit showing
+`ORDER_SUBMITTED / ORDER_RESTING / EXECUTION / POSITION_CHANGED / SQUARE_OFF /
+ORDER_REJECTED` with correct severities, zero missing correlation ids and no credential in
+any line.
+
+**Not verified.** No ESLint configuration exists in this repository, so no lint pass was
+run — `tsc` is the static check that was actually executed. No browser can be installed
+here, so P1 and P5 are verified at unit/build level plus served-page inspection, not by
+driving a real browser. Multi-replica behaviour was analysed and asserted in a test, not
+run as two live processes (see §8.6).
