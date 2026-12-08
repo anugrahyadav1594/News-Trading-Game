@@ -92,11 +92,30 @@ interface TerminalState {
   disconnectStream: () => void;
 }
 
+import {
+  reconcileAfterReconnect,
+  reconnectNotice,
+  type ReconcileReport,
+} from "@/lib/orderFeedback";
+
 let wsInstance: WebSocket | null = null;
 let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let currentStreamGameId: string | null = null;
 /** Bumped whenever the whole candle dataset is replaced instead of merged. */
 let candleEpoch = 0;
+
+/** Stable keys for every open book, so a reconnect can be compared set-wise. */
+function positionKeys(portfolio: { long_holdings?: { symbol: string; position_id?: string | null }[]; short_positions?: { symbol: string; position_id?: string | null }[] } | null): string[] {
+  if (!portfolio) return [];
+  const keys: string[] = [];
+  for (const holding of portfolio.long_holdings || []) {
+    keys.push(holding.position_id || `LONG-${holding.symbol}`);
+  }
+  for (const short of portfolio.short_positions || []) {
+    keys.push(short.position_id || `SHORT-${short.symbol}`);
+  }
+  return keys.sort();
+}
 
 /**
  * Frame coalescing.
@@ -347,6 +366,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   resyncFromServer: async () => {
     const { activeGameId, selectedSymbol } = get();
     if (!activeGameId) return;
+    // What the player was looking at *before* the authoritative snapshot lands.
+    // A reconnect must never leave a stale optimistic row behind, so the snapshot
+    // replaces what we have; the difference is reported rather than hidden.
+    const before = positionKeys(get().portfolio);
     try {
       const state = await exchangeApi.getFullState(activeGameId);
       const symExists = state.stocks.some((s) => s.symbol === selectedSymbol);
@@ -365,6 +388,17 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       }));
       candleEpoch += 1;
       await get().refreshPrivateData();
+      const report: ReconcileReport = reconcileAfterReconnect({
+        orders: get().orders.map((o) => ({
+          id: o.order_id,
+          status: o.status,
+          symbol: o.symbol,
+        })),
+        positionKeys: positionKeys(get().portfolio),
+        previousPositionKeys: before,
+      });
+      const notice = reconnectNotice(report);
+      if (notice) get().pushToast(notice);
     } catch {
       // ignore — the socket reconnect handler retries
     }

@@ -1,5 +1,6 @@
 "use client";
 
+import { describeRejection, orderToast, rejectionHint } from "@/lib/orderFeedback";
 import React, { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Info, Lock, Zap } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
@@ -146,22 +147,34 @@ export function OrderTicket() {
         expires_in_sec: priceType === "LIMIT" && tif === "GTD" ? Math.max(5, Math.trunc(toNum(expiresSec, 60))) : null,
       });
 
-      const executed = res.intent === "SHORT_SELL" ? "SHORT SELL" : res.intent === "SELL_LONG" ? "SELL" : "BUY";
-      pushToast({
-        tone: res.status === "FILLED" ? "success" : res.status === "CANCELLED" ? "warning" : "info",
-        title: `${executed} ${qtyInt} ${selectedSymbol} • ${res.status}`,
-        detail:
-          res.fills_count > 0
-            ? `Filled ${res.filled_quantity}/${res.quantity} sh @ avg ₹${Number(res.avg_fill_price).toFixed(2)}`
-            : res.cancel_reason || res.sell_resolution || `Resting on ${selectedSymbol} book @ ₹${snappedLimit}`,
-      });
+      // The toast is derived from the server's row, never from what we hoped
+      // would happen: resting, partial and filled are three different messages,
+      // and a rejection always carries the exchange's reason.
+      pushToast(
+        orderToast({
+          symbol: selectedSymbol,
+          side: res.intent === "SHORT_SELL" ? "SHORT SELL" : res.intent === "SELL_LONG" ? "SELL" : "BUY",
+          status: res.status,
+          quantity: res.quantity,
+          filled_quantity: res.filled_quantity,
+          remaining_quantity: res.remaining_quantity,
+          avg_fill_price: res.avg_fill_price,
+          limit_price: snappedLimit,
+          cancel_reason: res.cancel_reason || res.sell_resolution,
+        })
+      );
 
       await Promise.all([refreshPrivateData(), refreshSymbolData(selectedSymbol)]);
     } catch (err) {
+      // A rejection is not a failure of the terminal: show the exchange's code,
+      // its message and the actionable numbers from `details`, then resync so the
+      // screen cannot drift from the authoritative book.
+      const rejection = describeRejection(err);
+      const hint = rejectionHint(err);
       pushToast({
         tone: "error",
-        title: "Order Rejected by Exchange",
-        detail: err instanceof Error ? err.message : "Failed to submit order",
+        title: `Order rejected — ${rejection.code}`,
+        detail: [rejection.message, hint].filter(Boolean).join(" · "),
       });
       await refreshPrivateData();
     } finally {

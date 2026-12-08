@@ -1,5 +1,6 @@
 "use client";
 
+import { describeRejection, orderToast, rejectionHint } from "@/lib/orderFeedback";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -176,14 +177,21 @@ export function KeyboardOrderEntry({ enabled }: Props) {
             : {}),
         });
         const label = res.intent === "SHORT_SELL" ? "SHORT SELL" : draft.side;
-        pushToast({
-          tone: res.status === "FILLED" ? "success" : "info",
-          title: `${label} ${res.status === "FILLED" ? "filled" : res.status.toLowerCase()}`,
-          detail:
-            res.status === "FILLED"
-              ? `${formatQty(res.filled_quantity)} ${symbol} @ ${res.avg_fill_price ?? "—"}`
-              : `${formatQty(res.quantity)} ${symbol} ${res.status}`,
-        });
+        // Same derivation as the ticket: resting / partial / filled are distinct
+        // messages, and the quantities always come from the server's row.
+        pushToast(
+          orderToast({
+            symbol,
+            side: label,
+            status: res.status,
+            quantity: res.quantity,
+            filled_quantity: res.filled_quantity,
+            remaining_quantity: res.remaining_quantity,
+            avg_fill_price: res.avg_fill_price,
+            limit_price: draft.priceType === "LIMIT" ? draft.limitPrice : null,
+            cancel_reason: res.cancel_reason ?? res.sell_resolution,
+          })
+        );
         // What the overlay shows is the server's answer, never a local guess.
         const result: OrderEntryResult = {
           intent: res.intent,
@@ -198,8 +206,14 @@ export function KeyboardOrderEntry({ enabled }: Props) {
         await refreshPrivateData();
         await refreshSymbolData(symbol);
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Order rejected.";
-        pushToast({ tone: "error", title: "Order rejected", detail: message });
+        const rejection = describeRejection(err);
+        const hint = rejectionHint(err);
+        const message = [rejection.message, hint].filter(Boolean).join(" · ");
+        pushToast({
+          tone: "error",
+          title: `Order rejected — ${rejection.code}`,
+          detail: message,
+        });
         // FAILED keeps the draft: the overlay stays open, the error stays visible.
         dispatch({ type: "FAILED", message });
         await refreshPrivateData();
