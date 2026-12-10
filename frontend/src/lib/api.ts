@@ -474,7 +474,7 @@ export const exchangeApi = {
       server_time: String(raw.server_time ?? new Date().toISOString()),
       market_elapsed_sec: Number(raw.market_elapsed_sec ?? 0),
       candle_interval_sec: Number(raw.candle_interval_sec ?? 10),
-      candle_update_sec: Number(raw.candle_update_sec ?? 2),
+      candle_update_sec: Number(raw.candle_update_sec ?? 1),
       stocks: stocksRaw.map((item) => normalizeStock(item as Record<string, unknown>)),
       candlesBySymbol,
       open_orders: Array.isArray(raw.open_orders)

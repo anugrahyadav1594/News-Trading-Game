@@ -26,8 +26,13 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Iterable
 
 CANDLE_INTERVAL_SEC = 10
-CANDLE_UPDATE_SEC = 2
+#: One provisional update per second of the ten-second window. The forming
+#: candle is therefore redrawn at t=1..9 and finalised exactly at t=10.
+CANDLE_UPDATE_SEC = 1
+#: Provisional steps inside one candle (10 with a 1 s cadence).
 CANDLE_PIPS = CANDLE_INTERVAL_SEC // CANDLE_UPDATE_SEC
+#: No wick extreme is printed before this step of the window (1-based).
+EARLIEST_WICK_STEP = 3
 PRICE_QUANT = Decimal("0.0001")
 ZERO = Decimal("0")
 
@@ -145,14 +150,21 @@ def _formation_shape(source: Ohlc, key: str) -> tuple[float, float, float, float
     """
     amplitude = 0.16 + 0.30 * stable_unit("amplitude", key)
     sign = 1.0 if stable_unit("wave-sign", key) < 0.5 else -1.0
-    # Wicks reach their source extreme on a later pip (never the first update), so
-    # the highest/lowest value is revealed gradually instead of being given away at
-    # the second second. The two reaches always differ so high and low never print
-    # at the same moment.
-    hi_step = 2 + int(stable_unit("high-reach", key) * (CANDLE_PIPS - 1))
-    lo_step = 2 + int(stable_unit("low-reach", key) * (CANDLE_PIPS - 1))
+    # Wicks reach their source extreme on a later pip (never the first update, and
+    # never before the third second), so the highest/lowest value is revealed
+    # gradually instead of being handed out the moment the candle opens. The two
+    # reaches always differ, so high and low never print at the same moment.
+    #
+    # The earliest reach is pinned to step 3 of the window rather than to a fixed
+    # fraction of ``CANDLE_PIPS``: with a 10 s cadence that means "not before the
+    # third second" whether the updates arrive every second or every two seconds,
+    # which keeps the shape identical for a given key across configurations.
+    first_reach_step = min(EARLIEST_WICK_STEP, max(1, CANDLE_PIPS - 1))
+    spread = max(1, CANDLE_PIPS - first_reach_step)
+    hi_step = first_reach_step + int(stable_unit("high-reach", key) * spread)
+    lo_step = first_reach_step + int(stable_unit("low-reach", key) * spread)
     if lo_step == hi_step:
-        lo_step = 2 + (hi_step - 1) % max(1, CANDLE_PIPS - 1)
+        lo_step = first_reach_step + (hi_step - first_reach_step + 1) % spread
         if lo_step == hi_step:
             lo_step = CANDLE_PIPS
     high_reach = hi_step / CANDLE_PIPS
@@ -292,6 +304,7 @@ def synthetic_source_candle(
 __all__ = [
     "CANDLE_INTERVAL_SEC",
     "CANDLE_PIPS",
+    "EARLIEST_WICK_STEP",
     "CANDLE_UPDATE_SEC",
     "Ohlc",
     "SyntheticProfile",

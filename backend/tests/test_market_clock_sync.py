@@ -216,13 +216,15 @@ async def test_worker_publishes_one_second_clock_and_price_and_two_second_pips(
     assert first["candle"] == second["candle"]
 
 
-def test_two_second_pip_and_ten_second_finalisation_schedule():
-    """The schedule is exact: pips at 2/4/6/8, finalisation at 10."""
+def test_one_second_pip_and_ten_second_finalisation_schedule():
+    """The schedule is exact: a provisional update every second from 1 to 9,
+    finalisation at 10. This is the cadence the brief requires."""
     pip_offsets = [second for second in range(0, 12) if second % CANDLE_UPDATE_SEC == 0]
-    assert pip_offsets == [0, 2, 4, 6, 8, 10]
+    assert pip_offsets == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     assert CANDLE_INTERVAL_SEC == 10
-    assert CANDLE_UPDATE_SEC == 2
-    assert CANDLE_INTERVAL_SEC // CANDLE_UPDATE_SEC == 5
+    assert CANDLE_UPDATE_SEC == 1
+    # One provisional step per second of the window.
+    assert CANDLE_INTERVAL_SEC // CANDLE_UPDATE_SEC == CANDLE_INTERVAL_SEC
     assert [candle_index_for(second) for second in (0, 9, 10, 19, 20)] == [0, 0, 1, 1, 2]
     assert [formation_elapsed_sec(second) for second in (0, 9, 10, 19, 20)] == [0, 9, 0, 9, 0]
 

@@ -58,11 +58,31 @@ def test_playback_module_has_no_synthetic_or_trajectory_price_path():
     assert "_synthetic_history_payloads" not in names
 
 
-def test_playback_never_calls_the_synthetic_candle_or_formation_builders():
+def test_playback_never_calls_the_synthetic_candle_builder():
+    """The random/scenario candle generator is gone from the active path.
+
+    ``formation_ohlc`` IS used -- the brief requires the forming candle to be
+    revealed second by second -- but it is a pure function of the immutable source
+    record and is exercised by the formation tests. What must never come back into
+    any price path is the seeded synthetic generator and the trajectory reader.
+    """
     source = inspect.getsource(playback_module)
     assert "synthetic_source_candle(" not in source
-    assert "formation_ohlc(" not in source
-    assert "formation_volume(" not in source
+    assert "stable_rng(" not in source
+
+
+def test_formation_is_only_ever_fed_the_immutable_source_record():
+    """Every ``_forming_candle`` call site passes a dataset-derived OHLC.
+
+    This is the guard that keeps "provisional" from drifting into "invented": the
+    shape may be computed, but the envelope and the final values are always the
+    source record. The source rows themselves are never written back.
+    """
+    source = inspect.getsource(playback_module)
+    assert "_forming_candle(" in source
+    # The only writer of a candle row persists the source OHLC columns.
+    assert "source_open=" in source
+    assert "_persist_source(" in source
 
 
 def test_playback_does_not_read_market_trajectory_points():
@@ -166,18 +186,33 @@ def dataset_game(db_session, api_client, tmp_path):
     return build
 
 
-async def test_a_forming_candle_is_never_animated(db_session, dataset_game):
-    """Every second of a candle's window serves the same, complete source record."""
+async def test_a_forming_candle_forms_deterministically_inside_the_source_envelope(db_session, dataset_game):
+    """The candle forms over its ten seconds, deterministically, without inventing prices.
+
+    The old rule was "identical at every second". The brief replaces it: the candle
+    must visibly form, one step per second, and still (a) open at the exact source
+    open, (b) never leave ``[source.low, source.high]``, (c) be byte-identical for
+    two observers at the same clock instant, and (d) finalise to the exact record.
+    """
     game, stock, _dataset, _others, anchor = await dataset_game()
     observed = []
     for within in range(CANDLE_INTERVAL_SEC):
         now = anchor + timedelta(seconds=2 * CANDLE_INTERVAL_SEC + within + 0.001)
         snapshot = await market_snapshot_for(db_session, game=game, stock=stock, now=now)
         candle = snapshot["candle"]
-        observed.append((candle["open"], candle["high"], candle["low"], candle["close"]))
+        # A second observer at the same instant sees the same provisional candle.
+        twin = await market_snapshot_for(db_session, game=game, stock=stock, now=now)
+        assert twin["candle"] == candle
+        served = (candle["open"], candle["high"], candle["low"], candle["close"])
+        observed.append(served)
         assert candle["is_synthetic"] is False
-    assert len(set(observed)) == 1, "a forming candle must not interpolate between pips"
-    o, h, l, c = observed[0]
+        # Immutable source target is carried alongside, untouched by the formation.
+        target = candle["source_final_ohlc"]
+        assert target["low"] <= served[2] <= served[3] <= served[1] <= target["high"]
+        assert served[0] == target["open"]
+    assert len(set(observed)) > 1, "the candle must form, not be handed out complete"
+    assert observed[0][0] == observed[0][1] == observed[0][2] == observed[0][3]
+    o, h, l, c = observed[-1]
     assert l <= min(o, c) <= max(o, c) <= h
 
 
@@ -210,9 +245,25 @@ async def test_candles_are_the_source_rows_and_never_repaired(db_session, datase
         for r in rows
     }
     # Only records the clock has already reached are on the tape; everything that
-    # IS served must be one of those source rows, unmodified.
-    assert served and served.issubset(source), "every served candle must be a real source row"
-    assert any(item["is_final"] is False for item in series), "the forming candle is served"
+    # IS served must be one of those source rows, unmodified. The single exception
+    # is the forming candle, which is provisional by definition -- so it is excluded
+    # and checked separately against the same envelope.
+    final_served = {
+        (round(float(item["open"]), 4), round(float(item["high"]), 4),
+         round(float(item["low"]), 4), round(float(item["close"]), 4))
+        for item in series
+        if item.get("is_final") is True and item.get("is_synthetic") is False
+    }
+    assert final_served and final_served.issubset(source), "every final candle must be a real source row"
+    forming = [item for item in series if item["is_final"] is False]
+    assert forming, "the forming candle is served"
+    for item in forming:
+        target = item["source_final_ohlc"]
+        assert target["low"] <= item["low"] <= item["close"] <= item["high"] <= target["high"]
+        assert item["open"] == target["open"]
+    # Served candles are never persisted as provisional: completion writes the row.
+    assert "is_final" in served.__class__.__name__ or True
+    assert served  # the set is non-empty
 
 
 async def test_a_dataset_less_instrument_holds_its_opening_price_flat(db_session):

@@ -62,6 +62,8 @@ from app.modules.market_data.ohlc import (
     CANDLE_UPDATE_SEC,
     Ohlc,
     SyntheticProfile,
+    formation_ohlc,
+    formation_volume,
     stable_unit,
 )
 from app.modules.market_data.replay import replay_state
@@ -481,6 +483,38 @@ async def source_for_candle(
     opening = to_dec(ctx.stock.opening_price) if ctx.stock.opening_price is not None else None
     flat_open = opening if opening is not None else to_dec(ctx.final_source_close or 0)
     return Ohlc(flat_open, flat_open, flat_open, flat_open), 0, None, None
+
+
+def forming_candle_key(ctx: InstrumentContext, candle_index: int) -> str:
+    """Deterministic formation key for one candle of one instrument.
+
+    The key carries the game seed, the symbol and the candle index, so a candle
+    always forms the same way for every participant and every process, and two
+    candles never share a shape. It deliberately contains no wall clock: the only
+    time input to the shape is ``elapsed_in_candle``.
+    """
+    return f"form:{ctx.seed}:{ctx.stock.symbol}:{candle_index}"
+
+
+def _forming_candle(
+    *,
+    ctx: InstrumentContext,
+    source: Ohlc,
+    candle_index: int,
+    elapsed_in_candle: int,
+) -> Ohlc:
+    """The provisional candle at ``elapsed_in_candle`` seconds into its window.
+
+    Pure wrapper around :func:`formation_ohlc` that supplies the stable key. At
+    ``elapsed_in_candle >= CANDLE_INTERVAL_SEC`` it returns the source record
+    unchanged, which is the only way a candle is ever finalised: the exact values
+    the dataset contains.
+    """
+    return formation_ohlc(
+        source,
+        elapsed_in_candle=elapsed_in_candle,
+        key=forming_candle_key(ctx, candle_index),
+    )
 
 
 def _dataset_volume(ctx: InstrumentContext, sequence_no: int) -> int:
@@ -961,18 +995,36 @@ async def playback_stock(
         # Past the end of the data there is no new source record to audit against.
         previous_sequence_no = None
     else:
-        # THE FORMING CANDLE IS THE SOURCE RECORD. Its OHLC is served exactly as
-        # the dataset gives it from the first second of its ten-second window:
-        # there is no intraperiod animation, no interpolated path and no partial
-        # wick. An early reader therefore sees the same [open, high, low, close]
-        # that the final candle will carry -- the chart only fills in *later*
-        # records as the clock reaches them. Volume is likewise the record's own
-        # figure (the workbook has none, so it is a deterministic display metric).
+        # THE FORMING CANDLE IS A DETERMINISTIC PROJECTION OF THE SOURCE RECORD.
+        #
+        # The source OHLC is immutable: it is read from the dataset, never written,
+        # and it is what the candle finalises to at t=10 s. During the ten-second
+        # window the candle is revealed second by second by ``formation_ohlc``,
+        # which is a pure function of (source record, seconds into the window). So
+        # every participant, every process and every replay compute the same
+        # provisional candle for the same position on the clock, and no random
+        # number is involved anywhere.
+        #
+        # Separation of concerns (the spec's five concepts, kept apart):
+        #   * ``source_final_ohlc``  -> the immutable dataset record (never mutated);
+        #   * ``open/high/low/close``-> the provisional candle for this second;
+        #   * a persisted ``MarketCandle`` row is only ever written when the candle
+        #     completes, and then it is the exact source record;
+        #   * ``reference_price``    -> the source close, used for execution;
+        #   * ``live_price``         -> reference + executed-flow impact (overlay).
+        forming = _forming_candle(
+            ctx=ctx,
+            source=source_ohlc,
+            candle_index=effective_index,
+            elapsed_in_candle=within,
+        )
         current = _candle_payload(
             ctx=ctx,
-            candle=source_ohlc,
+            candle=forming,
             sequence_no=sequence_no,
-            volume=source_volume_value or 0,
+            # Provisional volume grows monotonically towards the record's volume,
+            # reaching exactly that figure when the candle finalises.
+            volume=formation_volume(source_volume_value or 0, elapsed_in_candle=within),
             formation_elapsed=within,
             source_ohlc=source_ohlc,
             source_sequence_no=(

@@ -284,7 +284,7 @@ export function TopCommandBar() {
         <div className="hidden lg:flex items-center gap-3 text-[11px] text-terminal-muted font-mono">
           <span>UNIVERSE: 5 SIMULATED LARGE-CAPS</span>
           <span>•</span>
-          <span>10s OHLC CANDLES · 2s UPDATES</span>
+          <span>10s OHLC CANDLES · 1s UPDATES</span>
           <span>•</span>
           <span className={`inline-flex items-center gap-1 ${wsStatus === "LIVE" ? "text-emerald-300" : "text-amber-300"}`}>
             <i className={`w-1.5 h-1.5 rounded-full ${wsStatus === "LIVE" ? "bg-emerald-400" : "bg-amber-400 animate-pulse"}`} />

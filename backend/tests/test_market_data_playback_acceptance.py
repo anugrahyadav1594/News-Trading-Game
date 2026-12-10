@@ -324,23 +324,36 @@ async def test_ten_second_finalisation_matches_source_exactly(api_client, db_ses
         assert candle["sequence_no"] == DEFAULT_HISTORICAL_RECORDS + target_index + 1
         assert candle["formation_elapsed_sec"] == within
         observed[within] = candle
-        # Every second of the window already carries the workbook's record.
+        # The window opens at exactly the source open and every provisional value
+        # stays inside the source range: the immutable record is the envelope.
         assert candle["open"] == float(expected.open)
-        assert candle["high"] == float(expected.high)
-        assert candle["low"] == float(expected.low)
-        assert candle["close"] == float(expected.close)
+        assert expected.low <= Decimal(str(candle["low"]))
+        assert Decimal(str(candle["high"])) <= expected.high
+        assert expected.low <= Decimal(str(candle["close"])) <= expected.high
+        assert Decimal(str(candle["low"])) <= Decimal(str(candle["close"]))
+        assert Decimal(str(candle["high"])) >= Decimal(str(candle["close"]))
         assert candle["is_synthetic"] is False
+        # The final target is always visible alongside the provisional candle and
+        # is never mutated by the formation.
+        assert candle["source_final_ohlc"] == {
+            "open": float(expected.open), "high": float(expected.high),
+            "low": float(expected.low), "close": float(expected.close),
+        }
         await db_session.commit()
 
     assert max(observed) == CANDLE_INTERVAL_SEC - 1
-    # No animation: the second-by-second pip is the same candle every time, and
-    # the tap reads the source close, not an interpolation from the open.
+    # ONE SECOND CADENCE: the provisional candle is redrawn every second, so the
+    # ten observations inside the window are not all the same picture.
     pip_signatures = {
         within: (observed[within]["close"], observed[within]["high"], observed[within]["low"])
         for within in range(CANDLE_INTERVAL_SEC)
     }
-    assert len(set(pip_signatures.values())) == 1
-    assert observed[0]["close"] == float(expected.close)
+    assert len(set(pip_signatures.values())) > 1, "the candle must form over the window"
+    # t=0 opens flat at the source open with no body or wick yet.
+    assert observed[0]["open"] == observed[0]["high"] == observed[0]["low"] == observed[0]["close"]
+    # The wick extremes are not given away at the first update.
+    assert Decimal(str(observed[1]["high"])) < expected.high
+    assert Decimal(str(observed[1]["low"])) > expected.low
 
     # At the 10th second the clock has rolled over: candle 1 is finalized and
     # candle 2 opens. Its exact source OHLC must equal the workbook row.

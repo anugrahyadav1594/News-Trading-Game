@@ -150,15 +150,29 @@ async def test_one_hundred_replay_ticks_are_exact_ordered_and_gapless(db_session
         )
         candle = state.current
         assert candle["is_synthetic"] is False
+        # The IMMUTABLE source target is carried verbatim on every tick, including
+        # while the candle is still forming. That is the exactness guarantee: the
+        # record is never rewritten, only revealed.
+        target = candle["source_final_ohlc"]
         observed.append(
             (
                 state.sequence_no,
-                Decimal(str(candle["open"])).quantize(Decimal("0.0001")),
-                Decimal(str(candle["high"])).quantize(Decimal("0.0001")),
-                Decimal(str(candle["low"])).quantize(Decimal("0.0001")),
-                Decimal(str(candle["close"])).quantize(Decimal("0.0001")),
+                Decimal(str(target["open"])).quantize(Decimal("0.0001")),
+                Decimal(str(target["high"])).quantize(Decimal("0.0001")),
+                Decimal(str(target["low"])).quantize(Decimal("0.0001")),
+                Decimal(str(target["close"])).quantize(Decimal("0.0001")),
             )
         )
+        # The provisional candle is a bounded projection of that same record: it
+        # opens at the source open and never leaves the source range.
+        assert Decimal(str(candle["open"])) == Decimal(str(target["open"]))
+        assert Decimal(str(target["low"])) <= Decimal(str(candle["low"]))
+        assert Decimal(str(candle["high"])) <= Decimal(str(target["high"]))
+        # The completed candles this tick finalised are the raw source rows.
+        for done in state.completed:
+            if done["is_final"]:
+                assert Decimal(str(done["open"])) == Decimal(str(done["source_final_ohlc"]["open"]))
+                assert Decimal(str(done["close"])) == Decimal(str(done["source_final_ohlc"]["close"]))
 
     # No duplicates, no skips: 100 consecutive source rows starting at the first
     # playable row (rows 1..20 are the pre-session history).
@@ -167,7 +181,7 @@ async def test_one_hundred_replay_ticks_are_exact_ordered_and_gapless(db_session
     assert sequences == list(range(first_playable, first_playable + REPLAY_LEN)), sequences[:5]
     assert len(set(sequences)) == REPLAY_LEN
 
-    # And every bar is byte-for-byte the source row (nothing rewritten).
+    # And the source target of every bar is byte-for-byte the CSV row.
     expected_rows = source[HISTORICAL_RECORDS : HISTORICAL_RECORDS + REPLAY_LEN]
     for (seq, open_px, high, low, close), expected in zip(observed, expected_rows):
         assert seq == expected[0]
@@ -181,7 +195,13 @@ async def test_one_hundred_replay_ticks_are_exact_ordered_and_gapless(db_session
         now=now, reference_row=ref, persist=False,
     )
     assert again.sequence_no == observed[-1][0]
-    assert Decimal(str(again.current["close"])).quantize(Decimal("0.0001")) == observed[-1][4]
+    # Same instant => same source record AND the same provisional formation.
+    assert (
+        Decimal(str(again.current["source_final_ohlc"]["close"])).quantize(Decimal("0.0001"))
+        == observed[-1][4]
+    )
+    assert again.current["close"] == state.current["close"]
+    assert again.current["formation_elapsed_sec"] == state.current["formation_elapsed_sec"]
 
     # Two participants reading the same instant see identical reference data.
     seat_views = [
