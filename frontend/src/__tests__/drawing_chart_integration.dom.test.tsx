@@ -186,6 +186,7 @@ import { useTerminalStore } from "../store/terminalStore";
 import { useDrawingStore } from "../store/drawingStore";
 import { useDrawingUiStore } from "../store/drawingUiStore";
 import type { CandleBar } from "../types/exchange";
+import { EMPTY_DATASET } from "../lib/chartDataset";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -266,8 +267,29 @@ function seedStore(candles: CandleBar[]) {
     selectedSymbol: "RELIANCE",
     candleWindow: "candles",
     candles,
+    // The chart renders a dataset only when its game/symbol/window match the active
+    // selection, so the fixture must declare that identity -- the same information
+    // whose absence let one instrument's history be drawn under another's name.
+    chartDataset: {
+      ...EMPTY_DATASET,
+      gameId: "game-1",
+      symbol: "RELIANCE",
+      window: "candles",
+      generation: 1,
+      status: "READY",
+      candles,
+    },
     stocks: [stock()] as never,
     portfolio: { game_participant_id: "participant-1" } as never,
+  });
+}
+
+/** Push new candles the way the store does: dataset and mirror in one write. */
+function setCandles(candles: CandleBar[]) {
+  const current = useTerminalStore.getState().chartDataset;
+  useTerminalStore.setState({
+    candles,
+    chartDataset: { ...current, candles, status: candles.length ? "READY" : "LOADING" },
   });
 }
 
@@ -438,9 +460,7 @@ describe("market data keeps flowing while drawing", () => {
 
     // A forming candle arrives.
     act(() => {
-      useTerminalStore.setState({
-        candles: [...useTerminalStore.getState().candles, candle(40, 1050, false)],
-      });
+      setCandles([...useTerminalStore.getState().candles, candle(40, 1050, false)]);
     });
     await settle();
     const series = chartInstances[0].series[0];
@@ -453,7 +473,7 @@ describe("market data keeps flowing while drawing", () => {
     act(() => {
       const candles = [...useTerminalStore.getState().candles];
       candles[candles.length - 1] = candle(40, 1055, false);
-      useTerminalStore.setState({ candles });
+      setCandles(candles);
     });
     await settle();
 

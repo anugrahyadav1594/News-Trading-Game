@@ -1,5 +1,17 @@
 import { create } from "zustand";
-import { bufferCandle, clockOffset, mergeCandles } from "@/lib/candles";
+import { clockOffset } from "@/lib/candles";
+import {
+  EMPTY_DATASET,
+  bufferCandle,
+  commitDataset,
+  firstSequenceGap,
+  mergeCandles,
+  normalizeSeries,
+  reportChartSync,
+  reportStaleResponse,
+  type CandleDataset,
+  type CandleWindowId,
+} from "@/lib/chartDataset";
 import { exchangeApi, normalizeClock, normalizePortfolio, normalizeStock } from "@/lib/api";
 import {
   isCurrentGeneration,
@@ -72,6 +84,20 @@ interface TerminalState {
   selectedSymbol: string;
   orderBook: OrderBookDepth | null;
   candleWindow: CandleWindow;
+  /**
+   * THE chart dataset, and the only source of candles.
+   *
+   * It carries the identity of what it contains — game, symbol, window, request
+   * generation — because a candle array with no identity is what let one
+   * instrument's history be rendered under another instrument's name. Read it
+   * through `selectChartDataset()` / `renderableCandles()`; never merge into it.
+   *
+   * `candles` below is retained ONLY as a compatibility mirror for existing call
+   * sites and tests. It is never the source of truth and is never written except
+   * in lock-step with this object.
+   */
+  chartDataset: CandleDataset;
+  /** @deprecated mirror of `chartDataset.candles`; read `chartDataset`. */
   candles: CandleBar[];
   /** Authoritative candle clock metadata from the server. */
   candleMeta: { intervalSec: number; updateSec: number; marketElapsedSec: number };
@@ -121,7 +147,20 @@ interface TerminalState {
   applyPortfolioSnapshot: (snapshot: PortfolioValuation, source: "REST" | "SOCKET") => boolean;
   /** Re-stamp quote freshness after a market frame (no state is mutated). */
   markQuotesFresh: (atIso: string | null) => void;
-  refreshSymbolData: (symbol?: string) => Promise<void>;
+  /**
+   * Load a symbol's chart dataset.
+   *
+   *   `"select"`  — an explicit instrument change: invalidate immediately, clear the
+   *                 series and the order book, show loading.
+   *   `"window"`  — the participant changed the visible window for the current
+   *                 symbol: same invalidation, keeping the instrument.
+   *   `"refresh"` — re-read after a trade/cancel/order; the installed series stays on
+   *                 screen and is only replaced by a response that still matches the
+   *                 active generation.
+   */
+  refreshSymbolData: (symbol?: string, mode?: ChartLoadMode) => Promise<void>;
+  /** Authoritative chart resync: request a fresh snapshot for the active symbol. */
+  resyncChartDataset: (reason: string) => Promise<void>;
 
   connectStream: (gameId: string) => void;
   disconnectStream: () => void;
@@ -165,6 +204,12 @@ type PendingStream = {
   clock: Record<string, unknown> | null;
   market: { stocks: Array<Record<string, unknown>>; meta: Record<string, unknown> } | null;
   /**
+   * Which instrument the candle batch belongs to. Without it a flush scheduled
+   * before a switch could land its old-symbol candles in the new dataset: the
+   * epoch check alone compared numbers, never identity.
+   */
+  candleSymbol: string | null;
+  /**
    * Keyed by candle `time`: one frame can carry several distinct records (a
    * catch-up burst after a stall or a reconnect), so a single slot would keep only
    * the last one and silently drop the rest. Repeated updates of the same candle
@@ -176,6 +221,7 @@ type PendingStream = {
 };
 const emptyPendingStream = (): PendingStream => ({
   clock: null, market: null, candles: new Map(), candleEpoch, book: null,
+  candleSymbol: null,
 });
 let pendingStream: PendingStream = emptyPendingStream();
 let flushHandle: number | null = null;
@@ -197,6 +243,59 @@ let privateRefreshAt = 0;
  */
 let refreshGeneration = 0;
 let refreshGameId: string | null = null;
+
+/**
+ * Chart load identity.
+ *
+ * `chartGeneration` is bumped on EVERY selection change, window change, game change
+ * and symbol switch -- synchronously, before any request is issued. A response is
+ * applied only if all four of its identity fields still match. That fourth field is
+ * the one a symbol comparison could never provide: RELIANCE -> TCS -> RELIANCE gives
+ * two requests carrying the SAME symbol, and only the newer generation may win.
+ */
+let chartGeneration = 0;
+/** The instrument whose history is currently being fetched, if any. */
+let chartLoadingSymbol: string | null = null;
+/** Aborts the in-flight chart fetch. An optimisation; generation validation is the guarantee. */
+let chartAbort: AbortController | null = null;
+/**
+ * Live candle frames that arrived while their symbol's history was loading.
+ *
+ * The new instrument's forming candle used to be merged straight into whatever
+ * array was on screen -- the previous instrument's history. Now a frame for a symbol
+ * whose dataset is not ready is held here and replayed when that exact symbol's
+ * history is installed. Outermost key is always `gameId:symbol`, so a frame can
+ * never be replayed into another instrument's series.
+ */
+const pendingCandlesBySymbol = new Map<string, Map<number, CandleBar>>();
+
+export type ChartLoadMode = "select" | "window" | "refresh";
+
+function candleBufferKey(gameId: string | null, symbol: string): string {
+  return `${gameId ?? "-"}:${symbol}`;
+}
+
+function bufferKeyFor(dataset: CandleDataset): string {
+  return candleBufferKey(dataset.gameId, dataset.symbol ?? "");
+}
+
+/** Throw away every buffered frame (game change, resync, or a stale-symbol purge). */
+function clearPendingCandleBuffers(reason: string): void {
+  if (pendingCandlesBySymbol.size === 0) return;
+  if (process.env.NODE_ENV !== "production") {
+    // eslint-disable-next-line no-console
+    console.debug(`[CHART_SYNC] purged buffered candle frames (${reason})`);
+  }
+  pendingCandlesBySymbol.clear();
+}
+
+/** Cancel the in-flight chart request, if any. */
+function abortChartRequest(): void {
+  if (chartAbort) {
+    chartAbort.abort();
+    chartAbort = null;
+  }
+}
 
 const QUOTE_FIELDS = [
   "market_price",
@@ -298,10 +397,24 @@ function flushPendingStream() {
 
   const state = useTerminalStore.getState();
   const patch: Partial<TerminalState> = {};
-  // A full dataset replacement (symbol switch, window switch, resync) bumps the
-  // epoch; an incremental tail merge on top of a swapped dataset would splice two
-  // different series together, so a candle buffered before the swap is dropped.
+  // Two independent checks, and both are needed:
+  //
+  //   * the epoch rejects a batch buffered before a dataset replacement;
+  //   * the symbol rejects a batch that belongs to a different instrument than the
+  //     one on screen. A 100 ms frame flush can straddle a switch, and the epoch
+  //     alone did not catch it because it compared numbers rather than identity.
   const epochOk = pending.candleEpoch === candleEpoch;
+  const symbolOk =
+    pending.candleSymbol === null || pending.candleSymbol === state.selectedSymbol;
+  const dataset = state.chartDataset;
+  // Frames may only be merged into a series that is loaded AND belongs to what is on
+  // screen. Before a switch's history arrives, the new instrument's frames go to its
+  // buffer instead of being appended to the old instrument's candles.
+  const datasetReady =
+    dataset.status === "READY" &&
+    dataset.symbol === state.selectedSymbol &&
+    dataset.gameId === state.activeGameId &&
+    dataset.window === state.candleWindow;
 
   if (pending.market) {
     const offset = clockOffset(
@@ -365,14 +478,61 @@ function flushPendingStream() {
     };
   }
 
-  if (batch.length && epochOk) {
-    // Every record buffered for this frame lands in the same write: sorted by
-    // timestamp, one row per candle, and a completed candle is never reopened by a
-    // provisional tick that arrived late.
-    patch.candles = mergeCandles(state.candles, batch);
-    // Statically dead in a production bundle: the diagnostic never runs there.
-    if (process.env.NODE_ENV !== "production") {
-      reportCandleBatch(batch, patch.candles, state.candles);
+  if (batch.length) {
+    const symbol = pending.candleSymbol;
+    if (!epochOk || !symbolOk || symbol === null) {
+      // Buffered against a series that has since been replaced, or for an
+      // instrument that is no longer selected. Dropped, not "merged hopefully".
+      if (process.env.NODE_ENV !== "production") {
+        // eslint-disable-next-line no-console
+        console.debug(
+          `[CHART_SYNC] dropped ${batch.length} candle frame(s) symbol=${symbol ?? "-"} ` +
+            `epoch_ok=${epochOk} symbol_ok=${symbolOk}`
+        );
+      }
+    } else if (datasetReady) {
+      // Every record buffered for this frame lands in the same write: sorted by
+      // timestamp, one row per candle, and a completed candle is never reopened by a
+      // provisional tick that arrived late.
+      const merged = mergeCandles(dataset.candles, batch);
+      const next = commitDataset(
+        dataset,
+        {
+          gameId: dataset.gameId,
+          symbol: dataset.symbol,
+          window: dataset.window,
+          generation: dataset.generation,
+          candles: merged,
+        },
+        { sequenceGap: dataset.sequenceGap }
+      );
+      patch.chartDataset = next;
+      patch.candles = next.candles;
+      // Statically dead in a production bundle: the diagnostic never runs there.
+      if (process.env.NODE_ENV !== "production") {
+        reportCandleBatch(batch, next.candles, dataset.candles);
+      }
+    } else {
+      // The instrument's history is still loading (or failed): hold its live frames
+      // so they can be replayed on install. They belong to `dataset.symbol`'s buffer
+      // only if that is the symbol on screen; otherwise they are the old
+      // instrument's and are discarded.
+      if (symbol === state.selectedSymbol) {
+        const key = candleBufferKey(state.activeGameId, symbol);
+        let buffer = pendingCandlesBySymbol.get(key);
+        if (!buffer) {
+          buffer = new Map<number, CandleBar>();
+          pendingCandlesBySymbol.set(key, buffer);
+        }
+        for (const candle of batch) bufferCandle(buffer, candle);
+        if (process.env.NODE_ENV !== "production") {
+          // eslint-disable-next-line no-console
+          console.debug(
+            `[CHART_SYNC] buffered ${batch.length} frame(s) for ${symbol} ` +
+              `while loading (buffer=${buffer.size})`
+          );
+        }
+      }
     }
   }
 
@@ -406,6 +566,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   selectedSymbol: "RELIANCE",
   orderBook: null,
   candleWindow: "candles",
+  chartDataset: EMPTY_DATASET,
   candles: [],
   candleMeta: { intervalSec: 10, updateSec: 2, marketElapsedSec: 0 },
   serverOffsetMs: 0,
@@ -452,24 +613,77 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     const defaultPx =
       stock?.last_traded_price || stock?.market_price || stock?.official_mtm_price ||
       stock?.opening_price || "1000.00";
+
+    // -- invalidate FIRST, synchronously ----------------------------------
+    //
+    // Everything below happens before a single await, so there is no window in
+    // which the new symbol's name is on screen above the old symbol's candles.
+    //
+    //   1. a new generation, so any request already in flight (including one for
+    //      this same symbol, issued by an earlier selection) can no longer install;
+    //   2. the epoch bump + flush cancellation, so a buffered WebSocket batch for
+    //      the old instrument cannot land after the switch;
+    //   3. the old instrument's frames dropped, not carried over;
+    //   4. the dataset emptied and marked LOADING for the new instrument;
+    //   5. the order book cleared, so a stale depth ladder cannot be read as the
+    //      new instrument's.
+    const sameSymbol = get().selectedSymbol === symbol;
+    chartGeneration += 1;
+    const generation = chartGeneration;
+    chartLoadingSymbol = symbol;
+    abortChartRequest();
+    candleEpoch += 1;
+    cancelFlush();
+    pendingStream = emptyPendingStream();
+    if (!sameSymbol) clearPendingCandleBuffers(`symbol switch -> ${symbol}`);
+
     set((s) => ({
       selectedSymbol: symbol,
       ticketDraft: { ...s.ticketDraft, limitPrice: Number(defaultPx).toFixed(2) },
+      chartDataset: {
+        ...EMPTY_DATASET,
+        gameId: s.activeGameId,
+        symbol,
+        window: s.candleWindow,
+        generation,
+        status: "LOADING",
+      },
+      // The compatibility mirror is cleared in the same write: nothing may render
+      // the previous instrument's history while the new one loads.
+      candles: [],
+      orderBook: null,
     }));
-    await get().refreshSymbolData(symbol);
+
+    await get().refreshSymbolData(symbol, "select");
   },
 
   setCandleWindow: async (window) => {
-    set({ candleWindow: window });
-    const { activeGameId, selectedSymbol } = get();
+    const { activeGameId, selectedSymbol, candleWindow } = get();
+    if (window === candleWindow) return;
+    // A different window over the same instrument is a different series, so it gets
+    // the same treatment: new generation, epoch bumped, buffered batch cancelled,
+    // series emptied. The instrument stays selected.
+    chartGeneration += 1;
+    const generation = chartGeneration;
+    chartLoadingSymbol = selectedSymbol;
+    abortChartRequest();
+    candleEpoch += 1;
+    cancelFlush();
+    pendingStream = emptyPendingStream();
+    set((s) => ({
+      candleWindow: window,
+      chartDataset: {
+        ...EMPTY_DATASET,
+        gameId: activeGameId,
+        symbol: selectedSymbol,
+        window,
+        generation,
+        status: "LOADING",
+      },
+      candles: [],
+    }));
     if (!activeGameId) return;
-    try {
-      const cRes = await exchangeApi.getCandles(activeGameId, selectedSymbol, window);
-      set({ candles: cRes.candles });
-      candleEpoch += 1;
-    } catch {
-      // ignore
-    }
+    await get().refreshSymbolData(selectedSymbol, "window");
   },
 
   resyncFromServer: async () => {
@@ -479,22 +693,90 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     // A reconnect must never leave a stale optimistic row behind, so the snapshot
     // replaces what we have; the difference is reported rather than hidden.
     const before = positionKeys(get().portfolio);
+    // The resync is a *chart* request too: it must win against anything already in
+    // flight, and a slower pre-reconnect response must not land after it.
+    chartGeneration += 1;
+    const generation = chartGeneration;
+    abortChartRequest();
     try {
       const state = await exchangeApi.getFullState(activeGameId);
+      // A game switch or a newer selection during the full-state read invalidates it.
+      if (
+        get().activeGameId !== activeGameId ||
+        generation !== chartGeneration
+      ) {
+        reportStaleResponse({
+          reason: "full-state resync superseded",
+          requestedSymbol: selectedSymbol,
+          requestedGameId: activeGameId,
+          requestedWindow: get().candleWindow,
+          requestedGeneration: generation,
+          activeSymbol: get().selectedSymbol,
+          activeGameId: get().activeGameId,
+          activeWindow: get().candleWindow,
+          activeGeneration: chartGeneration,
+        });
+        return;
+      }
       const symExists = state.stocks.some((s) => s.symbol === selectedSymbol);
       const sym = symExists ? selectedSymbol : state.stocks[0]?.symbol || selectedSymbol;
-      set((s) => ({
-        serverOffsetMs: clockOffset(state.server_time),
-        candleMeta: {
-          intervalSec: state.candle_interval_sec,
-          updateSec: state.candle_update_sec,
-          marketElapsedSec: state.market_elapsed_sec,
-        },
-        stocks: s.stocks.length ? state.stocks : state.stocks,
-        candles: state.candlesBySymbol[sym] ?? s.candles,
-        selectedSymbol: sym,
-      }));
+      // Only the *active* symbol's series is installed, and only if the snapshot
+      // actually carries it. The payload includes every instrument; adopting another
+      // symbol's series is the exact defect this module exists to prevent.
+      const snapshot = state.candlesBySymbol[sym];
+      // A symbol change during the resync is a new selection with its own request.
+      const symbolChanged = sym !== get().selectedSymbol;
       candleEpoch += 1;
+      clearPendingCandleBuffers("full-state resync");
+      if (snapshot && !symbolChanged) {
+        const normalized = normalizeSeries(snapshot);
+        const gap = firstSequenceGap(normalized);
+        const next = commitDataset(
+          get().chartDataset,
+          {
+            gameId: activeGameId,
+            symbol: sym,
+            window: get().candleWindow,
+            generation,
+            candles: normalized,
+          },
+          { sequenceGap: gap !== null }
+        );
+        set((s) => ({
+          serverOffsetMs: clockOffset(state.server_time),
+          candleMeta: {
+            intervalSec: state.candle_interval_sec,
+            updateSec: state.candle_update_sec,
+            marketElapsedSec: state.market_elapsed_sec,
+          },
+          stocks: state.stocks,
+          chartDataset: next,
+          candles: next.candles,
+        }));
+        reportChartSync({
+          symbol: sym,
+          generation,
+          gameId: activeGameId,
+          window: get().candleWindow,
+          historical: normalized.length,
+          buffered: 0,
+          dataset: next,
+          reason: "full-state resync",
+        });
+      } else {
+        set((s) => ({
+          serverOffsetMs: clockOffset(state.server_time),
+          candleMeta: {
+            intervalSec: state.candle_interval_sec,
+            updateSec: state.candle_update_sec,
+            marketElapsedSec: state.market_elapsed_sec,
+          },
+          stocks: state.stocks,
+        }));
+        // No usable series for the active symbol: load it the normal way rather than
+        // keeping whatever the previous connection had shown.
+        await get().refreshSymbolData(sym, "select");
+      }
       await get().refreshPrivateData();
       const report: ReconcileReport = reconcileAfterReconnect({
         orders: get().orders.map((o) => ({
@@ -546,6 +828,18 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     // inherit a version number (and therefore cannot refuse its own first frame).
     refreshGeneration = nextGeneration(refreshGeneration);
     refreshGameId = gameId;
+    // A game switch invalidates every chart request from the previous game: a
+    // late response for the old game could otherwise install a series whose
+    // instruments (and sequence numbering) belong to a different tournament. The
+    // dataset is emptied and the pending buffers dropped, so the new game's chart
+    // starts from a clean loading state.
+    chartGeneration += 1;
+    abortChartRequest();
+    chartLoadingSymbol = null;
+    candleEpoch += 1;
+    cancelFlush();
+    pendingStream = emptyPendingStream();
+    clearPendingCandleBuffers(`game switch -> ${gameId}`);
     set({
       activeGameId: gameId,
       activeGame: gameDetail,
@@ -555,6 +849,16 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       orders: [],
       trades: [],
       accountFreshness: INITIAL_FRESHNESS,
+      chartDataset: {
+        ...EMPTY_DATASET,
+        gameId,
+        symbol: get().selectedSymbol,
+        window: get().candleWindow,
+        generation: chartGeneration,
+        status: "LOADING",
+      },
+      candles: [],
+      orderBook: null,
     });
 
     const rawToken = typeof window !== "undefined" ? window.localStorage.getItem("mtt_access_token") : null;
@@ -592,30 +896,179 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     await get().refreshAllData();
   },
 
-  refreshSymbolData: async (symbolOverride) => {
-    const { activeGameId, candleWindow } = get();
-    const sym = symbolOverride || get().selectedSymbol;
+  refreshSymbolData: async (symbolOverride, mode = "refresh") => {
+    const { activeGameId, candleWindow, selectedSymbol } = get();
+    const sym = symbolOverride || selectedSymbol;
     if (!activeGameId || !sym) return;
+
+    // ------------------------------------------------------------------ request
+    //
+    // The request's identity is captured NOW and validated on completion. A
+    // `"refresh"` keeps the generation it was issued under (it must not invalidate
+    // the series on screen); a `"select"`/`"window"` already bumped the generation
+    // in the action that started it.
+    if (mode !== "refresh") {
+      // The action bumped chartGeneration; make sure a loader invoked directly still
+      // has a generation of its own.
+      if (chartLoadingSymbol !== sym || get().chartDataset.generation !== chartGeneration) {
+        chartGeneration += 1;
+      }
+    }
+    const generation = chartGeneration;
+    const request = {
+      gameId: activeGameId,
+      symbol: sym,
+      window: candleWindow as CandleWindowId,
+      generation,
+    };
+    const abort = new AbortController();
+    chartAbort = abort;
+    chartLoadingSymbol = sym;
+
+    const isStale = (reason: string): boolean => {
+      const current = get();
+      const stale =
+        request.generation !== chartGeneration ||
+        request.symbol !== current.selectedSymbol ||
+        request.gameId !== current.activeGameId ||
+        request.window !== current.candleWindow;
+      if (stale) {
+        reportStaleResponse({
+          reason,
+          requestedSymbol: request.symbol,
+          requestedGameId: request.gameId,
+          requestedWindow: request.window,
+          requestedGeneration: request.generation,
+          activeSymbol: current.selectedSymbol,
+          activeGameId: current.activeGameId,
+          activeWindow: current.candleWindow,
+          activeGeneration: chartGeneration,
+        });
+      }
+      return stale;
+    };
+
     try {
       const [detRes, candleRes] = await Promise.all([
-        exchangeApi.getStockDetailAndBook(activeGameId, sym),
-        exchangeApi.getCandles(activeGameId, sym, candleWindow),
+        exchangeApi.getStockDetailAndBook(request.gameId, request.symbol, abort.signal),
+        exchangeApi.getCandles(request.gameId, request.symbol, request.window as CandleWindow, abort.signal),
       ]);
-      const serverTime = (detRes as { server_time?: string }).server_time;
-      if (get().selectedSymbol === sym) {
-        candleEpoch += 1;
-        set((s) => ({
-          orderBook: detRes.book,
-          candles: candleRes.candles,
-          serverOffsetMs: serverTime ? clockOffset(serverTime) : s.serverOffsetMs,
-          stocks: s.stocks.map((st) =>
-            st.symbol === sym ? { ...st, exposure_profile: detRes.factorExposures } : st
-          ),
-        }));
+
+      // A response is applied only if the selection it was issued for is still the
+      // active one. Cancellation is not relied upon: an aborted fetch may still
+      // resolve, and a server that ignores the abort will answer anyway.
+      if (isStale("symbol/game/window/generation changed while loading")) return;
+      // Defence in depth: the response must be about the instrument it was asked for.
+      if (candleRes.symbol !== request.symbol) {
+        isStale("response symbol did not match the request");
+        return;
       }
-    } catch {
-      // ignore
+
+      // -- install the historical snapshot, then replay the buffered live frames --
+      const key = candleBufferKey(request.gameId, request.symbol);
+      const buffered = pendingCandlesBySymbol.get(key);
+      const bufferedFrames = buffered ? Array.from(buffered.values()) : [];
+
+      const snapshot = normalizeSeries(candleRes.candles);
+      // The history is authoritative. Buffered frames are replayed through the same
+      // rules, so a frame older than a record the snapshot already has cannot
+      // regress it (finality monotonicity), and a genuinely newer formation is
+      // applied. The result is sorted and unique by timestamp either way.
+      const merged = bufferedFrames.length ? mergeCandles(snapshot, bufferedFrames) : snapshot;
+      const gap = firstSequenceGap(merged);
+
+      const previous = get().chartDataset;
+      const next = commitDataset(
+        previous,
+        {
+          gameId: request.gameId,
+          symbol: request.symbol,
+          window: request.window,
+          generation: request.generation,
+          candles: merged,
+        },
+        { bufferedApplied: bufferedFrames.length, sequenceGap: gap !== null }
+      );
+      // The dataset is now the series for this instrument: the buffer has been
+      // folded in (or discarded), so nothing may be replayed into it later.
+      pendingCandlesBySymbol.delete(key);
+      candleEpoch += 1;
+      chartLoadingSymbol = null;
+
+      const serverTime = (detRes as { server_time?: string }).server_time;
+      set((s) => ({
+        chartDataset: next,
+        candles: next.candles,
+        orderBook: detRes.book,
+        serverOffsetMs: serverTime ? clockOffset(serverTime) : s.serverOffsetMs,
+        stocks: s.stocks.map((st) =>
+          st.symbol === request.symbol ? { ...st, exposure_profile: detRes.factorExposures } : st
+        ),
+      }));
+
+      reportChartSync({
+        symbol: request.symbol,
+        generation: request.generation,
+        gameId: request.gameId,
+        window: request.window,
+        historical: snapshot.length,
+        buffered: bufferedFrames.length,
+        dataset: next,
+        reason: `${mode} installed${gap !== null ? ` gap_at_${gap}` : ""}`,
+      });
+
+      // A hole in the authoritative sequence means this client is missing a record:
+      // ask for a fresh snapshot rather than draw a line across it or invent one.
+      if (gap !== null) {
+        setTimeout(() => {
+          void useTerminalStore.getState().resyncChartDataset(`sequence gap at ${gap}`);
+        }, 0);
+      }
+    } catch (error) {
+      if (isStale("request failed after the selection changed")) return;
+      if (abort.signal.aborted) return; // superseded on purpose; not an error state
+      // The chart reports the failure instead of keeping the previous instrument's
+      // candles on screen under the new name.
+      const failure = get().chartDataset;
+      const errored = commitDataset(
+        failure,
+        {
+          gameId: request.gameId,
+          symbol: request.symbol,
+          window: request.window,
+          generation: request.generation,
+          candles: [],
+        },
+        { error: error instanceof Error ? error.message : "Chart data unavailable" }
+      );
+      chartLoadingSymbol = null;
+      set({ chartDataset: errored, candles: [] });
+      reportChartSync({
+        symbol: request.symbol,
+        generation: request.generation,
+        gameId: request.gameId,
+        window: request.window,
+        historical: 0,
+        buffered: 0,
+        dataset: errored,
+        reason: "load failed",
+      });
+    } finally {
+      if (chartAbort === abort) chartAbort = null;
     }
+  },
+
+  resyncChartDataset: async (reason) => {
+    const { activeGameId, selectedSymbol } = get();
+    if (!activeGameId || !selectedSymbol) return;
+    // A resync is a *new* request for the active symbol: a fresh generation keeps a
+    // slower, older response from installing ahead of it.
+    chartGeneration += 1;
+    if (process.env.NODE_ENV !== "production") {
+      // eslint-disable-next-line no-console
+      console.debug(`[CHART_SYNC] resync requested symbol=${selectedSymbol} reason=${reason}`);
+    }
+    await get().refreshSymbolData(selectedSymbol, "refresh");
   },
 
   applyPortfolioSnapshot: (snapshot, source) => {
@@ -691,20 +1144,36 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         exchangeApi.getStocks(activeGameId),
       ]);
 
-      const symExists = stocksRes.stocks.some((s) => s.symbol === selectedSymbol);
-      const nextSym = symExists ? selectedSymbol : stocksRes.stocks[0]?.symbol || "RELIANCE";
+      // Read the selection *after* the await: the participant may have switched
+      // while these two requests were in flight, and overwriting the selection with
+      // a pre-switch snapshot is one way the chart and the ticket drift apart.
+      const current = get();
+      if (current.activeGameId !== activeGameId) return;
+      const keep = current.selectedSymbol;
+      const symExists = stocksRes.stocks.some((s) => s.symbol === keep);
+      const nextSym = symExists ? keep : stocksRes.stocks[0]?.symbol || "RELIANCE";
+      const symbolChanged = nextSym !== keep;
 
       set({
         activeGame: gameDetail,
         clock: stocksRes.clock || gameDetail.clock,
         stocks: stocksRes.stocks,
-        selectedSymbol: nextSym,
         serverOffsetMs: clockOffset(
           (stocksRes.clock || gameDetail.clock)?.server_time ?? gameDetail.clock?.server_time
         ),
       });
 
-      await Promise.all([get().refreshSymbolData(nextSym), get().refreshPrivateData()]);
+      if (symbolChanged) {
+        // The active instrument vanished from the game: go through the selection
+        // path so the old series is invalidated rather than left on screen.
+        await get().setSelectedSymbol(nextSym);
+        await get().refreshPrivateData();
+      } else {
+        await Promise.all([
+          get().refreshSymbolData(nextSym, "refresh"),
+          get().refreshPrivateData(),
+        ]);
+      }
     } catch {
       // ignore
     }
@@ -801,6 +1270,18 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             if (symbol === get().selectedSymbol) {
               // Buffered by timestamp: a burst of distinct records survives until the
               // frame flushes, while repeated updates of one candle coalesce.
+              //
+              // The batch records WHICH instrument it belongs to and under which epoch
+              // it was collected. A frame that arrives during a switch is therefore
+              // either merged into that instrument's own series, buffered for it until
+              // its history lands, or dropped -- never appended to another series.
+              //
+              // A batch for a different symbol than the one already buffered starts a
+              // new batch: the two can never be merged into one series.
+              if (pendingStream.candleSymbol !== null && pendingStream.candleSymbol !== symbol) {
+                pendingStream.candles = new Map();
+              }
+              pendingStream.candleSymbol = symbol;
               bufferCandle(pendingStream.candles, candle);
               pendingStream.candleEpoch = candleEpoch;
               scheduleFlush(flushPendingStream);

@@ -57,6 +57,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   // Strictly relative URLs so Arena browser preview (`https://{port}-{sandboxId}.e2b.app`) proxies cleanly
+  //
+  // `init.signal` passes straight through, so a chart request can be aborted when the
+  // participant switches instruments. Cancellation is an optimisation only: the store
+  // validates a response's generation/symbol/game/window before applying it, so a
+  // request that completes despite the abort is still discarded.
   const res = await fetch(path, {
     ...init,
     headers,
@@ -499,7 +504,8 @@ export const exchangeApi = {
 
   getStockDetailAndBook: async (
     gameId: string,
-    symbol: string
+    symbol: string,
+    signal?: AbortSignal
   ): Promise<{
     book: OrderBookDepth;
     factorExposures: Record<string, number>;
@@ -515,7 +521,7 @@ export const exchangeApi = {
         spread: string | null;
         liquidity_mode?: string;
       };
-    }>(`/api/v1/games/${gameId}/stocks/${symbol}`);
+    }>(`/api/v1/games/${gameId}/stocks/${symbol}`, { signal });
 
     return {
       book: {
@@ -540,12 +546,16 @@ export const exchangeApi = {
   getCandles: async (
     gameId: string,
     symbol: string,
-    window: "candles" | "1m" | "5m" | "session" = "session"
+    window: "candles" | "1m" | "5m" | "session" = "session",
+    signal?: AbortSignal
   ) => {
     const requested = window === "candles" ? "session" : window;
     const arr = await request<unknown>(
-      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=10&window=${requested}&limit=2000`
+      `/api/v1/games/${gameId}/stocks/${symbol}/candles?interval_sec=10&window=${requested}&limit=2000`,
+      { signal }
     );
+    // The response echoes what was requested so the caller can cross-check the
+    // dataset identity rather than trusting that the URL it built was the one served.
     return { symbol, window, candles: normalizeCandles(arr) };
   },
 

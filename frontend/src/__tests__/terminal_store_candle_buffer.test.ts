@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTerminalStore } from "@/store/terminalStore";
 import { exchangeApi } from "@/lib/api";
+import { EMPTY_DATASET } from "@/lib/chartDataset";
 import type { CandleBar } from "@/types/exchange";
 
 // The candle endpoint is the only REST call this suite needs; the socket path is
@@ -83,9 +84,33 @@ function flushFrame() {
  * Connect the store to a fake socket without any REST resync traffic, with the
  * live dataset installed the way `connectStream` expects it (a game is selected).
  */
+/**
+ * Connect with an already-loaded series for RELIANCE.
+ *
+ * The chart dataset now carries its identity, so a frame is only merged into a
+ * series whose game, symbol and window match the active selection. A test that
+ * wants to observe merging has to say which instrument it is looking at -- exactly
+ * the information whose absence caused the cross-symbol bug.
+ */
 function connect(initial: CandleBar[] = []): FakeWebSocket {
   vi.spyOn(useTerminalStore.getState(), "resyncFromServer").mockResolvedValue(undefined);
-  useTerminalStore.setState({ activeGameId: "game-1", candles: initial });
+  useTerminalStore.setState({
+    activeGameId: "game-1",
+    selectedSymbol: "RELIANCE",
+    candles: initial,
+    chartDataset: {
+      ...EMPTY_DATASET,
+      gameId: "game-1",
+      symbol: "RELIANCE",
+      window: "candles",
+      generation: 1,
+      // READY even when empty: these tests exercise the stream appending to an
+      // already-installed series, not the loading lifecycle (which
+      // `chart_dataset_lifecycle.test.ts` covers).
+      status: "READY",
+      candles: initial,
+    },
+  });
   useTerminalStore.getState().connectStream("game-1");
   const socket = FakeWebSocket.instances.at(-1);
   if (!socket) throw new Error("socket was not created");
@@ -230,6 +255,8 @@ describe("streamed candle buffer", () => {
     // A dataset swap: the new series is authoritative, the buffered record stale.
     const replacement = [bar(40), bar(41), bar(42)];
     vi.mocked(exchangeApi.getCandles).mockResolvedValue({
+      symbol: "TCS",
+      window: "candles",
       candles: replacement,
     } as Awaited<ReturnType<typeof exchangeApi.getCandles>>);
     vi.mocked(exchangeApi.getStockDetailAndBook).mockResolvedValue({

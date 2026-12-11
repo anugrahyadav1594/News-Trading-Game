@@ -1,6 +1,11 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  datasetMatches,
+  renderableCandles,
+  type CandleDataset,
+} from "@/lib/chartDataset";
 import { ColorType, CrosshairMode, type IChartApi, type IPriceLine, type ISeriesApi,
   type CandlestickData, type Time, type UTCTimestamp, createChart } from "lightweight-charts";
 import { candleRecordLabel, formatPrice, formatQty, formatSignedPct, toNum } from "@/lib/format";
@@ -25,6 +30,10 @@ interface Props { height?: number }
  * a source sequence label rather than a real date.
  */
 
+
+function candleWindowLabel(window: CandleWindow): string {
+  return WINDOWS.find((entry) => entry.id === window)?.label ?? String(window);
+}
 
 const WINDOWS: Array<{ id: CandleWindow; label: string }> = [
   { id: "candles", label: "10s CANDLES" },
@@ -57,6 +66,15 @@ export function MarketLineChart({ height = 320 }: Props) {
   const loadedSymbolRef = useRef<string>("");
   /** Which candle window the series currently holds (a change is a fresh fit). */
   const loadedWindowRef = useRef<string>("");
+  /**
+   * Identity of the dataset the series currently holds.
+   *
+   * `loadedSymbolRef` records the symbol whose data was last pushed; these record
+   * *which request and which game* that data came from. Together they are what stops
+   * a late response, or another game's snapshot, from being drawn as the active one.
+   */
+  const loadedGenerationRef = useRef<number>(-1);
+  const loadedGameRef = useRef<string | null>(null);
   const lastTimeRef = useRef<number | null>(null);
   /**
    * Viewport ownership.
@@ -101,8 +119,32 @@ export function MarketLineChart({ height = 320 }: Props) {
 
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
   const stocks = useStableStocks();
-  const points = useTerminalStore((s) => s.candles);
+  /**
+   * The identified dataset, not a bare array.
+   *
+   * Rendering reads `chartDataset` because the array alone cannot say *what* it is:
+   * the bug this guards against was the previous instrument's history being drawn
+   * under the new instrument's name, which is invisible to an array of candles.
+   */
+  const chartDataset = useTerminalStore((s) => s.chartDataset);
+  const activeGameId = useTerminalStore((s) => s.activeGameId);
+  const resyncChartDataset = useTerminalStore((s) => s.resyncChartDataset);
   const candleWindow = useTerminalStore((s) => s.candleWindow);
+
+  /**
+   * What may be drawn right now: the dataset's candles only when the dataset belongs
+   * to the active game, symbol and window. Anything else renders as an empty series,
+   * so a stale dataset can never be mistaken for the current instrument.
+   */
+  const points = useMemo(
+    () =>
+      renderableCandles(chartDataset, {
+        gameId: activeGameId,
+        symbol: selectedSymbol,
+        window: candleWindow,
+      }),
+    [chartDataset, activeGameId, selectedSymbol, candleWindow]
+  );
   const setCandleWindow = useTerminalStore((s) => s.setCandleWindow);
 
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
@@ -115,6 +157,13 @@ export function MarketLineChart({ height = 320 }: Props) {
         .filter((p, index, arr) => index === 0 || p.time > arr[index - 1].time),
     [points]
   );
+
+  const datasetIsCurrent = datasetMatches(chartDataset, {
+    gameId: activeGameId,
+    symbol: selectedSymbol,
+    window: candleWindow,
+  });
+  const loadStatus: CandleDataset["status"] = datasetIsCurrent ? chartDataset.status : "LOADING";
 
   const latest: CandleBar | undefined = sorted[sorted.length - 1];
   const historicalCount = stock?.historical_record_count
@@ -218,6 +267,8 @@ export function MarketLineChart({ height = 320 }: Props) {
       liveLineRef.current = null;
       loadedSymbolRef.current = "";
       loadedWindowRef.current = "";
+      loadedGenerationRef.current = -1;
+      loadedGameRef.current = null;
       lastTimeRef.current = null;
     };
   }, [height]);
@@ -355,12 +406,59 @@ export function MarketLineChart({ height = 320 }: Props) {
 
     const symbolChanged = loadedSymbolRef.current !== selectedSymbol;
     const windowChanged = loadedWindowRef.current !== candleWindow;
-    if (symbolChanged || windowChanged) {
-      // A different instrument (or a different window over it) is a genuinely new series:
-      // a clean `setData`, then ONE fit. After this the viewport is the participant's.
+
+    // ---------------------------------------------------------------- identity
+    //
+    // The series may only be reset to a dataset that belongs to the instrument on
+    // screen. `loadedSymbolRef` alone was not enough: it says which symbol was last
+    // *named*, not which dataset is loaded, so after a switch the effect happily
+    // pushed the previous instrument's array under the new name. `datasetIsCurrent`
+    // is the real gate: the dataset's game, symbol and window must all match, and it
+    // must be loaded.
+    const datasetChanged =
+      loadedGenerationRef.current !== chartDataset.generation ||
+      loadedGameRef.current !== chartDataset.gameId;
+
+    if (!datasetIsCurrent) {
+      // Nothing valid to draw. Clear the series immediately rather than leaving the
+      // previous instrument's candles behind, and mark the series unloaded so the
+      // next valid dataset performs a clean `setData` + one fit. An empty loading
+      // state is NEVER treated as "already loaded".
+      if (loadedSymbolRef.current !== "" || series.data.length > 0) {
+        try {
+          series.setData([]);
+        } catch {
+          // A fake or a disposed series may reject an empty reset; the identity
+          // refs below are what actually prevent the stale draw.
+        }
+      }
+      loadedSymbolRef.current = "";
+      loadedWindowRef.current = "";
+      loadedGenerationRef.current = -1;
+      loadedGameRef.current = null;
+      lastTimeRef.current = null;
+      loadedLengthRef.current = 0;
+      // Keep the price-line bookkeeping consistent for the re-enable path.
+      if (ltpLineRef.current) {
+        series.removePriceLine(ltpLineRef.current);
+        ltpLineRef.current = null;
+      }
+      if (liveLineRef.current) {
+        series.removePriceLine(liveLineRef.current);
+        liveLineRef.current = null;
+      }
+      return;
+    }
+
+    if (symbolChanged || windowChanged || datasetChanged || loadedSymbolRef.current === "") {
+      // A different instrument (or a different window, or a new authoritative
+      // snapshot) is a genuinely new series: a clean `setData`, then ONE fit. After
+      // this the viewport is the participant's.
       series.setData(data);
       loadedSymbolRef.current = selectedSymbol;
       loadedWindowRef.current = candleWindow;
+      loadedGenerationRef.current = chartDataset.generation;
+      loadedGameRef.current = chartDataset.gameId;
       lastTimeRef.current = visible.length ? visible[visible.length - 1].time : null;
       loadedLengthRef.current = visible.length;
       viewportRef.current = reduceViewport(
@@ -427,6 +525,8 @@ export function MarketLineChart({ height = 320 }: Props) {
     sorted,
     selectedSymbol,
     candleWindow,
+    chartDataset,
+    datasetIsCurrent,
     stock?.last_traded_price,
     stock?.has_trades,
     stock?.live_price,
@@ -589,7 +689,45 @@ export function MarketLineChart({ height = 320 }: Props) {
           className={drawingSurface.panelOpen ? "w-full md:pr-[320px]" : "w-full"}
           style={{ height }}
         >
-          <div ref={containerRef} className="w-full" style={{ height }} />
+          <div className="relative w-full" style={{ height }}>
+            <div ref={containerRef} className="w-full" style={{ height }} />
+            {/*
+              The chart's own state, so "empty" is never ambiguous. Before the fix an
+              empty series looked exactly like a loaded one, which is how a switch could
+              show the *previous* instrument's history: the chart had no concept of a
+              dataset that had not arrived yet.
+            */}
+            {loadStatus === "LOADING" && (
+              <div
+                data-testid="chart-loading"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#0B0F17]/85 font-mono pointer-events-none"
+              >
+                <div className="flex items-center gap-2 text-terminal-muted text-xs">
+                  <span className="inline-block w-3 h-3 rounded-full border-2 border-terminal-orange border-t-transparent animate-spin" />
+                  Loading {selectedSymbol} · 10s candles
+                </div>
+                <div className="text-[10px] text-terminal-muted/70">{candleWindowLabel(candleWindow)} window</div>
+              </div>
+            )}
+            {loadStatus === "ERROR" && (
+              <div
+                data-testid="chart-error"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#0B0F17]/85 font-mono"
+              >
+                <div className="text-rose-300 text-xs">Chart data unavailable for {selectedSymbol}</div>
+                <div className="text-[10px] text-terminal-muted max-w-sm text-center px-4">
+                  {chartDataset.error ?? "The exchange did not return this instrument's candles."}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void resyncChartDataset("manual retry")}
+                  className="pointer-events-auto mt-1 px-2 py-1 rounded border border-terminal-border bg-terminal-elevated text-[10px] font-bold uppercase tracking-wide text-slate-200 hover:border-slate-500"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </div>
         </div>
         {drawingSurface.overlay}
         {drawingSurface.panel}
