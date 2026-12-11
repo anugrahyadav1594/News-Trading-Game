@@ -19,6 +19,7 @@ import {
   type ViewportState,
 } from "@/lib/chartViewport";
 import type { CandleBar, CandleWindow } from "@/types/exchange";
+import { useDrawingSurface } from "@/components/chart/drawings/DrawingSurface";
 
 interface Props { height?: number }
 
@@ -63,6 +64,32 @@ export function MarketLineChart({ height = 320 }: Props) {
   const wasPausedRef = useRef(false);
   /** How many bars are currently in the series (drives the live-edge index). */
   const loadedLengthRef = useRef(0);
+
+  /**
+   * Drawing tools.
+   *
+   * A render-visible handle on the chart instance.
+   *
+   * `chartRef` is a ref, so setting it does not re-render — the overlay would mount with
+   * `null` and never learn the chart exists. Publishing the pair to state once, from
+   * inside the existing init effect, gives the overlay a value to consume without adding
+   * anything to that effect's dependency list: the effect still runs only on `[height]`.
+   *
+   * That dependency list is the whole contract. `useDrawingSurface` is called from the
+   * component body and the overlay is rendered as a sibling of the canvas, so opening the
+   * panel, arming a tool or dragging an anchor cannot re-create the Lightweight Charts
+   * instance, reset the candle series, or restart the forming candle.
+   */
+  const [chartHandle, setChartHandle] = useState<{
+    chart: IChartApi;
+    series: ISeriesApi<"Candlestick">;
+  } | null>(null);
+
+  const drawingSurface = useDrawingSurface({
+    chart: chartHandle?.chart ?? null,
+    series: chartHandle?.series ?? null,
+    height,
+  });
 
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
   const stocks = useStableStocks();
@@ -141,9 +168,35 @@ export function MarketLineChart({ height = 320 }: Props) {
     });
     chartRef.current = chart;
     candleSeriesRef.current = series;
+    setChartHandle({ chart, series });
     const observer = new ResizeObserver(() => {
       if (containerRef.current && chartRef.current) {
-        chartRef.current.applyOptions({ width: containerRef.current.clientWidth });
+        const width = containerRef.current.clientWidth;
+        const timeScale = chartRef.current.timeScale();
+        /*
+         * Preserve the visible range across a width change.
+         *
+         * The chart sets `lockVisibleTimeRangeOnResize: true`, which keeps *bar spacing*
+         * and therefore shows more bars when the panel takes 320 px away — the candles
+         * appear to slide. The participant asked for a panel, not for the chart to move.
+         * So: remember the logical range before applying the width, and put it back after,
+         * which keeps the same bars in view at a slightly tighter zoom.
+         *
+         * `applyingRangeRef` marks this as our own move, so the range-change handler does
+         * not read it as the participant panning into history and flip the badge to PAUSED.
+         */
+        const previous = timeScale.getVisibleLogicalRange();
+        chartRef.current.applyOptions({ width });
+        if (previous && width > 0) {
+          applyingRangeRef.current = true;
+          timeScale.setVisibleLogicalRange(previous);
+          // Clear on the next frame: the library dispatches its range callback
+          // synchronously from the call above, but a deferred one must not be mistaken
+          // for a pan either.
+          window.requestAnimationFrame(() => {
+            applyingRangeRef.current = false;
+          });
+        }
       }
     });
     observer.observe(containerRef.current);
@@ -152,6 +205,7 @@ export function MarketLineChart({ height = 320 }: Props) {
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
+      setChartHandle(null);
       ltpLineRef.current = null;
       liveLineRef.current = null;
       loadedSymbolRef.current = "";
@@ -424,7 +478,8 @@ export function MarketLineChart({ height = 320 }: Props) {
     : 100;
 
   return (
-    <div className="bg-terminal-panel border border-terminal-border rounded flex flex-col overflow-hidden">
+    <div className="relative bg-terminal-panel border border-terminal-border rounded flex flex-col overflow-hidden">
+      {drawingSurface.toolbar}
       <div className="px-3 py-2 border-b border-terminal-border flex flex-wrap items-center justify-between gap-3 bg-[#090D15]">
         <div className="flex items-center gap-3 flex-wrap">
           <div>
@@ -582,7 +637,23 @@ export function MarketLineChart({ height = 320 }: Props) {
         <span>1 candle / 10s · provisional updates every 2s · intermediate values are synthetic animation, not intraday source data</span>
       </div>
 
-      <div ref={containerRef} className="w-full" style={{ height }} />
+      {/* The chart container is untouched: same ref, same height, same class. The
+          overlay and the panel are siblings positioned over it, so the canvas is never
+          unmounted, re-keyed or re-parented when the drawing UI opens. */}
+      <div className="relative w-full" style={{ height }}>
+        {/* The chart yields the panel's width on desktop rather than being covered by it.
+            The container change is a *resize*, which the init effect's ResizeObserver
+            already handles via `applyOptions({ width })`; the effect itself does not
+            re-run, so candles, the provisional candle and the viewport all survive. */}
+        <div
+          className={drawingSurface.panelOpen ? "w-full md:pr-[320px]" : "w-full"}
+          style={{ height }}
+        >
+          <div ref={containerRef} className="w-full" style={{ height }} />
+        </div>
+        {drawingSurface.overlay}
+        {drawingSurface.panel}
+      </div>
     </div>
   );
 }

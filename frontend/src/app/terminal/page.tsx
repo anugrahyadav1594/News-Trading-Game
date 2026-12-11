@@ -4,6 +4,7 @@ import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
 import { MarketLineChart } from "@/components/MarketLineChart";
+import { DrawingsCard } from "@/components/chart/drawings/DrawingsCard";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
 import { KeyboardOrderEntry } from "@/components/Trading/KeyboardOrderEntry";
@@ -94,6 +95,11 @@ export default function TradingTerminalPage() {
                 <OrderTicket />
               </div>
               <KeyboardOrderEntry enabled />
+              {/* A second, full-width entry point for the drawing tools. The chart's own
+                  toolbar is the primary one; this card exists because six-of-twelve
+                  columns on a phone is a narrow strip to hit a 44 px tile in. Both share
+                  one store, so a tool armed here is the tool the chart uses. */}
+              <DrawingsCard />
             </div>
           </div>
         )}

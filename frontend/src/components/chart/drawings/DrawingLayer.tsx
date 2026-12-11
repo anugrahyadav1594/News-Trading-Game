@@ -1,0 +1,706 @@
+"use client";
+
+/**
+ * The drawing overlay.
+ *
+ * HOW IT STAYS GLUED TO THE MARKET
+ * --------------------------------
+ * This is an absolutely-positioned `<svg>` rendered *inside* the existing chart
+ * container, above the canvas, with `pointer-events: none` except while a tool is
+ * armed or a handle is hovered. It does not wrap, replace or re-key the chart.
+ *
+ * Every paint reads the projection from Lightweight Charts:
+ *
+ *   x  ← timeScale().logicalToCoordinate(index)      (extrapolates past the data)
+ *   y  ← series.priceToCoordinate(price)             (linear in price)
+ *
+ * so an anchor stored as `{time, price}` lands on the same candle at any zoom, any
+ * scroll, any container width. Nothing is cached across paints: the geometry is
+ * recomputed from the market anchors each time, which is why a resize or an
+ * orientation change cannot leave a stale pixel behind.
+ *
+ * WHY A POLL AND NOT AN EVENT
+ * ---------------------------
+ * Lightweight Charts 4.2.3 exposes no subscription for price-scale changes (there is
+ * `subscribeVisibleTimeRangeChange` for the time axis and `subscribeCrosshairMove`,
+ * which only fires while the pointer moves). Dragging the price axis therefore
+ * produces *no* event at all. So the overlay keeps a rolling animation-frame check of
+ * a cheap **geometry signature** — the y of a reference price plus two x values — and
+ * repaints on a change. The signature comparison means the settled case costs three
+ * library calls per frame and zero React work; while a drag is in progress it
+ * repaints at frame rate, which is what the participant expects to see.
+ *
+ * The component re-renders only when its props change (drawings, selection, mode).
+ * Candle ticks never reach it: it takes no market data at all.
+ */
+
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import type { IChartApi, ISeriesApi, Logical } from "lightweight-charts";
+import {
+  moveAnchor,
+  renderDrawing,
+  translateAnchors,
+  type Projection,
+  type RenderPrimitive,
+  type Pt,
+} from "@/lib/drawings/geometry";
+import { reduceInteraction, shouldCapturePointer, type InteractionEvent, type InteractionState } from "@/lib/drawings/interaction";
+import type { Drawing, DrawingTool } from "@/lib/drawings/types";
+
+/** What the parent needs from the overlay besides rendering. */
+export interface DrawingLayerHandle {
+  /** Current interaction state (for the toolbar's mode indicator). */
+  getInteraction: () => InteractionState;
+  /** Feed an event from a keyboard shortcut or a toolbar button. */
+  dispatch: (event: InteractionEvent) => void;
+}
+
+export interface DrawingLayerProps {
+  chart: IChartApi | null;
+  series: ISeriesApi<"Candlestick"> | null;
+  drawings: Drawing[];
+  /** Tool armed from the panel; null = cursor/navigation mode. */
+  activeTool: DrawingTool | null;
+  selectedId: string | null;
+  intervalSec?: number;
+  onSelectDrawing: (id: string | null) => void;
+  onCreated: (tool: DrawingTool, anchors: Array<{ time: number; price: number }>) => void;
+  /** A drag started: the parent snapshots for undo. */
+  onEditStart: () => void;
+  /** A drag produced new anchors: applied live, not yet an undo step. */
+  onAnchorsPreview: (id: string, anchors: Array<{ time: number; price: number }>) => void;
+  /** A drag ended: the parent records exactly one undo step. */
+  onEditEnd: () => void;
+  /** The tool was consumed (completed or cancelled): the parent may disarm it. */
+  onToolConsumed: () => void;
+  onInteractionChange?: (state: InteractionState) => void;
+  /** Extra bottom padding so drawings do not sit under the time axis. */
+  bottomInset?: number;
+}
+
+/**
+ * `logicalToCoordinate` takes a branded `Logical`, not a plain number. The brand is
+ * a type-level marker only; the runtime value is the candle index. Casting here (once)
+ * keeps the cast out of every call site.
+ */
+const asLogical = (index: number): Logical => index as unknown as Logical;
+
+/**
+ * The chart's horizontal coordinate origin.
+ *
+ * Candlestick times are `CANDLE_RECORD_EPOCH + index * 10` (see `lib/format.ts`), so the
+ * series' logical index for a given time is `(time - EPOCH) / 10`. Deriving the index
+ * without the epoch would silently shift every drawing by ~square-root-of-years worth of
+ * bars — the kind of error that looks fine on a test fixture and is wrong on screen. This
+ * is asserted in `drawing_geometry.test.ts`.
+ */
+const CANDLE_RECORD_EPOCH = 946684800;
+const SECONDS_PER_CANDLE = 10;
+const barIndexOf = (time: number) => Math.round((time - CANDLE_RECORD_EPOCH) / SECONDS_PER_CANDLE);
+
+const HANDLE_RADIUS = 4.5;
+const HIT_TOLERANCE = 7;
+
+/** Price used to detect a price-scale change. Any finite price works. */
+function referencePrice(drawings: readonly Drawing[]): number {
+  for (const drawing of drawings) {
+    for (const anchor of drawing.anchors) {
+      if (Number.isFinite(anchor.price)) return anchor.price;
+    }
+  }
+  return 100;
+}
+
+export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerProps>(function DrawingLayer(
+  {
+    chart,
+    series,
+    drawings,
+    activeTool,
+    selectedId,
+    intervalSec = 10,
+    onSelectDrawing,
+    onCreated,
+    onEditStart,
+    onAnchorsPreview,
+    onEditEnd,
+    onToolConsumed,
+    onInteractionChange,
+    bottomInset = 0,
+  },
+  ref,
+) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [primitives, setPrimitives] = useState<RenderPrimitive[]>([]);
+  const [hovering, setHovering] = useState(false);
+  const [interaction, setInteraction] = useState<InteractionState>({
+    mode: "IDLE",
+    activeTool: null,
+    selectedId: null,
+    draftAnchors: [],
+    editingAnchor: null,
+  });
+  const [pointer, setPointer] = useState<Pt | null>(null);
+  /** Mirror of `interaction` readable without a re-render, for event handlers. */
+  const interactionRef = useRef<InteractionState>(interaction);
+  const [drag, setDrag] = useState<{ kind: "move" | "anchor"; index: number } | null>(null);
+  /** Anchors captured at drag start, so a drag is a delta from a fixed base. */
+  const dragBaseRef = useRef<Array<{ time: number; price: number }> | null>(null);
+  const dragOriginRef = useRef<Pt | null>(null);
+
+  // ------------------------------------------------------------------ projection
+  /**
+   * Build a projection from the live chart.
+   *
+   * Returns null while the chart has no data, which is the honest answer: with an
+   * empty series there are no coordinates to speak of, and every caller treats null
+   * as "paint nothing".
+   */
+  const buildProjection = useCallback((): Projection | null => {
+    if (!chart || !series) return null;
+    const timeScale = chart.timeScale();
+    const width = timeScale.width();
+    const height = timeScale.height();
+    if (!width || !height) return null;
+
+    // The overlay's box is the visible plotting area. Deriving it from the time scale
+    // rather than from `bounds` is what makes a horizontal line stop at the axis instead
+    // of running under it, and what makes it correct on a phone.
+    const visible = timeScale.getVisibleLogicalRange();
+    let leftPx = 0;
+    let rightPx = width;
+    if (visible) {
+      const fromX = timeScale.logicalToCoordinate(asLogical(visible.from));
+      const toX = timeScale.logicalToCoordinate(asLogical(visible.to));
+      if (fromX !== null && toX !== null) {
+        leftPx = Math.max(0, fromX);
+        rightPx = Math.min(width, toX);
+      }
+    }
+
+    const first = drawings.find((d) => d.anchors.length)?.anchors[0];
+    const probe = first ? first.time : CANDLE_RECORD_EPOCH;
+    if (timeScale.logicalToCoordinate(asLogical(probe)) === null) return null;
+
+    const priceProbe = first ? first.price : 100;
+    const priceY = series.priceToCoordinate(priceProbe);
+    if (priceY === null) return null;
+
+    // The price scale is linear in price, so two points define it exactly. The
+    // second point is found by asking for a price one unit away; if the scale is
+    // degenerate (zero range) we fall back to a flat projection.
+    const unitY = series.priceToCoordinate(priceProbe + 1);
+    if (unitY === null) return null;
+    const pxPerPrice = priceY - unitY; // positive: higher price = smaller y
+    const safePxPerPrice = Math.abs(pxPerPrice) < 1e-12 ? 1 : pxPerPrice;
+
+    // The time axis is a candle index axis: one candle is a constant pixel distance,
+    // so a single logical→pixel probe plus the bar spacing defines it. The probe is
+    // an integer, which is what `logicalToCoordinate` requires.
+    const indexOf = barIndexOf;
+    const probeIndex = indexOf(probe);
+    const probeX = timeScale.logicalToCoordinate(asLogical(probeIndex));
+    const nextX = timeScale.logicalToCoordinate(asLogical(probeIndex + 1));
+    if (probeX === null || nextX === null) return null;
+    const pxPerBar = nextX - probeX;
+    const safePxPerBar = Math.abs(pxPerBar) < 1e-12 ? 10 : pxPerBar;
+
+    return {
+      toX: (time: number) => probeX + (indexOf(time) - probeIndex) * safePxPerBar,
+      toY: (price: number) => priceY - (price - priceProbe) * safePxPerPrice,
+      toPrice: (y: number) => priceProbe + (priceY - y) / safePxPerPrice,
+      toTime: (x: number) => {
+        const index = probeIndex + (x - probeX) / safePxPerBar;
+        return CANDLE_RECORD_EPOCH + index * SECONDS_PER_CANDLE;
+      },
+      bounds: { width: rightPx, height, left: leftPx },
+    };
+  }, [chart, series, drawings]);
+
+  // --------------------------------------------------------------------- painting
+  const paint = useCallback(() => {
+    const projection = buildProjection();
+    if (!projection) {
+      setPrimitives([]);
+      return;
+    }
+    const out: RenderPrimitive[] = [];
+    for (const drawing of drawings) {
+      out.push(
+        ...renderDrawing(drawing, projection, {
+          selected: drawing.id === selectedId,
+          showHandles: drawing.id === selectedId,
+          intervalSec,
+        }),
+      );
+    }
+    // Ghost preview of the drawing in progress: what the participant is about to
+    // commit, drawn from already-placed anchors plus the pointer.
+    if (interaction.draftAnchors.length && activeTool && pointer) {
+      const ghostAnchors = [
+        ...interaction.draftAnchors,
+        {
+          time: projection.toTime(pointer.x),
+          price: projection.toPrice(pointer.y),
+        },
+      ];
+      const ghost: Drawing = {
+        id: "__ghost__",
+        participantId: "",
+        gameId: "",
+        symbol: "",
+        tool: activeTool,
+        anchors: ghostAnchors,
+        style: { color: "#64748B", width: 1, lineStyle: "dashed" },
+        visible: true,
+        locked: false,
+        createdAt: 0,
+        updatedAt: 0,
+      };
+      out.push(...renderDrawing(ghost, projection, { selected: false, showHandles: false, intervalSec }));
+      // Show the placed anchors of the draft so a three-click tool is legible.
+      interaction.draftAnchors.forEach((anchor, index) => {
+        out.push({
+          kind: "handle",
+          center: { x: projection.toX(anchor.time), y: projection.toY(anchor.price) },
+          anchorIndex: index,
+          selected: false,
+        });
+      });
+    }
+    setPrimitives(out);
+  }, [buildProjection, drawings, selectedId, interaction, activeTool, pointer, intervalSec]);
+
+  /** Cheap fingerprint of the viewport: two x probes and one y probe. */
+  const signature = useCallback((): string => {
+    if (!chart || !series) return "";
+    const timeScale = chart.timeScale();
+    if (timeScale.width() === 0) return "";
+    const first = drawings.find((d) => d.anchors.length)?.anchors[0];
+    const index = first ? barIndexOf(first.time) : barIndexOf(0);
+    const x0 = timeScale.logicalToCoordinate(asLogical(index));
+    const x1 = timeScale.logicalToCoordinate(asLogical(index + 1));
+    const y0 = series.priceToCoordinate(first ? first.price : 100);
+    return `${timeScale.width()}x${timeScale.height()}|${x0},${x1}|${y0}`;
+  }, [chart, series, drawings]);
+
+  // Repaint when the inputs change (drawings, selection, mode, pointer).
+  useEffect(() => {
+    paint();
+  }, [paint]);
+
+  // Repaint when the viewport changes, by polling the signature.
+  useEffect(() => {
+    if (!chart || !series) return;
+    let frame = 0;
+    let last = "";
+    let stopped = false;
+    const tick = () => {
+      if (stopped) return;
+      const next = signature();
+      if (next !== last) {
+        last = next;
+        paint();
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    const hasRaf = typeof requestAnimationFrame === "function";
+    if (hasRaf) frame = requestAnimationFrame(tick);
+    else frame = setTimeout(tick, 100) as unknown as number;
+    return () => {
+      stopped = true;
+      if (!frame) return;
+      if (hasRaf) cancelAnimationFrame(frame);
+      else clearTimeout(frame);
+    };
+  }, [chart, series, signature, paint]);
+
+  // Track the host's size. A separate observer from the chart's own, because the
+  // overlay must also react to the chart element resizing for reasons of its own.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const measure = () => setSize({ width: host.clientWidth, height: host.clientHeight });
+    measure();
+    // `ResizeObserver` is not universal (older embedded webviews, non-browser test
+    // environments). Without it the overlay still paints at the measured size, which is
+    // correct until the next paint after a resize — a graceful degradation rather than a
+    // crash that would take the whole chart down.
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
+
+  // Keep the interaction machine in sync with the armed tool from the panel.
+  useEffect(() => {
+    setInteraction((previous) => {
+      if (activeTool) {
+        if (previous.activeTool === activeTool && previous.mode === "DRAWING") return previous;
+        return reduceInteraction(previous, { type: "TOOL_SELECTED", tool: activeTool });
+      }
+      if (previous.mode === "DRAWING") return reduceInteraction(previous, { type: "CANCEL" });
+      return previous;
+    });
+  }, [activeTool]);
+
+  // Selection can also be changed from the panel's list.
+  useEffect(() => {
+    setInteraction((previous) => {
+      if (selectedId && previous.selectedId !== selectedId) {
+        return reduceInteraction(previous, { type: "DRAWING_SELECTED", id: selectedId });
+      }
+      if (!selectedId && previous.selectedId) {
+        return reduceInteraction(previous, { type: "CLEARED" });
+      }
+      return previous;
+    });
+  }, [selectedId]);
+
+  useEffect(() => {
+    interactionRef.current = interaction;
+    onInteractionChange?.(interaction);
+  }, [interaction, onInteractionChange]);
+
+  // ---------------------------------------------------------------- event dispatch
+  /**
+   * Reduce an event and run the side effects it implies.
+   *
+   * The side effects are deliberately *outside* the `setInteraction` updater: React may
+   * call an updater more than once (StrictMode, concurrent rendering), and a tool that
+   * emits `onCreated` twice would create two drawings from one click.
+   */
+  const dispatch = useCallback(
+    (event: InteractionEvent) => {
+      const previous = interactionRef.current;
+      const next = reduceInteraction(previous, event);
+      interactionRef.current = next;
+      setInteraction(next);
+      if (next === previous) return;
+
+      if (event.type === "ANCHOR_PLACED" && previous.mode === "DRAWING" && previous.activeTool) {
+        const anchors = [...previous.draftAnchors, event.anchor];
+        const completed = next.mode !== "DRAWING";
+        if (completed) {
+          onCreated(previous.activeTool, anchors);
+          onToolConsumed();
+        }
+      }
+      if (event.type === "CANCEL" && previous.mode === "DRAWING" && next.mode === "IDLE") {
+        onToolConsumed();
+      }
+      if (event.type === "DELETE_SELECTED" && previous.selectedId) {
+        onSelectDrawing(null);
+      }
+    },
+    [onCreated, onToolConsumed, onSelectDrawing],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({ getInteraction: () => interaction, dispatch }),
+    [interaction, dispatch],
+  );
+
+  // ----------------------------------------------------------------------- pointer
+  const localPoint = useCallback((event: React.PointerEvent | React.MouseEvent): Pt => {
+    const host = hostRef.current;
+    if (!host) return { x: 0, y: 0 };
+    const rect = host.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }, []);
+
+  const projectionNow = useCallback(() => buildProjection(), [buildProjection]);
+
+  const handlePointerDown = useCallback(
+    (event: React.PointerEvent<SVGSVGElement>) => {
+      if (event.button !== 0) return;
+      const point = localPoint(event);
+      const projection = projectionNow();
+      if (!projection) return;
+
+      // Drawing mode: every click is an anchor.
+      if (interaction.mode === "DRAWING" && activeTool) {
+        event.preventDefault();
+        event.stopPropagation();
+        dispatch({
+          type: "ANCHOR_PLACED",
+          anchor: { time: projection.toTime(point.x), price: projection.toPrice(point.y) },
+        });
+        return;
+      }
+
+      // Selected drawing: grab a handle, or the body to move it.
+      if (selectedId) {
+        const selected = drawings.find((d) => d.id === selectedId);
+        if (selected && !selected.locked) {
+          const anchorIndex = findAnchor(selected, projection, point);
+          if (anchorIndex !== null) {
+            event.preventDefault();
+            event.stopPropagation();
+            dragBaseRef.current = selected.anchors.map((a) => ({ ...a }));
+            dragOriginRef.current = point;
+            onEditStart();
+            setDrag({ kind: "anchor", index: anchorIndex });
+            dispatch({ type: "ANCHOR_GRAB", index: anchorIndex });
+            (event.target as Element).setPointerCapture?.(event.pointerId);
+            return;
+          }
+          if (overDrawing(selected, projection, point)) {
+            event.preventDefault();
+            event.stopPropagation();
+            dragBaseRef.current = selected.anchors.map((a) => ({ ...a }));
+            dragOriginRef.current = point;
+            onEditStart();
+            setDrag({ kind: "move", index: -1 });
+            dispatch({ type: "MOVE_START" });
+            (event.target as Element).setPointerCapture?.(event.pointerId);
+            return;
+          }
+        }
+      }
+
+      // Otherwise select whatever is under the pointer, or clear the selection.
+      const hit = pick(selectedId ? [] : drawings, projection, point);
+      const anyHit = hit ?? pick(drawings, projection, point);
+      if (anyHit) {
+        event.preventDefault();
+        event.stopPropagation();
+        onSelectDrawing(anyHit);
+        return;
+      }
+      if (selectedId) onSelectDrawing(null);
+    },
+    [interaction, activeTool, selectedId, drawings, localPoint, projectionNow, dispatch, onSelectDrawing, onEditStart],
+  );
+
+  const handlePointerMove = useCallback(
+    (event: React.PointerEvent<SVGSVGElement>) => {
+      const point = localPoint(event);
+      setPointer(point);
+      const projection = projectionNow();
+      if (!projection) return;
+
+      if (drag && dragBaseRef.current && dragOriginRef.current) {
+        event.preventDefault();
+        const base = dragBaseRef.current;
+        const origin = dragOriginRef.current;
+        if (drag.kind === "anchor" && selectedId) {
+          const selected = drawings.find((d) => d.id === selectedId);
+          if (selected) {
+            // Absolute: the dragged anchor follows the pointer exactly.
+            const moved = moveAnchor(selected, drag.index, projection, point);
+            const next = base.map((a, i) => (i === drag.index ? moved[drag.index] : a));
+            onAnchorsPreview(selected.id, next);
+          }
+        } else if (selectedId) {
+          const delta = { x: point.x - origin.x, y: point.y - origin.y };
+          onAnchorsPreview(selectedId, translateAnchors(base, projection, delta));
+        }
+        return;
+      }
+
+      // Hover: only matters for hit-testing feedback and pointer-events.
+      const over = drawings.some(
+        (d) => d.visible && (findAnchor(d, projection, point, selectedId === d.id) !== null || overDrawing(d, projection, point)),
+      );
+      setHovering(over);
+    },
+    [drag, selectedId, drawings, localPoint, projectionNow, onAnchorsPreview],
+  );
+
+  const handlePointerUp = useCallback(() => {
+    if (drag) {
+      dragBaseRef.current = null;
+      dragOriginRef.current = null;
+      setDrag(null);
+      dispatch({ type: "POINTER_UP" });
+      onEditEnd();
+    }
+  }, [drag, dispatch, onEditEnd]);
+
+  // An armed tool or a grabbed handle must own the pointer; otherwise the chart
+  // keeps panning and zooming exactly as before.
+  const capturing = shouldCapturePointer(interaction, hovering, hovering) || interaction.mode === "DRAWING";
+  const cursor = interaction.mode === "DRAWING" ? "crosshair" : drag ? "grabbing" : hovering ? "grab" : "default";
+
+  const bounds = useMemo(
+    () => ({ width: Math.max(0, size.width), height: Math.max(0, size.height - bottomInset) }),
+    [size.width, size.height, bottomInset],
+  );
+
+  return (
+    <div
+      ref={hostRef}
+      className="absolute inset-0 z-10"
+      style={{ pointerEvents: "none" }}
+      data-testid="drawing-layer"
+      data-mode={interaction.mode}
+    >
+      <svg
+        width={size.width}
+        height={size.height}
+        viewBox={`0 0 ${Math.max(1, size.width)} ${Math.max(1, size.height)}`}
+        style={{ pointerEvents: capturing ? "auto" : "none", cursor, display: "block" }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onPointerLeave={() => {
+          setPointer(null);
+          handlePointerUp();
+        }}
+        role="application"
+        aria-label="Chart drawings"
+      >
+        <clipPath id="drawing-clip">
+          <rect x={0} y={0} width={bounds.width} height={size.height} />
+        </clipPath>
+        <g clipPath="url(#drawing-clip)">
+          {primitives.map((primitive, index) => (
+            <Primitive key={index} primitive={primitive} />
+          ))}
+        </g>
+      </svg>
+    </div>
+  );
+});
+
+function dashArray(style: Drawing["style"]): string | undefined {
+  if (style.lineStyle === "dashed") return `${Math.max(4, style.width * 4)} ${Math.max(3, style.width * 3)}`;
+  if (style.lineStyle === "dotted") return `${Math.max(1, style.width)} ${Math.max(2, style.width * 2)}`;
+  return undefined;
+}
+
+function Primitive({ primitive }: { primitive: RenderPrimitive }) {
+  switch (primitive.kind) {
+    case "segment": {
+      const d = primitive.points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(" ");
+      return (
+        <g>
+          {primitive.halo && (
+            <path d={d} stroke="#0B0F17" strokeWidth={primitive.style.width + 3} fill="none" opacity={0.85} strokeLinecap="round" />
+          )}
+          <path
+            d={d}
+            stroke={primitive.style.color}
+            strokeWidth={primitive.style.width}
+            strokeDasharray={dashArray(primitive.style)}
+            fill="none"
+            strokeLinecap="round"
+          />
+        </g>
+      );
+    }
+    case "handle":
+      return (
+        <g>
+          <circle
+            cx={primitive.center.x}
+            cy={primitive.center.y}
+            r={primitive.selected ? HANDLE_RADIUS + 1 : HANDLE_RADIUS - 1}
+            fill="#0B0F17"
+            stroke={primitive.selected ? "#F8FAFC" : "#94A3B8"}
+            strokeWidth={2}
+          />
+          <circle cx={primitive.center.x} cy={primitive.center.y} r={1.5} fill="#F8FAFC" />
+        </g>
+      );
+    case "label": {
+      const tone = primitive.tone === "up" ? "#34D399" : primitive.tone === "down" ? "#F87171" : "#CBD5E1";
+      return (
+        <g>
+          <text x={primitive.at.x} y={primitive.at.y} fill={tone} fontSize={10} fontFamily="JetBrains Mono, monospace" textAnchor="start">
+            {primitive.text}
+          </text>
+          {(primitive.detail ?? []).map((line, i) => (
+            <text
+              key={i}
+              x={primitive.at.x}
+              y={primitive.at.y + 12 * (i + 1)}
+              fill="#8A99B0"
+              fontSize={9}
+              fontFamily="JetBrains Mono, monospace"
+              textAnchor="start"
+            >
+              {line}
+            </text>
+          ))}
+        </g>
+      );
+    }
+    case "priceTag":
+      return (
+        <g>
+          <rect
+            x={primitive.at.x - 52}
+            y={primitive.at.y - 8}
+            width={50}
+            height={16}
+            rx={2}
+            fill={primitive.style.color}
+            opacity={0.9}
+          />
+          <text x={primitive.at.x - 27} y={primitive.at.y + 3} fill="#0B0F17" fontSize={9} fontFamily="JetBrains Mono, monospace" textAnchor="middle">
+            {primitive.text}
+          </text>
+        </g>
+      );
+    default:
+      return null;
+  }
+}
+
+// --------------------------------------------------------------------- hit helpers
+// Kept local to the overlay because they operate on projected pixels plus the
+// selection rule ("the selected drawing is easier to grab"), which is a UI policy
+// rather than geometry.
+
+function findAnchor(drawing: Drawing, projection: Projection, point: Pt, generous = false): number | null {
+  const tolerance = generous ? HIT_TOLERANCE + 3 : HIT_TOLERANCE;
+  let best: { index: number; distance: number } | null = null;
+  drawing.anchors.forEach((anchor, index) => {
+    const x = projection.toX(anchor.time);
+    const y = projection.toY(anchor.price);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const distance = Math.hypot(x - point.x, y - point.y);
+    if (distance <= tolerance && (!best || distance < best.distance)) best = { index, distance };
+  });
+  return best === null ? null : (best as { index: number }).index;
+}
+
+function overDrawing(drawing: Drawing, projection: Projection, point: Pt): boolean {
+  const primitives = renderDrawing(drawing, projection, { selected: false, showHandles: false });
+  for (const primitive of primitives) {
+    if (primitive.kind !== "segment") continue;
+    const points = primitive.points;
+    for (let i = 0; i < points.length - 1; i += 1) {
+      if (distanceToSegment(point, points[i], points[i + 1]) <= HIT_TOLERANCE) return true;
+    }
+  }
+  return false;
+}
+
+function pick(drawings: readonly Drawing[], projection: Projection, point: Pt): string | null {
+  for (let i = drawings.length - 1; i >= 0; i -= 1) {
+    const drawing = drawings[i];
+    if (!drawing.visible) continue;
+    if (findAnchor(drawing, projection, point) !== null) return drawing.id;
+    if (overDrawing(drawing, projection, point)) return drawing.id;
+  }
+  return null;
+}
+
+function distanceToSegment(p: Pt, a: Pt, b: Pt): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq < 1e-12) return Math.hypot(p.x - a.x, p.y - a.y);
+  let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSq;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}

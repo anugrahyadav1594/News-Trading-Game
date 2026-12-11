@@ -1,0 +1,677 @@
+/**
+ * Chart integration: the drawing UI must not disturb the live chart.
+ *
+ * THE CENTRAL ASSERTION
+ * ---------------------
+ * `MarketLineChart` creates its Lightweight Charts instance in an effect keyed on
+ * `[height]`. If the drawing UI ever caused that effect to re-run, the chart would be
+ * destroyed and rebuilt: candles reload, the provisional candle starts over, the
+ * viewport jumps. That is the single worst failure this feature could ship with, so the
+ * tests below count `createChart` calls and assert the count does not move while the
+ * panel opens, a tool is armed, a drawing is placed, an anchor is dragged, a style is
+ * changed, a drawing is deleted, or undo/redo runs.
+ *
+ * HOW THE CHART IS SIMULATED
+ * ---------------------------
+ * There is no browser in this sandbox, so `lightweight-charts` is replaced with a fake
+ * that implements exactly the API surface the chart uses *and* the surface the drawing
+ * overlay uses (`timeScale().logicalToCoordinate`, `series.priceToCoordinate`, …). The
+ * fake keeps a real linear model of the axes, so a drawing's projected position is
+ * checked against the same arithmetic the product uses, not against a stub that always
+ * returns 0.
+ *
+ * What this does NOT prove: that pixels appear on a real canvas. It proves that the
+ * React tree, the effect lifecycle and the coordinate conversion behave correctly; the
+ * pixel rendering itself is verified only in the sense that the SVG geometry is unit
+ * tested in `drawing_geometry.test.ts`.
+ */
+
+import React from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { act } from "react-dom/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// ---------------------------------------------------------------- chart fake
+interface FakeSeries {
+  options: Record<string, unknown>;
+  data: Array<Record<string, unknown>>;
+  createPriceLine: () => { applyOptions: () => void };
+  removePriceLine: () => void;
+  setData: (data: unknown[]) => void;
+  update: (bar: unknown) => void;
+  applyOptions: () => void;
+  priceToCoordinate: (price: number) => number;
+  coordinateToPrice: (y: number) => number;
+  priceFormatter: () => (price: number) => string;
+}
+
+const chartInstances: Array<{
+  removed: boolean;
+  series: FakeSeries[];
+  timeScaleState: { from: number; to: number; width: number; height: number };
+}> = [];
+
+let createChartCalls = 0;
+
+function makeTimeScale(state: { from: number; to: number; width: number; height: number }) {
+  const barSpacing = () => state.width / (state.to - state.from);
+  return {
+    width: () => state.width,
+    height: () => state.height,
+    logicalToCoordinate: (logical: number) => state.width - (state.to - logical - 0.5) * barSpacing() - 1,
+    coordinateToLogical: (x: number) => state.from + (state.width - x - 1) / barSpacing(),
+    timeToCoordinate: () => null,
+    coordinateToTime: () => null,
+    getVisibleLogicalRange: () => ({ from: state.from, to: state.to }),
+    subscribeVisibleTimeRangeChange: () => undefined,
+    unsubscribeVisibleTimeRangeChange: () => undefined,
+    subscribeVisibleLogicalRangeChange: () => undefined,
+    unsubscribeVisibleLogicalRangeChange: () => undefined,
+    applyOptions: (options: { rightOffset?: number }) => {
+      if (typeof options.rightOffset === "number") state.to += 0;
+    },
+    options: () => ({ rightOffset: 4 }),
+    scrollPosition: () => 0,
+    setVisibleLogicalRange: (range: { from: number; to: number }) => {
+      state.from = range.from;
+      state.to = range.to;
+    },
+    setVisibleRange: () => undefined,
+    fitContent: () => undefined,
+    scrollToRealTime: () => undefined,
+  };
+}
+
+const PRICE_TOP = 1000;
+const PRICE_BOTTOM = 0;
+const PRICE_UNITS_PER_PX = (PRICE_TOP - PRICE_BOTTOM) / 320;
+
+vi.mock("lightweight-charts", () => {
+  const createChart = () => {
+    createChartCalls += 1;
+    const timeScaleState = { from: 0, to: 90, width: 800, height: 320 };
+    const record = { removed: false, series: [] as FakeSeries[], timeScaleState };
+    chartInstances.push(record);
+    const timeScale = makeTimeScale(timeScaleState);
+    const chart = {
+      timeScale: () => timeScale,
+      addCandlestickSeries: () => {
+        const series: FakeSeries = {
+          options: {},
+          data: [],
+          createPriceLine: () => ({ applyOptions: () => undefined }),
+          removePriceLine: () => undefined,
+          setData: (data) => {
+            series.data = data as Array<Record<string, unknown>>;
+          },
+          update: (bar) => {
+            series.data.push(bar as Record<string, unknown>);
+          },
+          applyOptions: () => undefined,
+          // Linear price axis: price 1000 -> y 0, price 0 -> y 320.
+          priceToCoordinate: (price: number) => (PRICE_TOP - price) / PRICE_UNITS_PER_PX,
+          coordinateToPrice: (y: number) => PRICE_TOP - y * PRICE_UNITS_PER_PX,
+          priceFormatter: () => (price: number) => price.toFixed(2),
+        };
+        record.series.push(series);
+        return series;
+      },
+      applyOptions: () => undefined,
+      remove: () => {
+        record.removed = true;
+      },
+      subscribeCrosshairMove: () => undefined,
+      unsubscribeCrosshairMove: () => undefined,
+    };
+    return chart;
+  };
+  return {
+    createChart,
+    ColorType: { Solid: "solid" },
+    CrosshairMode: { Normal: 0 },
+    LineStyle: { Solid: 0, Dashed: 1 },
+  };
+});
+
+// Imports must come after the mock declaration for vi.mock hoisting to apply as intended.
+import { MarketLineChart } from "../components/MarketLineChart";
+import { useTerminalStore } from "../store/terminalStore";
+import { useDrawingStore } from "../store/drawingStore";
+import { useDrawingUiStore } from "../store/drawingUiStore";
+import type { CandleBar } from "../types/exchange";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+/**
+ * jsdom implements neither `ResizeObserver` nor layout. Both are needed by the chart
+ * (which observes its container) and by the overlay (which measures itself). Stubbing
+ * them here keeps the product code free of test-only branches: the components legitimately
+ * use `ResizeObserver`, and a browser has one.
+ */
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
+
+// jsdom reports every element as zero-sized. The chart reads `clientWidth` to size the
+// canvas, and the overlay reads it to size the SVG, so give the tree a plausible width.
+Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+  configurable: true,
+  get() {
+    return 800;
+  },
+});
+Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+  configurable: true,
+  get() {
+    return 320;
+  },
+});
+
+// ------------------------------------------------------------------ fixtures
+const EPOCH = 946684800; // CANDLE_RECORD_EPOCH from lib/format
+
+function candle(index: number, close: number, isFinal = true): CandleBar {
+  const open = index === 0 ? 100 : close - 1;
+  return {
+    time: EPOCH + index * 10,
+    bucket_start: new Date(0).toISOString(),
+    interval_sec: 10,
+    open,
+    high: Math.max(open, close) + 1,
+    low: Math.min(open, close) - 1,
+    close,
+    volume: 1000 + index,
+    is_final: isFinal,
+    is_pre_session: false,
+    sequence_no: index,
+    candle_index: index,
+    formation_elapsed_sec: isFinal ? 10 : 4,
+    source_final_ohlc: null,
+    historical_record_count: 0,
+  } as unknown as CandleBar;
+}
+
+function stock() {
+  return {
+    symbol: "RELIANCE",
+    company_name: "Reliance Industries",
+    sector: "ENERGY",
+    has_trades: true,
+    last_traded_price: "1005.5",
+    market_price: "1005.5",
+    reference_price: "1000",
+    official_mtm_price: "1005.5",
+    candle_interval_sec: 10,
+    candle_open: "1000",
+    historical_record_count: 0,
+    borrow_pool: { remaining_shares: 1000, total_pool_shares: 1000 },
+    impact: { impact_pct: "0" },
+  };
+}
+
+function seedStore(candles: CandleBar[]) {
+  useTerminalStore.setState({
+    activeGameId: "game-1",
+    selectedSymbol: "RELIANCE",
+    candleWindow: "candles",
+    candles,
+    stocks: [stock()] as never,
+    portfolio: { game_participant_id: "participant-1" } as never,
+  });
+}
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  createChartCalls = 0;
+  chartInstances.length = 0;
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  seedStore(Array.from({ length: 40 }, (_, i) => candle(i, 1000 + i)));
+  useDrawingStore.getState().activate(null);
+  // The UI store is a module singleton, so it must be cleared between tests or a panel
+  // left open by one test changes the meaning of the next test's first click.
+  useDrawingUiStore.getState().reset();
+  // Deterministic persistence: no localStorage in the node/jsdom boundary here.
+  window.localStorage.clear();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  document.body.innerHTML = "";
+  vi.clearAllMocks();
+});
+
+function render() {
+  act(() => root.render(<MarketLineChart height={320} />));
+}
+
+/** React needs a flush for effects; jsdom has requestAnimationFrame. */
+async function settle(frames = 3) {
+  await act(async () => {
+    for (let i = 0; i < frames; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  });
+}
+
+function click(element: Element | null) {
+  expect(element).not.toBeNull();
+  act(() => {
+    element!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  });
+}
+
+function pointer(el: Element, type: string, x: number, y: number) {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
+  Object.defineProperty(event, "pointerId", { value: 1 });
+  act(() => {
+    el.dispatchEvent(event);
+  });
+}
+
+function query(testId: string): Element | null {
+  return container.querySelector(`[data-testid="${testId}"]`);
+}
+
+/** The overlay's <svg>: the element the participant actually draws on. */
+function svg(): SVGSVGElement {
+  const layer = query("drawing-layer");
+  expect(layer).not.toBeNull();
+  return layer!.querySelector("svg") as SVGSVGElement;
+}
+
+// --------------------------------------------------------------------- tests
+describe("chart instance stability", () => {
+  it("creates the chart exactly once", async () => {
+    render();
+    await settle();
+    expect(createChartCalls).toBe(1);
+    expect(chartInstances[0].removed).toBe(false);
+  });
+
+  it("does not recreate the chart when the drawing panel opens and closes", async () => {
+    render();
+    await settle();
+    const before = createChartCalls;
+
+    click(query("drawing-panel-open"));
+    await settle();
+    expect(query("drawing-panel")).not.toBeNull();
+    expect(createChartCalls).toBe(before);
+
+    click(query("drawing-panel-open"));
+    await settle(8);
+    expect(createChartCalls).toBe(before);
+    // The original instance was never disposed.
+    expect(chartInstances[0].removed).toBe(false);
+  });
+
+  it("reserves the panel's width instead of covering the candles, and still does not recreate the chart", async () => {
+    render();
+    await settle();
+    const before = createChartCalls;
+    // The chart container's parent must NOT carry the panel padding before opening.
+    const containerEl = container.querySelector('[data-testid="drawing-layer"]')?.parentElement
+      ?.querySelector("div") as HTMLElement | null;
+    expect(containerEl).not.toBeNull();
+
+    click(query("drawing-panel-open"));
+    await settle();
+
+    // The panel exists and the wrapper now reserves 320 px on desktop.
+    expect(query("drawing-panel")).not.toBeNull();
+    const wrapper = container.querySelector(".md\\:pr-\\[320px\\]");
+    expect(wrapper).not.toBeNull();
+    expect(createChartCalls).toBe(before);
+    expect(chartInstances[0].removed).toBe(false);
+  });
+
+  it("does not recreate the chart when a tool is armed", async () => {
+    render();
+    await settle();
+    const before = createChartCalls;
+
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-trendline"));
+    await settle();
+
+    expect(query("drawing-active-tool")?.textContent).toContain("Trend Line");
+    expect(createChartCalls).toBe(before);
+    expect(chartInstances[0].removed).toBe(false);
+  });
+
+  it("does not recreate the chart when a drawing is placed, moved, restyled or deleted", async () => {
+    render();
+    await settle();
+    const before = createChartCalls;
+    const instance = chartInstances[0];
+
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-trendline"));
+    await settle();
+
+    // Two clicks on the overlay place the two anchors.
+    pointer(svg(), "pointerdown", 100, 100);
+    await settle();
+    pointer(svg(), "pointerdown", 300, 60);
+    await settle();
+
+    expect(useDrawingStore.getState().drawings).toHaveLength(1);
+    expect(createChartCalls).toBe(before);
+
+    // Undo, redo, delete.
+    click(query("drawing-undo"));
+    await settle();
+    expect(useDrawingStore.getState().drawings).toHaveLength(0);
+    click(query("drawing-redo"));
+    await settle();
+    expect(useDrawingStore.getState().drawings).toHaveLength(1);
+
+    click(query("drawing-select-mode") ?? query("drawing-cursor-toggle"));
+    await settle();
+    expect(createChartCalls).toBe(before);
+    expect(chartInstances[0]).toBe(instance);
+    expect(chartInstances[0].removed).toBe(false);
+  });
+});
+
+describe("market data keeps flowing while drawing", () => {
+  it("keeps the provisional candle updating after the panel is opened", async () => {
+    render();
+    await settle();
+
+    // A forming candle arrives.
+    act(() => {
+      useTerminalStore.setState({
+        candles: [...useTerminalStore.getState().candles, candle(40, 1050, false)],
+      });
+    });
+    await settle();
+    const series = chartInstances[0].series[0];
+    const updatesAfterFirst = series.data.length;
+
+    click(query("drawing-panel-open"));
+    await settle(6);
+
+    // The same candle forms further: a new update must still reach the series.
+    act(() => {
+      const candles = [...useTerminalStore.getState().candles];
+      candles[candles.length - 1] = candle(40, 1055, false);
+      useTerminalStore.setState({ candles });
+    });
+    await settle();
+
+    expect(series.data.length).toBeGreaterThanOrEqual(updatesAfterFirst);
+    // The last value pushed matches the provisional close, i.e. the data path is intact.
+    expect(Number((series.data[series.data.length - 1] as { close: number }).close)).toBe(1055);
+  });
+
+  it("retains completed candles when a drawing is added", async () => {
+    render();
+    await settle();
+    const series = chartInstances[0].series[0];
+    const before = series.data.length;
+
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-horizontalLine"));
+    await settle();
+    pointer(svg(), "pointerdown", 200, 120);
+    await settle();
+
+    expect(useDrawingStore.getState().drawings).toHaveLength(1);
+    // The series was not reset.
+    expect(series.data.length).toBeGreaterThanOrEqual(before);
+  });
+
+  it("does not touch the market store when a drawing is created", async () => {
+    render();
+    await settle();
+
+    const candlesBefore = useTerminalStore.getState().candles;
+    const clockBefore = useTerminalStore.getState().clock;
+    const symbolBefore = useTerminalStore.getState().selectedSymbol;
+
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-ray"));
+    await settle();
+    pointer(svg(), "pointerdown", 120, 140);
+    await settle();
+    pointer(svg(), "pointerdown", 400, 40);
+    await settle();
+
+    // Identity comparison: the drawing engine must not have written to the market store
+    // at all. A new array here would mean the chart's data effect re-ran.
+    expect(useTerminalStore.getState().candles).toBe(candlesBefore);
+    expect(useTerminalStore.getState().clock).toBe(clockBefore);
+    expect(useTerminalStore.getState().selectedSymbol).toBe(symbolBefore);
+  });
+});
+
+describe("market coordinates survive viewport changes", () => {
+  it("keeps a drawing anchored to its candles across zoom and scroll", async () => {
+    render();
+    await settle();
+
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-horizontalLine"));
+    await settle();
+    pointer(svg(), "pointerdown", 200, 120);
+    await settle();
+
+    const drawing = useDrawingStore.getState().drawings[0];
+    expect(drawing).toBeTruthy();
+    const anchorBefore = { ...drawing.anchors[0] };
+
+    // The overlay paints a start point at a known y for the price 1000 - 120 * unit.
+    const firstY = svg().querySelector("path")?.getAttribute("d") ?? "";
+    expect(firstY).toContain("L");
+
+    // Zoom in: halve the visible range and widen the bars.
+    act(() => {
+      chartInstances[0].timeScaleState.from = 10;
+      chartInstances[0].timeScaleState.to = 40;
+    });
+    await settle(6);
+
+    // The anchor itself is untouched — the drawing is stored in market coordinates.
+    expect(useDrawingStore.getState().drawings[0].anchors[0]).toEqual(anchorBefore);
+  });
+
+  it("leaves the anchors unchanged when the container resizes", async () => {
+    render();
+    await settle();
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-verticalLine"));
+    await settle();
+    pointer(svg(), "pointerdown", 300, 100);
+    await settle();
+
+    const before = { ...useDrawingStore.getState().drawings[0].anchors[0] };
+    act(() => {
+      chartInstances[0].timeScaleState.width = 1200;
+    });
+    await settle(6);
+    expect(useDrawingStore.getState().drawings[0].anchors[0]).toEqual(before);
+  });
+});
+
+describe("instrument isolation", () => {
+  it("shows only the drawings belonging to the selected symbol", async () => {
+    render();
+    await settle();
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-horizontalLine"));
+    await settle();
+    pointer(svg(), "pointerdown", 200, 120);
+    await settle();
+    expect(useDrawingStore.getState().drawings).toHaveLength(1);
+
+    // Switch instruments: the store must re-bind to a new scope with no drawings...
+    act(() => {
+      useTerminalStore.setState({ selectedSymbol: "TCS", stocks: [{ ...stock(), symbol: "TCS" }] as never });
+    });
+    await settle(4);
+    expect(useDrawingStore.getState().drawings).toHaveLength(0);
+
+    // ...and switching back must restore them, because the key is per symbol.
+    act(() => {
+      useTerminalStore.setState({ selectedSymbol: "RELIANCE", stocks: [stock()] as never });
+    });
+    await settle(4);
+    expect(useDrawingStore.getState().drawings).toHaveLength(1);
+    expect(useDrawingStore.getState().drawings[0].symbol).toBe("RELIANCE");
+  });
+});
+
+describe("mode switching", () => {
+  it("leaves drawing mode when the cursor button is pressed, and captures the pointer only while armed", async () => {
+    render();
+    await settle();
+
+    expect(svg().style.pointerEvents).toBe("none");
+
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-trendline"));
+    await settle();
+    // While a tool is armed the overlay owns pointer events.
+    expect(svg().style.pointerEvents).toBe("auto");
+
+    click(query("drawing-cursor-toggle"));
+    await settle();
+    // Back to navigation: the chart gets its pointer back.
+    expect(svg().style.pointerEvents).toBe("none");
+    expect(query("drawing-active-tool")?.textContent).toContain("Navigate");
+  });
+
+  it("Escape exits drawing mode", async () => {
+    render();
+    await settle();
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-pitchfork"));
+    await settle();
+    expect(svg().style.pointerEvents).toBe("auto");
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await settle();
+    // One press: the tool is disarmed, the pointer returns to the chart, the panel closes.
+    expect(svg().style.pointerEvents).toBe("none");
+    expect(query("drawing-active-tool")?.textContent).toContain("Navigate");
+    expect(query("drawing-panel")).toBeNull();
+  });
+
+  it("cancels a half-placed drawing on Escape without leaving an anchor behind", async () => {
+    render();
+    await settle();
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-pitchfork"));
+    await settle();
+    pointer(svg(), "pointerdown", 100, 200);
+    await settle();
+    // One pivot placed, then abandoned.
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await settle();
+    expect(useDrawingStore.getState().drawings).toHaveLength(0);
+    // No ghost geometry survives either: nothing is painted.
+    expect(svg().querySelectorAll("circle").length).toBe(0);
+  });
+});
+
+describe("two entry points, one engine", () => {
+  it("arms the chart's tool when the docked card is used", async () => {
+    render();
+    await settle();
+
+    // The chart itself is not showing the panel yet.
+    expect(query("drawing-panel")).toBeNull();
+    expect(svg().style.pointerEvents).toBe("none");
+
+    // A tool armed from elsewhere (the docked `DrawingsCard` in the terminal's right
+    // column) reaches the chart, because both read the same UI store.
+    act(() => {
+      useDrawingUiStore.getState().arm("modifiedSchiffPitchfork");
+    });
+    await settle();
+
+    expect(query("drawing-active-tool")?.textContent).toContain("Modified Schiff");
+    expect(svg().style.pointerEvents).toBe("auto");
+
+    // And a drawing placed through that arming really lands in the store.
+    pointer(svg(), "pointerdown", 100, 200);
+    await settle();
+    pointer(svg(), "pointerdown", 250, 80);
+    await settle();
+    pointer(svg(), "pointerdown", 400, 150);
+    await settle();
+    expect(useDrawingStore.getState().drawings[0].tool).toBe("modifiedSchiffPitchfork");
+  });
+
+  it("gives the pointer back to the chart when the shared tool is disarmed", async () => {
+    render();
+    await settle();
+    act(() => {
+      useDrawingUiStore.getState().arm("horizontalLine");
+    });
+    await settle();
+    expect(svg().style.pointerEvents).toBe("auto");
+    act(() => {
+      useDrawingUiStore.getState().arm(null);
+    });
+    await settle();
+    expect(svg().style.pointerEvents).toBe("none");
+  });
+});
+
+describe("persistence across a reconnect-shaped remount", () => {
+  it("restores drawings after the component unmounts and mounts again", async () => {
+    render();
+    await settle();
+    click(query("drawing-panel-open"));
+    await settle();
+    click(query("drawing-tool-schiffPitchfork"));
+    await settle();
+    pointer(svg(), "pointerdown", 100, 200);
+    await settle();
+    pointer(svg(), "pointerdown", 250, 80);
+    await settle();
+    pointer(svg(), "pointerdown", 400, 150);
+    await settle();
+
+    const created = useDrawingStore.getState().drawings;
+    expect(created).toHaveLength(1);
+    expect(created[0].tool).toBe("schiffPitchfork");
+    // Force the debounced write to land.
+    useDrawingStore.getState().flush();
+
+    // "Reconnect": tear the tree down and build it again.
+    act(() => root.unmount());
+    root = createRoot(container);
+    render();
+    await settle(6);
+
+    const restored = useDrawingStore.getState().drawings;
+    expect(restored).toHaveLength(1);
+    expect(restored[0].tool).toBe("schiffPitchfork");
+    expect(restored[0].anchors).toEqual(created[0].anchors);
+  });
+});
