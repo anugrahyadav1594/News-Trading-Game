@@ -15,11 +15,6 @@ from app.modules.accounting.reconcile import verify_game_accounting_invariants
 from app.modules.auth.service import ensure_admin_user
 from app.modules.matching.schemas import PlaceOrderRequest
 from app.modules.matching.service import place_order
-from app.modules.news.schemas import GenerateNewsBatchRequest, ReleaseNewsRequest
-from app.modules.news.service import (
-    generate_news_library_for_game,
-    release_or_schedule_news_event,
-)
 from app.modules.settlement.service import (
     enter_short_settlement_phase,
     finalize_settlement_and_complete_game,
@@ -179,23 +174,13 @@ async def test_tournament_scale_cohorts_trading_settlement_and_invariants(test_a
             gp_ids = await _fast_bulk_seed_players(session, game, cohort_size, tag)
             assert len(gp_ids) == cohort_size
 
-            events = await generate_news_library_for_game(
-                session,
-                game_id=game.id,
-                req=GenerateNewsBatchRequest(count=10, include_chains=True, seed=cohort_size, auto_approve=True),
-                admin_user=admin,
-            )
+            # There is no news engine to publish a headline from: the session is
+            # quoted entirely from its mapped CSV tape. Mapping the datasets and
+            # starting trading is the whole session setup.
             from tests.conftest import map_datasets_for_game
 
             await map_datasets_for_game(session, game)
             await start_main_trading(session, game.id, admin_user=admin)
-            await release_or_schedule_news_event(
-                session,
-                game_id=game.id,
-                event_id=events[0].id,
-                req=ReleaseNewsRequest(mode="IMMEDIATE"),
-                admin_user=admin,
-            )
 
             # Simulate active trading across all 5 stocks including short-sellers and buyers
             rng = random.Random(cohort_size)

@@ -14,7 +14,6 @@ from app.models.enums import (
     GameStatus,
     LeaderboardSnapshotType,
     MarginStatus,
-    NewsApprovalStatus,
     OrderIntent,
     OrderSide,
     OrderStatus,
@@ -27,8 +26,6 @@ from app.models.market import (
     MarketPriceHistory,
     MarketReferencePrice,
 )
-from app.models.news import NewsCategoryRecord, NewsEvent
-from app.models.scenario import ScenarioNewsSchedule
 from app.models.order import Order, OrderExecution
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.shorting import BorrowingPoolInventory, ShortPosition
@@ -41,8 +38,6 @@ from app.modules.accounting.service import (
 )
 from app.modules.audit.service import record_audit_event
 from app.modules.matching.service import cancel_order
-from app.modules.news.schemas import ReleaseNewsRequest
-from app.modules.news.service import ensure_builtin_news_categories, release_or_schedule_news_event
 from app.modules.pricing.service import recompute_stock_market_metrics
 from app.modules.scenarios.engine import initialize_game_scenario
 from app.modules.tournament.service import compute_clock_state, ensure_pre_session_history, join_and_initialize_participant
@@ -896,14 +891,16 @@ async def tick_authoritative_game_clock(
     game_id: uuid.UUID,
     *,
     game_row: Game | None = None,
-    scenario_pending: bool = True,
-    legacy_pending: bool = True,
 ) -> list[dict]:
     """
     Server clock tick:
       - Automatically transitions MAIN_TRADING -> SHORT_SETTLEMENT at 45:00.
       - Automatically transitions SHORT_SETTLEMENT -> COMPLETED (auto-liquidation) at 50:00.
-      - Automatically releases any SCHEDULED news events whose scheduled_game_sec <= trading_elapsed_sec.
+      - Automatically settles any position whose phase deadline has passed.
+
+    It no longer releases news. Headlines are not part of this product: there is no
+    news engine, no scheduled event and no price impact, so the clock has nothing to
+    publish here. The phase transitions above are the whole contract.
     """
     events_triggered: list[dict] = []
     game = game_row or (
@@ -934,99 +931,6 @@ async def tick_authoritative_game_clock(
                 }
             )
             return events_triggered
-
-        # Release scenario-authored events on the same authoritative clock as the
-        # precomputed trajectory. Runtime headlines never create price shocks.
-        if not game.news_halted and game.scenario_id is not None and scenario_pending:
-            elapsed_sec = clock.trading_elapsed_ms // 1000
-            schedules = (await session.execute(
-                select(ScenarioNewsSchedule).where(
-                    ScenarioNewsSchedule.game_id == game_id,
-                    ScenarioNewsSchedule.released_at.is_(None),
-                    ScenarioNewsSchedule.scheduled_game_sec <= elapsed_sec,
-                ).order_by(asc(ScenarioNewsSchedule.scheduled_game_sec)).with_for_update()
-            )).scalars().all()
-            if schedules:
-                # Three statements per tick just to learn nothing is due; the
-                # categories are only needed when an event actually releases.
-                await ensure_builtin_news_categories(session)
-            category_aliases = {
-                "CONTRACTS": "CONTRACTS_TENDERS", "RBI_POLICY": "RBI_MONETARY_POLICY",
-                "MACROECONOMIC": "GOVT_POLICIES", "MARKET_SENTIMENT": "GOVT_POLICIES",
-                "REGULATORY": "REGULATORY_INVESTIGATIONS", "TRADE_POLICY": "IMPORT_EXPORT_TARIFFS",
-                "GOVERNMENT_POLICY": "GOVT_POLICIES", "CORPORATE_DEVELOPMENT": "GOVT_POLICIES",
-                "SECTOR_DEVELOPMENT": "INTERNATIONAL_TRADE", "FOLLOW_UP": "FINANCIAL_RESULTS",
-            }
-            for schedule in schedules:
-                item = schedule.event_snapshot or {}
-                symbol = item.get("symbol")
-                stock = (await session.execute(select(Stock).where(
-                    Stock.game_id == game_id, Stock.symbol == symbol
-                ))).scalar_one_or_none() if symbol else None
-                category = category_aliases.get(item.get("category", ""), "GOVT_POLICIES")
-                event = NewsEvent(
-                    game_id=game_id, event_code=f"SCN-{schedule.event_key}"[:48],
-                    category=category, news_type="BREAKING" if "BREAKING" in item.get("headline", "") else "OFFICIAL",
-                    headline=item.get("headline", "SIMULATED TOURNAMENT MARKET UPDATE"),
-                    body=item.get("body", "Fictional scenario event."),
-                    primary_stock_id=stock.id if stock else None,
-                    primary_symbol=symbol, secondary_symbols=[],
-                    affected_sectors=[item["sector"]] if item.get("sector") else [],
-                    factor_shocks={}, direct_weights={}, indirect_weights={},
-                    direction=item.get("sentiment", "MIXED"),
-                    severity=Decimal(str(item.get("severity", 0.5))), credibility=Decimal("0.95"),
-                    surprise_factor=Decimal("1.0"), impact_magnitude=Decimal(str(item.get("severity", 0.5))),
-                    expected_duration_sec=600, approval_status=NewsApprovalStatus.SCHEDULED.value,
-                    scheduled_game_sec=schedule.scheduled_game_sec,
-                    simulation_label="MTT SIMULATED SCENARIO EVENT — FICTIONAL TOURNAMENT NEWS",
-                )
-                session.add(event)
-                await session.flush()
-                released, release = await release_or_schedule_news_event(
-                    session, game_id=game_id, event_id=event.id,
-                    req=ReleaseNewsRequest(mode="IMMEDIATE"), admin_user=None,
-                )
-                schedule.news_event_id = released.id
-                schedule.released_at = now
-                if release is not None:
-                    events_triggered.append({
-                        "event": "NEWS_RELEASED", "event_id": str(released.id),
-                        "headline": released.headline,
-                        "post_ref_prices": release.post_release_ref_prices,
-                    })
-
-        # Release any legacy administrator-scheduled headlines due by current game time.
-        if not game.news_halted and legacy_pending:
-            elapsed_sec = clock.trading_elapsed_ms // 1000
-            due_events = (
-                await session.execute(
-                    select(NewsEvent)
-                    .where(
-                        NewsEvent.game_id == game_id,
-                        NewsEvent.approval_status == NewsApprovalStatus.SCHEDULED.value,
-                        NewsEvent.scheduled_game_sec.is_not(None),
-                        NewsEvent.scheduled_game_sec <= elapsed_sec,
-                    )
-                    .order_by(asc(NewsEvent.scheduled_game_sec), asc(NewsEvent.created_at))
-                )
-            ).scalars().all()
-            for ev in due_events:
-                rel_ev, rel_rec = await release_or_schedule_news_event(
-                    session,
-                    game_id=game_id,
-                    event_id=ev.id,
-                    req=ReleaseNewsRequest(mode="IMMEDIATE"),
-                    admin_user=None,
-                )
-                if rel_rec is not None:
-                    events_triggered.append(
-                        {
-                            "event": "NEWS_RELEASED",
-                            "event_id": str(rel_ev.id),
-                            "headline": rel_ev.headline,
-                            "post_ref_prices": rel_rec.post_release_ref_prices,
-                        }
-                    )
 
     elif game.status == GameStatus.SHORT_SETTLEMENT.value:
         if clock.settlement_remaining_ms <= 0:

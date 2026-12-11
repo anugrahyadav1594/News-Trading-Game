@@ -14,14 +14,12 @@ from app.db.session import atomic_tx, get_db_session
 from app.models.enums import (
     GameStatus,
     LeaderboardSnapshotType,
-    NewsApprovalStatus,
     OrderStatus,
     UserRole,
 )
 from app.models.game import Game, GameParticipant, InitialAllocation
 from app.models.leaderboard import LeaderboardSnapshot
 from app.models.market import MarketPriceHistory, MarketReferencePrice
-from app.models.news import EventImpactMapping, NewsEvent, NewsRelease
 from app.models.order import Order, Trade
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.shorting import BorrowingPoolInventory, ShortPosition
@@ -29,6 +27,7 @@ from app.models.stock import CompanyProfile, Stock
 from app.models.user import User
 from app.modules.accounting.service import compute_participant_valuation
 from app.modules.matching.service import get_order_book_depth, serialize_order
+from app.modules.market_data.ohlc import CANDLE_INTERVAL_SEC, CANDLE_UPDATE_SEC
 from app.modules.market_data.playback import (
     get_market_candle_series,
     market_elapsed_seconds,
@@ -403,37 +402,6 @@ async def api_stock_detail(
         for t in recent_trades_rows
     ]
 
-    # Released news affecting this company
-    news_rows = (
-        await session.execute(
-            select(NewsEvent, EventImpactMapping)
-            .join(EventImpactMapping, EventImpactMapping.news_event_id == NewsEvent.id)
-            .where(
-                NewsEvent.game_id == game_id,
-                NewsEvent.approval_status == NewsApprovalStatus.RELEASED.value,
-                EventImpactMapping.stock_id == st.id,
-            )
-            .order_by(desc(NewsEvent.released_at))
-            .limit(30)
-        )
-    ).all()
-    company_news = [
-        {
-            "id": str(ev.id),
-            "event_code": ev.event_code,
-            "category": ev.category,
-            "news_type": ev.news_type,
-            "headline": ev.headline,
-            "body": ev.body,
-            "direction": ev.direction,
-            "released_at": ev.released_at.isoformat() if ev.released_at else None,
-            "simulation_label": ev.simulation_label,
-            "stock_estimated_pct_delta": str(to_dec(mp.estimated_pct_delta)),
-        }
-        for ev, mp in news_rows
-        if abs(mp.raw_log_impulse) > Decimal("0.0001") or ev.primary_symbol == sym
-    ]
-
     player_position = None
     if user.role == UserRole.PLAYER.value:
         gp = (
@@ -495,7 +463,6 @@ async def api_stock_detail(
         },
         "order_book": book,
         "recent_trades": recent_trades,
-        "company_news": company_news,
         "player_position": player_position,
     }
 
@@ -574,53 +541,6 @@ async def api_stock_candles(
         }
         for c in reversed(candles)
     ]
-
-
-@router.get("/{game_id}/news")
-async def api_released_news(
-    game_id: uuid.UUID,
-    user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
-) -> list[dict[str, Any]]:
-    rows = (
-        await session.execute(
-            select(NewsEvent, NewsRelease)
-            .join(NewsRelease, NewsRelease.news_event_id == NewsEvent.id)
-            .where(
-                NewsEvent.game_id == game_id,
-                NewsEvent.approval_status == NewsApprovalStatus.RELEASED.value,
-            )
-            .order_by(desc(NewsRelease.released_at))
-            .limit(100)
-        )
-    ).all()
-
-    out = []
-    for ev, rel in rows:
-        out.append(
-            {
-                "id": str(ev.id),
-                "event_code": ev.event_code,
-                "chain_id": str(ev.chain_id) if ev.chain_id else None,
-                "chain_name": ev.chain_name,
-                "chain_stage": ev.chain_stage,
-                "chain_total_stages": ev.chain_total_stages,
-                "category": ev.category,
-                "news_type": ev.news_type,
-                "headline": ev.headline,
-                "body": ev.body,
-                "primary_symbol": ev.primary_symbol,
-                "secondary_symbols": ev.secondary_symbols,
-                "affected_sectors": ev.affected_sectors,
-                "direction": ev.direction,
-                "severity": str(ev.severity),
-                "credibility": str(ev.credibility),
-                "game_elapsed_sec": rel.game_elapsed_sec,
-                "released_at": rel.released_at.isoformat(),
-                "simulation_label": ev.simulation_label,
-            }
-        )
-    return out
 
 
 @router.get("/{game_id}/leaderboard")
@@ -733,7 +653,6 @@ async def api_full_resync_state(
     market_candles = {stock.symbol: await get_market_candle_series(
         session, game=game, stock=stock, now=now, limit=2000
     ) for stock in stock_rows}
-    news = await api_released_news(game_id, user, session)
     seq = await redis_bus.current_game_seq(game_id)
 
     gp = (
@@ -774,11 +693,14 @@ async def api_full_resync_state(
         "game": _serialize_game_summary(game, cnt, gp is not None and gp.allocation_initialized),
         "server_time": now.isoformat(),
         "market_elapsed_sec": market_elapsed_seconds(game, now),
-        "candle_interval_sec": 10,
-        "candle_update_sec": 2,
+        # Read from the one module that owns the cadence instead of hardcoding it
+        # here -- this literal said 2, which is the cadence the candle rework
+        # replaced. The frontend uses it to throttle its own render, so a stale
+        # value is a visible defect, not a cosmetic one.
+        "candle_interval_sec": CANDLE_INTERVAL_SEC,
+        "candle_update_sec": CANDLE_UPDATE_SEC,
         "market_candles": market_candles,
         "stocks": stocks,
         "portfolio": portfolio_snapshot,
-        "news": news[:40],
         "open_orders": open_orders_out,
     }

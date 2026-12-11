@@ -47,7 +47,6 @@ from app.models.market import (
     MarketPriceHistory,
     MarketReferencePrice,
 )
-from app.models.news import NewsEvent
 from app.models.stock import CompanyProfile, Stock
 from app.modules.market_data.impact import (
     DEFAULT_IMPACT_ALPHA,
@@ -1293,34 +1292,6 @@ async def candle_open_price(
     return ohlc.open
 
 
-async def news_markers_for(
-    session: AsyncSession, game: Game, stock: Stock
-) -> list[dict[str, Any]]:
-    """Scheduled news mapped onto chart record coordinates (display only)."""
-    rows = (
-        await session.execute(
-            select(NewsEvent).where(NewsEvent.game_id == game.id, NewsEvent.is_released.is_(True))
-            .order_by(NewsEvent.scheduled_for)
-            .limit(50)
-        )
-    ).scalars().all()
-    markers: list[dict[str, Any]] = []
-    for item in rows:
-        if game.trading_started_at is None:
-            continue
-        offset = max(0, int((item.scheduled_for - game.trading_started_at).total_seconds()))
-        markers.append(
-            {
-                "event_id": str(item.id),
-                "time": chart_time(offset // CANDLE_INTERVAL_SEC + 1),
-                "headline": item.headline,
-                "news_type": item.severity_band or "NEWS",
-                "symbol": stock.symbol,
-            }
-        )
-    return markers
-
-
 __all__ = [
     "CANDLE_INTERVAL_SEC",
     "CANDLE_UPDATE_SEC",
@@ -1338,7 +1309,6 @@ __all__ = [
     "load_context",
     "market_elapsed_seconds",
     "market_snapshot_for",
-    "news_markers_for",
     "playback_stock",
     "source_for_candle",
 ]

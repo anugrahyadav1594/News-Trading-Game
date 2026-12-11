@@ -1,3 +1,22 @@
+"""Retained audit tables for the removed news engine.
+
+These four tables (news categories, events, impact mappings, releases) describe
+headlines that were generated and released by a module that no longer exists.
+The module that decided what a headline *did* -- ``app/modules/news`` -- has been
+deleted, along with its admin and player endpoints, its scheduling, its price
+impact and its frontend. Nothing in the running product reads these rows.
+
+They are kept, not dropped, because they are audit history: they record what each
+session showed its participants. Dropping them would destroy that record, and
+``migrations`` are append-only here. If they are ever removed, it must be a
+deliberate, separate data-retention decision -- not a side effect of a feature
+deletion.
+
+Do not import these models from application code. ``app/models/__init__.py`` no
+longer exports them, precisely so that reintroducing a dependency requires a
+deliberate import of this module by name.
+"""
+
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal

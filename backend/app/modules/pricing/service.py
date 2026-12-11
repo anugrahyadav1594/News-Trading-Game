@@ -11,7 +11,6 @@ from app.core.decimal_utils import HUNDRED, ONE, ZERO, round_to_tick, to_dec
 from app.models.enums import OrderSide, OrderStatus
 from app.models.game import Game
 from app.models.market import MarketPriceHistory, MarketReferencePrice
-from app.models.news import EventImpactMapping, NewsEvent
 from app.models.scenario import MarketScenario
 from app.modules.scenarios.engine import replay_reference_at, scenario_elapsed_seconds
 from app.models.order import Order, Trade
@@ -62,72 +61,6 @@ def compute_current_ref_price(
     raw_px = Decimal(str(float(opening_price) * math.exp(clamped_log)))
     ref_px = round_to_tick(raw_px, tick_size)
     return ref_px, active_list, Decimal(str(round(rolling_abs_recent, 6)))
-
-
-def calculate_event_stock_impacts(
-    *,
-    game: Game,
-    stocks_with_profiles: list[tuple[Stock, CompanyProfile]],
-    event: NewsEvent,
-) -> list[dict]:
-    """
-    Deterministically compute direct, indirect, and sector/macro factor exposure
-    and raw log-return impulses for all 5 stocks (Section 6.2 & Section 8).
-    """
-    gamma_max = float(game.max_single_event_log_move)
-    severity = float(event.severity)
-    credibility = float(event.credibility)
-    surprise = float(event.surprise_factor)
-
-    direct_map = {k: float(v) for k, v in (event.direct_weights or {}).items()}
-    indirect_map = {k: float(v) for k, v in (event.indirect_weights or {}).items()}
-    factor_shocks = {k: float(v) for k, v in (event.factor_shocks or {}).items()}
-
-    results: list[dict] = []
-    for stock, profile in stocks_with_profiles:
-        d_w = direct_map.get(stock.symbol, 0.0)
-        u_w = indirect_map.get(stock.symbol, 0.0)
-        exposures = profile.factor_exposures or {}
-
-        macro_dot = 0.0
-        for factor_key, shock_val in factor_shocks.items():
-            beta = float(exposures.get(factor_key, 0.0))
-            macro_dot += beta * shock_val
-        macro_dot = max(-1.25, min(1.25, macro_dot))
-
-        combined = (1.0 * d_w) + (0.55 * u_w) + (0.65 * macro_dot)
-        combined = max(-1.5, min(1.5, combined))
-
-        raw_log = gamma_max * combined * severity * credibility * surprise
-        est_pct = (math.exp(raw_log) - 1.0) * 100.0
-
-        results.append(
-            {
-                "stock_id": stock.id,
-                "symbol": stock.symbol,
-                "direct_exposure": Decimal(str(round(d_w, 4))),
-                "indirect_exposure": Decimal(str(round(u_w, 4))),
-                "macro_sensitivity": Decimal(str(round(macro_dot, 4))),
-                "combined_exposure": Decimal(str(round(combined, 4))),
-                "raw_log_impulse": Decimal(str(round(raw_log, 6))),
-                "estimated_pct_delta": Decimal(str(round(est_pct, 4))),
-            }
-        )
-    return results
-
-
-async def apply_stochastic_market_tick(*args, **kwargs) -> bool:  # pragma: no cover
-    """REMOVED: the synthetic random-walk market tick.
-
-    Kept only as a tombstone so any stale caller fails loudly instead of silently
-    reintroducing random prices. The historical replay is now the single source of
-    the reference price, and only executed participant flow moves the live price.
-    """
-    raise RuntimeError(
-        "apply_stochastic_market_tick has been removed: the historical replay is the "
-        "authoritative price source and participant fills drive the live price overlay "
-        "(see app/modules/market_data/impact.py)."
-    )
 
 
 async def sync_price_history(
@@ -197,42 +130,31 @@ async def sync_price_history(
     await session.flush()
 
 
-async def apply_released_news_to_market(
-    session: AsyncSession,
-    *,
-    game: Game,
-    event: NewsEvent,
-    now: datetime,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """REMOVED: news no longer moves prices.
+def calculate_event_stock_impacts(*_args, **_kwargs):
+    """REMOVED: there is no news engine, so there is no event to model.
 
-    A headline is context for the participant, never a price shock, a decay or a
-    reversal. The historical replay owns the reference price and participant fills
-    own the live overlay, so this returns the *current* prices unchanged and keeps
-    the release record (headline, timestamp, mappings) purely for the audit trail.
+    Kept as a tombstone so a stale caller fails loudly instead of quietly
+    reintroducing headline-driven exposure, factor shocks or price impulses.
     """
-    stocks = (
-        await session.execute(
-            select(Stock).where(Stock.game_id == game.id).order_by(Stock.symbol)
-        )
-    ).scalars().all()
-    # Read the CURRENT reference price through the same row objects the rest of the
-    # request uses. Selecting only the column bypassed the identity map, so a
-    # reference the worker had just rewritten from the tape could be reported at its
-    # pre-rewrite value -- which made it look, in the audit trail, as though the
-    # headline had moved the price.
-    prices: dict[str, str] = {}
-    for st in stocks:
-        ref = (
-            await session.execute(
-                select(MarketReferencePrice).where(
-                    MarketReferencePrice.game_id == game.id,
-                    MarketReferencePrice.stock_id == st.id,
-                )
-            )
-        ).scalar_one()
-        prices[st.symbol] = str(to_dec(ref.fundamental_ref_price))
-    return dict(prices), dict(prices)
+    raise RuntimeError(
+        "calculate_event_stock_impacts has been removed: this product is driven by "
+        "administrator-uploaded CSV market data, not by simulated news events."
+    )
+
+
+async def apply_released_news_to_market(*_args, **_kwargs):
+    """REMOVED: news no longer moves prices, and no longer exists to move them.
+
+    A headline used to be a price shock with a permanent component and a decaying
+    impulse. This product has no news engine at all: the historical replay owns the
+    reference price and participant fills own the live overlay. The function is
+    kept only as a tombstone so a stale caller fails loudly.
+    """
+    raise RuntimeError(
+        "apply_released_news_to_market has been removed: prices come from the "
+        "replayed CSV tape and executed participant flow, never from a headline."
+    )
+
 
 
 async def load_trade_aggregates(

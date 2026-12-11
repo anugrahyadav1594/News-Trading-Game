@@ -91,36 +91,40 @@ def test_playback_does_not_read_market_trajectory_points():
     assert "MarketTrajectoryPoint" not in source
 
 
-def test_news_release_returns_prices_unchanged():
-    """``apply_released_news_to_market`` must be a no-op for prices.
+def test_the_news_price_impact_path_is_a_loud_tombstone():
+    """News must not be able to move a price, and must not exist to try.
 
-    The real contract is not "this function contains no assignment" -- it needs
-    local variables to build its return value. It is "this function never writes a
-    price back to a persisted row": no attribute of a reference-price/stock object is
-    assigned, and no UPDATE is issued. That is what the AST check below asserts.
+    The function used to rewrite reference prices from a headline. It is now a
+    tombstone that raises: a stale caller fails loudly instead of quietly
+    reintroducing headline-driven impulses, decay or reversal on the tape.
     """
-    tree = ast.parse(inspect.getsource(pricing_module.apply_released_news_to_market))
-
-    price_row_writes = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.Assign, ast.AugAssign))
-        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-        # ``something.price_field = ...`` -- an attribute write is the mutation to
-        # catch; plain locals like ``prices[symbol] = ...`` are just bookkeeping.
-        if isinstance(target, ast.Attribute)
-    ]
-    assert not price_row_writes, "news must not write a price back to a row"
-
-    # No UPDATE of any price column, and no recompute that would republish one.
     source = inspect.getsource(pricing_module.apply_released_news_to_market)
-    assert ".update(" not in source, "news must not issue an UPDATE"
-    assert "recompute_stock_market_metrics" not in source, (
-        "news must not republish a quote"
-    )
-    # It only ever READS the reference price.
-    assert "fundamental_ref_price" in source
     assert "REMOVED" in (pricing_module.apply_released_news_to_market.__doc__ or "")
+    assert "raise RuntimeError" in source
+    # It must not read a price at all, let alone write one.
+    assert "fundamental_ref_price" not in source
+    assert "recompute_stock_market_metrics" not in source
+
+
+def test_the_news_engine_is_gone_from_the_package():
+    """The news execution engine is gone; its audit tables are deliberately kept.
+
+    ``app/modules/news`` (catalogue, generators, release service) is deleted: it is
+    the part that decided what a headline did. ``app/models/news.py`` is NOT
+    deleted, because the historical release records are audit history and dropping
+    them would destroy it -- they are simply no longer read by the price path and
+    no longer reachable over HTTP.
+    """
+    import importlib
+
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("app.modules.news")
+
+    # The models remain importable (audit history), but nothing in the product
+    # resolves them any more.
+    import app.models  # noqa: F401  -- package import must still succeed
+    assert "NewsEvent" not in getattr(app.models, "__all__", [])
+
 
 
 def test_the_reference_price_engine_does_not_apply_impulses():

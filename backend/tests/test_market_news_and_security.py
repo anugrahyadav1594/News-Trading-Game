@@ -3,219 +3,15 @@ import uuid
 import pytest
 from sqlalchemy import select
 
-from app.models.enums import NewsApprovalStatus
 from app.models.market import MarketReferencePrice
-from app.models.news import EventImpactMapping, NewsEvent
 from app.models.stock import Stock
 from app.modules.accounting.reconcile import verify_game_accounting_invariants
-from app.modules.news.schemas import (
-    CreateCustomNewsRequest,
-    CreateNewsCategoryRequest,
-    CreateReversalEventRequest,
-    GenerateNewsBatchRequest,
-    ReleaseNewsRequest,
-)
-from app.modules.news.service import (
-    create_custom_news_category,
-    create_custom_news_event,
-    create_event_reversal,
-    ensure_builtin_news_categories,
-    generate_news_library_for_game,
-    release_or_schedule_news_event,
-)
 from app.modules.settlement.service import start_main_trading
 from app.modules.tournament.schemas import CreateGameRequest
 from app.modules.tournament.service import create_game
 from app.modules.auth.service import ensure_admin_user, get_user_by_id, register_player
 from app.modules.auth.schemas import RegisterPlayerRequest
 from app.modules.tournament.service import join_and_initialize_participant
-
-
-@pytest.mark.asyncio
-async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_session):
-    tag = uuid.uuid4().hex[:6]
-    async with db_session.begin():
-        admin = await ensure_admin_user(
-            db_session,
-            email=f"nadmin_{tag}@mtt.in",
-            username=f"nadmin_{tag}",
-            password="Password123!",
-        )
-        cats = await ensure_builtin_news_categories(db_session)
-        assert len(cats) >= 25
-
-        # Extensible 26th category without code changes
-        custom_cat = await create_custom_news_category(
-            db_session,
-            CreateNewsCategoryRequest(
-                code="SOVEREIGN_AI_COMPUTE",
-                display_name="Sovereign AI Compute Policy",
-                domain_group="Technology Policy",
-                default_factors=["ai_cloud_deal_momentum"],
-            ),
-            admin_user=admin,
-        )
-        assert custom_cat.code == "SOVEREIGN_AI_COMPUTE"
-
-        game = await create_game(
-            db_session,
-            CreateGameRequest(name=f"Market Sim {tag}", code=f"MK-{tag.upper()}"),
-            admin_user=admin,
-        )
-        # This test preserves legacy manual-news price impact behavior. New scenario
-        # games consume headlines from their persisted event schedule instead.
-        game.scenario_id = None
-        game.scenario_seed = None
-        # (The pre-news baseline is captured AFTER the session starts, below: a CSV
-        # session republishes its reference from the dataset during start, so a
-        # snapshot taken here would record the placeholder the game was created
-        # with and then accuse a headline of moving the price.)
-        reg = await register_player(db_session, RegisterPlayerRequest(
-            email=f"market_player_{tag}@mtt.in", username=f"market_player_{tag}",
-            password="PlayerPass123!", display_name="Market Player",
-        ))
-        market_player = await get_user_by_id(db_session, reg.user.user_id)
-        await join_and_initialize_participant(db_session, game_id=game.id, user=market_player)
-        from tests.conftest import map_datasets_for_game
-
-        await map_datasets_for_game(db_session, game)
-        await start_main_trading(db_session, game.id, admin_user=admin)
-        # The baseline is the price actually on the tape once the session is live,
-        # not the placeholder the game was created with.
-        _refs = {
-            ref.stock_id: ref.fundamental_ref_price
-            for ref in (
-                await db_session.execute(
-                    select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id)
-                )
-            ).scalars().all()
-        }
-        opening = {
-            row.symbol: _refs[row.id]
-            for row in (
-                await db_session.execute(
-                    select(Stock).where(Stock.game_id == game.id)
-                )
-            ).scalars().all()
-        }
-        assert all(px > 0 for px in opening.values())
-
-        # Generate full 35-event library including 5-stage chains
-        lib = await generate_news_library_for_game(
-            db_session,
-            game_id=game.id,
-            req=GenerateNewsBatchRequest(count=35, include_chains=True, seed=42, auto_approve=True),
-            admin_user=admin,
-        )
-        assert len(lib) == 35
-        assert all("SIMULATION" in ev.simulation_label.upper() for ev in lib)
-
-        # 1. Cross-sectional divergent macro event: USD/INR depreciation helps INFY & SUNPHARMA, hurts ICICIBANK/TATAMOTORS
-        fx_ev = await create_custom_news_event(
-            db_session,
-            game_id=game.id,
-            req=CreateCustomNewsRequest(
-                category="INTERNATIONAL_TRADE",
-                news_type="BREAKING",
-                headline="INR Weakens Sharply vs USD",
-                body="Simulated macro FX shock testing opposing company exposures.",
-                factor_shocks={"usd_inr_depreciation": 1.0},
-                severity=Decimal("0.80"),
-                credibility=Decimal("1.00"),
-                surprise_factor=Decimal("1.10"),
-                permanent_fraction=Decimal("1.00"),
-            ),
-            admin_user=admin,
-        )
-        _, rel = await release_or_schedule_news_event(
-            db_session,
-            game_id=game.id,
-            event_id=fx_ev.id,
-            req=ReleaseNewsRequest(mode="IMMEDIATE"),
-            admin_user=admin,
-        )
-        assert rel is not None
-        post = {k: Decimal(v) for k, v in rel.post_release_ref_prices.items()}
-        # Phase 1.1: news no longer moves prices. A release is recorded for the
-        # audit trail and the wire, but the historical replay remains the only
-        # source of the reference price, so every price is unchanged.
-        for sym, px in opening.items():
-            assert post[sym] == px, f"{sym} moved on a headline; news must not price the tape"
-
-        # 2. Full Event Reversal restores fundamental reference prices to each stock's opening value.
-        rev_ev, rev_rel = await create_event_reversal(
-            db_session,
-            game_id=game.id,
-            target_event_id=fx_ev.id,
-            req=CreateReversalEventRequest(reversal_ratio=Decimal("1.0000"), release_immediately=True),
-            admin_user=admin,
-        )
-        assert rev_ev.approval_status == NewsApprovalStatus.RELEASED.value
-        assert rev_rel is not None
-        restored = {k: Decimal(v) for k, v in rev_rel.post_release_ref_prices.items()}
-        for sym in ("RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"):
-            assert restored[sym] == opening[sym]
-        # (unchanged prices are now the trivially true case: nothing moved in the
-        # first place, because headlines are context and never a price shock)
-
-        # 3. Overlapping events dampening: 2nd identical shock produces smaller marginal log impulse than 1st!
-        ev_a = await create_custom_news_event(
-            db_session,
-            game_id=game.id,
-            req=CreateCustomNewsRequest(
-                category="PATENT_DISPUTES",
-                headline="Sun Pharma Patent Win #1",
-                body="Simulated positive shock 1.",
-                primary_symbol="SUNPHARMA",
-                direct_weights={"SUNPHARMA": 0.8},
-                severity=Decimal("0.75"),
-                credibility=Decimal("1.0"),
-                surprise_factor=Decimal("1.0"),
-            ),
-            admin_user=admin,
-        )
-        ev_b = await create_custom_news_event(
-            db_session,
-            game_id=game.id,
-            req=CreateCustomNewsRequest(
-                category="PATENT_DISPUTES",
-                headline="Sun Pharma Patent Win #2",
-                body="Simulated overlapping positive shock 2.",
-                primary_symbol="SUNPHARMA",
-                direct_weights={"SUNPHARMA": 0.8},
-                severity=Decimal("0.75"),
-                credibility=Decimal("1.0"),
-                surprise_factor=Decimal("1.0"),
-            ),
-            admin_user=admin,
-        )
-        await release_or_schedule_news_event(
-            db_session, game_id=game.id, event_id=ev_a.id, req=ReleaseNewsRequest(mode="IMMEDIATE"), admin_user=admin
-        )
-        await release_or_schedule_news_event(
-            db_session, game_id=game.id, event_id=ev_b.id, req=ReleaseNewsRequest(mode="IMMEDIATE"), admin_user=admin
-        )
-        m_a = (
-            await db_session.execute(
-                select(EventImpactMapping).where(
-                    EventImpactMapping.news_event_id == ev_a.id,
-                    EventImpactMapping.symbol == "SUNPHARMA",
-                )
-            )
-        ).scalar_one()
-        m_b = (
-            await db_session.execute(
-                select(EventImpactMapping).where(
-                    EventImpactMapping.news_event_id == ev_b.id,
-                    EventImpactMapping.symbol == "SUNPHARMA",
-                )
-            )
-        ).scalar_one()
-        # Phase 1.1 removed price impact from news entirely, so both mappings
-        # carry no applied impulse: the overlap-dampening engine can no longer
-        # move a price, by design. The release records themselves still exist.
-        assert m_a.applied_log_impulse == Decimal("0.000000")
-        assert m_b.applied_log_impulse == Decimal("0.000000")
 
 
 @pytest.mark.asyncio
@@ -288,7 +84,6 @@ async def test_demo_tournament_seeder_and_accounting_invariants(db_session, api_
         f"/api/v1/games/{round1['id']}/stocks",
         f"/api/v1/games/{round1['id']}/stocks/RELIANCE",
         f"/api/v1/games/{round1['id']}/stocks/RELIANCE/candles?interval_sec=5",
-        f"/api/v1/games/{round1['id']}/news",
         f"/api/v1/games/{round1['id']}/orders",
         f"/api/v1/games/{round1['id']}/trades",
         f"/api/v1/games/{round1['id']}/state",
@@ -314,11 +109,24 @@ async def test_demo_tournament_seeder_and_accounting_invariants(db_session, api_
     )
     assert admin_board.status_code == 200
 
+    # The news desk is gone from the product, so its endpoints are asserted to be
+    # GONE rather than merely reachable. A stale client that still calls them gets a
+    # 404, which is the correct contract for a removed feature.
+    for removed_news_path in (
+        f"/api/v1/games/{round1['id']}/news",
+        f"/api/v1/admin/games/{round1['id']}/news",
+        "/api/v1/admin/news/categories",
+    ):
+        gone = await api_client.get(
+            removed_news_path, headers={"Authorization": f"Bearer {a_tok}"}
+        )
+        assert gone.status_code == 404, (
+            f"{removed_news_path} must be removed, got {gone.status_code}"
+        )
+
     for admin_path in (
         f"/api/v1/admin/games/{round1['id']}/surveillance",
-        f"/api/v1/admin/games/{round1['id']}/news",
         f"/api/v1/admin/games/{round1['id']}/audit-logs",
-        "/api/v1/admin/news/categories",
     ):
         ar = await api_client.get(admin_path, headers={"Authorization": f"Bearer {a_tok}"})
         assert ar.status_code == 200, f"Failed GET {admin_path}: {ar.text}"

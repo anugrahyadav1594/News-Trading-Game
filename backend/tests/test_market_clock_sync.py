@@ -299,7 +299,11 @@ async def test_reconnection_state_snapshot_has_history_completed_and_provisional
                 "portfolio", "open_orders", "game"):
         assert key in body, f"reconnection snapshot missing {key}"
     assert body["candle_interval_sec"] == 10
-    assert body["candle_update_sec"] == 2
+    # One provisional update per second: a 10-second source interval is formed over
+    # ten one-second updates (t=0 opens, t=1..9 provisional, t=10 exact source OHLC).
+    # This assertion previously pinned 2, which was the stale cadence the candle
+    # rework replaced -- the snapshot is what the frontend throttles its render on.
+    assert body["candle_update_sec"] == 1
     assert body["market_elapsed_sec"] >= 30
     assert len(body["stocks"]) == 5
 

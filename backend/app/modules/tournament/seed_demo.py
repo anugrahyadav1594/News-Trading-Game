@@ -7,7 +7,6 @@ from app.models.game import Game
 from app.models.user import User
 from app.modules.auth.schemas import RegisterPlayerRequest
 from app.modules.auth.service import ensure_admin_user, get_user_by_id, register_player
-from app.modules.news.service import ensure_builtin_news_categories
 from app.modules.settlement.service import start_main_trading
 from app.modules.tournament.schemas import CreateGameRequest
 from app.modules.tournament.service import create_game, join_and_initialize_participant
@@ -26,13 +25,13 @@ DEMO_PLAYERS = [
 
 async def ensure_demo_tournament_seeded(session: AsyncSession) -> None:
     """
-    Development-only idempotent seed for built-in news categories, a demo admin and
-    six demo player accounts, plus one active scenario game and one lobby game.
-    Market paths and news for the active game come exclusively from its persisted
-    approved scenario; no participant fills or unrelated headlines are fabricated.
+    Development-only idempotent seed for a demo admin and six demo player accounts,
+    plus one active CSV-backed game and one lobby game.
+
+    The active game is quoted exclusively from its mapped datasets; no participant
+    fills, headline or unrelated price are fabricated here.
     """
     settings = get_settings()
-    await ensure_builtin_news_categories(session)
 
     admin = await ensure_admin_user(
         session,
@@ -155,9 +154,9 @@ async def ensure_demo_tournament_seeded(session: AsyncSession) -> None:
                 historical_record_count=80,
             )
 
-    # Starting this game persists its complete seeded trajectory and its
-    # scenario-aligned news schedule. The worker advances both independently
-    # of connected players; the seed process does not create executions.
+    # Starting this game publishes the opening quote from the first replay record.
+    # The worker advances the tape independently of connected players; the seed
+    # process does not create executions.
     await start_main_trading(session, live_game.id, admin_user=admin)
 
     logger.info(

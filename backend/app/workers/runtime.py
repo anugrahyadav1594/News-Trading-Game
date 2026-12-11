@@ -40,11 +40,9 @@ from app.api.v1.games import build_stocks_watchlist
 from app.db.locks import acquire_stock_matching_lock
 from app.db.retry import is_deadlock
 from app.db.session import get_session_factory
-from app.models.enums import GameStatus, NewsApprovalStatus
+from app.models.enums import GameStatus
 from app.models.game import Game
 from app.models.market import MarketReferencePrice
-from app.models.news import NewsEvent
-from app.models.scenario import ScenarioNewsSchedule
 from app.models.shorting import BorrowingPoolInventory
 from app.models.stock import CompanyProfile, Stock
 from app.modules.matching.service import get_order_book_depth
@@ -171,47 +169,6 @@ class TickMetrics:
 
 
 _LAST_HISTORY_BUCKET: dict[uuid.UUID, int] = {}
-
-# Whether a game still has unreleased scheduled headlines. Refreshed from one cheap
-# COUNT at most every few seconds, so a quiet game does not scan its news tables on
-# every single tick.
-_NEWS_PENDING: dict[uuid.UUID, tuple[bool, float]] = {}
-_NEWS_PENDING_TTL_SEC = 5.0
-
-
-async def _news_pending(session, game: Game) -> tuple[bool, bool]:
-    """(scenario events pending, administrator events pending) for this game."""
-    cached = _NEWS_PENDING.get(game.id)
-    now_mono = time.monotonic()
-    if cached is not None and now_mono - cached[1] < _NEWS_PENDING_TTL_SEC:
-        return cached[0]
-    total = 0
-    if game.scenario_id is not None:
-        total += int(
-            (
-                await session.execute(
-                    select(func.count(ScenarioNewsSchedule.id)).where(
-                        ScenarioNewsSchedule.game_id == game.id,
-                        ScenarioNewsSchedule.released_at.is_(None),
-                    )
-                )
-            ).scalar_one()
-        )
-    total += int(
-        (
-            await session.execute(
-                select(func.count(NewsEvent.id)).where(
-                    NewsEvent.game_id == game.id,
-                    NewsEvent.approval_status == NewsApprovalStatus.SCHEDULED.value,
-                    NewsEvent.scheduled_game_sec.is_not(None),
-                )
-            )
-        ).scalar_one()
-    )
-    pending = (total > 0, total > 0)
-    _NEWS_PENDING[game.id] = (pending, now_mono)
-    return pending
-
 
 def _history_bucket_changed(now: datetime, *game_ids: uuid.UUID) -> bool:
     """True once per 5-second bucket, tracked per game.
@@ -506,10 +463,8 @@ class BackgroundEngineLoops:
                 # The clock can advance the phase and touch game columns, so read it
                 # fresh now that no writer is in flight.
                 game = await session.get(Game, gid, populate_existing=True)
-                scenario_pending, legacy_pending = await _news_pending(session, game_row)
                 triggered = await tick_authoritative_game_clock(
                     session, gid, game_row=game_row,
-                    scenario_pending=scenario_pending, legacy_pending=legacy_pending,
                 )
                 t = mark("tick_clock", t)
                 # The clock may have advanced the phase; refresh just the columns it
@@ -871,12 +826,6 @@ class BackgroundEngineLoops:
                 await ws_hub.broadcast_public(
                     game_id=gid, channel="public:clock", event="GAME_PHASE_CHANGED",
                     phase=ev["new_phase"], game_elapsed_ms=elapsed_ms, payload=ev,
-                )
-                frames += 1
-            elif ev["event"] == "NEWS_RELEASED":
-                await ws_hub.broadcast_public(
-                    game_id=gid, channel="public:news", event="NEWS_RELEASED",
-                    phase=game.status, game_elapsed_ms=clock.trading_elapsed_ms, payload=ev,
                 )
                 frames += 1
 
