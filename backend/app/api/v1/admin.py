@@ -13,7 +13,11 @@ from app.modules.market_data.audit import TickAudit, recent_ticks, summarise
 from app.api.v1.games import _serialize_game_summary, build_stocks_watchlist
 from app.core.config import get_settings
 from app.core.decimal_utils import to_dec
-from app.core.exceptions import InvalidGamePhaseError, ResourceNotFoundError
+from app.core.exceptions import (
+    InvalidGamePhaseError,
+    OrderValidationError,
+    ResourceNotFoundError,
+)
 from app.db.locks import acquire_game_lifecycle_lock, acquire_stock_matching_lock
 from app.db.session import atomic_tx, get_db_session
 from app.models.audit import AuditLog
@@ -35,8 +39,11 @@ from app.modules.market_data.configure import (
     MarketDataConfigurationError,
     assign_dataset,
     clear_dataset_assignment,
+    dataset_continuity_report,
     describe_assignment,
+    unreviewed_continuity_blocks,
 )
+from app.modules.market_data.continuity import ContinuityThresholds
 from app.modules.market_data.playback import (
     market_elapsed_seconds,
     playback_stock,
@@ -352,6 +359,96 @@ async def api_admin_market_diagnostics(
             }
             for r in rows
         ],
+    }
+
+
+@router.get("/market-data/datasets/{dataset_id}/continuity")
+async def api_admin_dataset_continuity(
+    dataset_id: uuid.UUID,
+    limit: int = 200,
+    notice_pct: float | None = None,
+    warn_pct: float | None = None,
+    block_pct: float | None = None,
+    admin: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Continuity report: every open/previous-close discontinuity in a dataset.
+
+    The numbers an administrator needs to decide whether a file may be replayed:
+    ``gap = current_open - previous_close`` and its percentage, banded by the
+    configurable thresholds. Nothing is repaired and no row is modified -- a file
+    that fails is rejected or the thresholds are widened deliberately.
+    """
+    dataset = (
+        await session.execute(select(MarketDataSet).where(MarketDataSet.id == dataset_id))
+    ).scalar_one_or_none()
+    if dataset is None:
+        raise ResourceNotFoundError("Market dataset not found.")
+
+    thresholds = None
+    if any(value is not None for value in (notice_pct, warn_pct, block_pct)):
+        defaults = ContinuityThresholds()
+        thresholds = ContinuityThresholds(
+            notice_pct=to_dec(notice_pct) if notice_pct is not None else defaults.notice_pct,
+            warn_pct=to_dec(warn_pct) if warn_pct is not None else defaults.warn_pct,
+            block_pct=to_dec(block_pct) if block_pct is not None else defaults.block_pct,
+        )
+        if not (thresholds.notice_pct <= thresholds.warn_pct <= thresholds.block_pct):
+            raise OrderValidationError(
+                "Continuity thresholds must satisfy notice_pct <= warn_pct <= block_pct."
+            )
+
+    report = await dataset_continuity_report(session, dataset_id, thresholds=thresholds)
+    return {
+        "dataset_id": str(dataset.id),
+        "filename": dataset.source_filename,
+        "sha256": dataset.sha256,
+        "imported_at": dataset.imported_at.isoformat(),
+        **report.as_payload(limit=max(1, min(limit, 5000))),
+    }
+
+
+@router.get("/games/{game_id}/market-data/continuity")
+async def api_admin_game_continuity(
+    game_id: uuid.UUID,
+    admin: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Whether this game's mappings can start a session, and why not if they can't.
+
+    Mirrors the gate in ``start_main_trading`` exactly, so an administrator sees the
+    same verdict before pressing Start instead of discovering it from a refusal.
+    """
+    game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one_or_none()
+    if game is None:
+        raise ResourceNotFoundError("Game not found.")
+    blocking = await unreviewed_continuity_blocks(session, game)
+    instruments = []
+    for symbol, dataset_id in (
+        await session.execute(
+            select(Stock.symbol, GameStockMarketData.dataset_id)
+            .join(GameStockMarketData, GameStockMarketData.stock_id == Stock.id)
+            .where(GameStockMarketData.game_id == game_id)
+            .order_by(Stock.symbol)
+        )
+    ).all():
+        report = await dataset_continuity_report(session, dataset_id)
+        instruments.append(
+            {
+                "symbol": symbol,
+                "dataset_id": str(dataset_id),
+                "worst_severity": report.worst_severity,
+                "blocks_session_start": report.blocks_session_start,
+                "gap_count": len(report.gaps),
+                "max_abs_gap_pct": str(report.max_abs_gap_pct),
+            }
+        )
+    return {
+        "game_id": str(game_id),
+        "game_status": game.status,
+        "can_start": not blocking,
+        "blocking": blocking,
+        "instruments": instruments,
     }
 
 

@@ -429,12 +429,22 @@ async def test_square_off_is_idempotent_and_never_partially_closes(db_session):
     assert len(orders_after) == len(orders_before), "duplicate square-off created another order"
     assert holding.available_shares == 0  # never negative
 
-    # Once the position is flat, a fresh square-off is rejected instead of trading.
-    with pytest.raises(OrderValidationError):
-        async with db_session.begin_nested():
-            await square_off_position(
-                db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol
-            )
+    # Once the position is flat, another square-off is answered from the close that
+    # made it flat: the receipt is replayed and nothing trades. It is NOT rejected,
+    # because from the participant's point of view a double click and a fresh request
+    # on a flat book must both succeed once and be safe to repeat.
+    async with db_session.begin_nested():
+        replayed = await square_off_position(
+            db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol
+        )
+    assert replayed.idempotent_replay is True
+    assert replayed.order.id == first.id
+    final_count = len(
+        (
+            await db_session.execute(select(Order).where(Order.game_participant_id == seat.id))
+        ).scalars().all()
+    )
+    assert final_count == len(orders_before)
 
 
 @pytest.mark.asyncio
@@ -555,6 +565,10 @@ async def _http_game(api_client, db_session, *, tag: str, with_short: bool = Fal
         stocks = (await db_session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
         for stock in stocks:
             stock.initial_allocation_shares = 100
+        # A session only starts on validated CSV data now, so map the shipped sets.
+        from tests.conftest import map_datasets_for_game
+
+        await map_datasets_for_game(db_session, game)
         reg = await register_player(
             db_session,
             RegisterPlayerRequest(

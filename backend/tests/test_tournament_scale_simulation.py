@@ -151,6 +151,9 @@ async def test_tournament_scale_cohorts_trading_settlement_and_invariants(test_a
                 req=GenerateNewsBatchRequest(count=10, include_chains=True, seed=cohort_size, auto_approve=True),
                 admin_user=admin,
             )
+            from tests.conftest import map_datasets_for_game
+
+            await map_datasets_for_game(session, game)
             await start_main_trading(session, game.id, admin_user=admin)
             await release_or_schedule_news_event(
                 session,

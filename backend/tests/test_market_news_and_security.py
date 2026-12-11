@@ -76,6 +76,9 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
         ))
         market_player = await get_user_by_id(db_session, reg.user.user_id)
         await join_and_initialize_participant(db_session, game_id=game.id, user=market_player)
+        from tests.conftest import map_datasets_for_game
+
+        await map_datasets_for_game(db_session, game)
         await start_main_trading(db_session, game.id, admin_user=admin)
 
         # Generate full 35-event library including 5-stage chains

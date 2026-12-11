@@ -117,6 +117,9 @@ async def test_worker_publishes_one_second_clock_and_price_and_two_second_pips(
         "/api/v1/auth/login", json={"identifier": admin_email, "password": "AdminPass123!"}
     )
     admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    from tests.conftest import map_datasets_via_api
+
+    await map_datasets_via_api(api_client, game_id, admin_headers)
     started = await api_client.post(
         f"/api/v1/admin/games/{game_id}/lifecycle/start",
         headers=admin_headers, json={"reason": "Clock sync acceptance run"},
@@ -275,6 +278,9 @@ async def test_reconnection_state_snapshot_has_history_completed_and_provisional
     joined = await api_client.post(f"/api/v1/games/{game_id}/join", headers=player_headers)
     assert joined.status_code == 200, joined.text
 
+    from tests.conftest import map_datasets_via_api
+
+    await map_datasets_via_api(api_client, game_id, admin_headers)
     started = await api_client.post(
         f"/api/v1/admin/games/{game_id}/lifecycle/start",
         headers=admin_headers, json={"reason": "Resync acceptance run"},
@@ -360,6 +366,9 @@ async def test_fill_price_matches_the_price_on_the_chart(api_client, db_session)
         "/api/v1/auth/login", json={"identifier": "fill_admin@mtt.in", "password": "AdminPass123!"}
     )
     admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    from tests.conftest import map_datasets_via_api
+
+    await map_datasets_via_api(api_client, game_id, admin_headers)
     started = await api_client.post(
         f"/api/v1/admin/games/{game_id}/lifecycle/start",
         headers=admin_headers, json={"reason": "Fill price acceptance"},

@@ -28,6 +28,8 @@ import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from app.core.decimal_utils import to_dec
+
 import pytest
 from sqlalchemy import select
 
@@ -562,6 +564,12 @@ async def _scenario_game(session, *, participants: int = 2):
     game.scenario_version = scenario.version
     game.scenario_seed = 4242
     await session.flush()
+    # The CSV mapping must be assigned while the game is still in LOBBY: assigning
+    # a dataset is locked once playback has started, and it deliberately clears any
+    # stale scenario trajectory for that instrument.
+    from tests.conftest import map_datasets_for_game
+
+    await map_datasets_for_game(session, game)
     await initialize_game_scenario(session, game=game, now=datetime.now(timezone.utc))
     await session.flush()
     await start_main_trading(session, game.id, admin_user=admin)
@@ -578,16 +586,48 @@ async def _scenario_game(session, *, participants: int = 2):
                 )
             )
         ).scalar_one()
-        ref.fundamental_ref_price = Decimal("1000.0000")
-        ref.last_traded_price = Decimal("1000.0000")
-        ref.official_mtm_price = Decimal("1000.0000")
-        ref.best_bid = Decimal("999.95")
-        ref.best_ask = Decimal("1000.05")
-        await recompute_stock_market_metrics(
-            session, game=game, stock=stock, ref_row=ref, quote_anchor=Decimal("1000")
-        )
+        # The dealer quote is NOT pinned to a literal price: in a CSV-backed session
+        # the tape is the source of every quote, so an order re-quotes off the
+        # current candle before it fills. Pinning 1000 here would only be true until
+        # the first order, and the assertions that used it would be testing a number
+        # the engine never promised.
+        await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref)
     await session.flush()
     return game, admin, seats
+
+
+def _tick_align(value: Decimal, tick: Decimal = TICK) -> Decimal:
+    """Round a price ONTO the instrument's tick grid (limits must be exact multiples)."""
+    steps = (value / tick).to_integral_value(rounding="ROUND_FLOOR")
+    return (steps * tick).quantize(tick)
+
+
+async def _dealer_quote(session, game, stock) -> tuple[Decimal, Decimal, Decimal]:
+    """The quote the dealer will actually use right now, straight from the tape."""
+    from app.models.market import MarketReferencePrice
+    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    from app.modules.pricing.service import recompute_stock_market_metrics
+
+    ref = (
+        await session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game.id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one()
+    now = datetime.now(timezone.utc)
+    tape = await playback_stock(
+        session, game=game, stock=stock,
+        elapsed_sec=market_elapsed_seconds(game, now),
+        now=now, reference_row=ref, persist=False,
+    )
+    await recompute_stock_market_metrics(
+        session, game=game, stock=stock, ref_row=ref, now=now,
+        quote_anchor=tape.market_price,
+    )
+    await session.flush()
+    return to_dec(ref.best_bid), to_dec(ref.best_ask), to_dec(tape.market_price)
 
 
 @pytest.mark.asyncio
@@ -613,14 +653,18 @@ async def test_dealer_buy_fills_at_the_limit_when_the_market_improved_past_it(db
         )
     ).scalar_one()
 
-    resting, _notices, _ = await _buy(db_session, game.id, buyer.id, 5, Decimal("1000.00"))
+    # A limit below the dealer's ask rests instead of crossing.
+    _bid0, ask0, _px0 = await _dealer_quote(db_session, game, stock)
+    limit = _tick_align(ask0 - Decimal("5.00"))
+    resting, _notices, _ = await _buy(db_session, game.id, buyer.id, 5, limit)
     await db_session.flush()
     assert resting.status == OrderStatus.OPEN.value
 
-    # The dealer quote walks down to 998: the resting BUY must print at the quote
-    # (price improvement, never worse) and must stay inside its 1000 limit.
-    ref.best_bid = Decimal("995.00")
-    ref.best_ask = Decimal("998.00")
+    # The dealer quote walks down inside the limit: the resting BUY must print at
+    # the quote (price improvement, never worse) and must stay inside its limit.
+    improved = limit - Decimal("2.00")
+    ref.best_bid = improved - Decimal("0.05")
+    ref.best_ask = improved
     await db_session.flush()
     fills = await process_scenario_open_orders(
         db_session, game=game, stock=stock, now=datetime.now(timezone.utc)
@@ -629,8 +673,8 @@ async def test_dealer_buy_fills_at_the_limit_when_the_market_improved_past_it(db
 
     assert any(f.order_id == resting.id for f in fills)
     fill = next(f for f in fills if f.order_id == resting.id)
-    assert fill.price <= Decimal("1000.00"), "a BUY printed above its limit"
-    assert fill.price == Decimal("998.0000"), (
+    assert fill.price <= limit, "a BUY printed above its limit"
+    assert fill.price == improved, (
         "the buyer should keep the improvement, not be charged its own limit"
     )
     order_row = await _order(db_session, resting.id)
@@ -642,8 +686,15 @@ async def test_dealer_buy_fills_at_the_limit_when_the_market_improved_past_it(db
 @pytest.mark.asyncio
 async def test_dealer_market_order_fills_and_limit_never_breaks_its_bound(db_session):
     """A market order fills inside the collar; a limit that cannot cross rests."""
+    from app.models.stock import Stock
+
     game, _admin, seats = await _scenario_game(db_session)
     buyer = seats[0]
+    stock = (
+        await db_session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == SYMBOL)
+        )
+    ).scalar_one()
 
     market, notices, _ = await _submit(
         db_session, game.id, buyer.id,
@@ -655,8 +706,9 @@ async def test_dealer_market_order_fills_and_limit_never_breaks_its_bound(db_ses
     assert notices, "a marketable order must print"
     assert Decimal(market.avg_fill_price) > 0
 
+    _bid1, _ask1, px1 = await _dealer_quote(db_session, game, stock)
     low_limit, no_notices, _ = await _buy(
-        db_session, game.id, buyer.id, 2, Decimal("500.00")
+        db_session, game.id, buyer.id, 2, _tick_align(px1 * Decimal("0.50"))
     )
     await db_session.flush()
     assert low_limit.status == OrderStatus.OPEN.value
@@ -697,7 +749,9 @@ async def test_dealer_fill_keeps_the_quantity_invariant_and_a_per_fill_ledger_ke
     ).scalar_one()
 
     # A limit well below the dealer's ask rests instead of filling at submit.
-    resp, notices, _ = await _buy(db_session, game.id, buyer.id, 6, Decimal("900.00"))
+    _bid2, ask2, _px2 = await _dealer_quote(db_session, game, stock)
+    resting_limit = _tick_align(ask2 * Decimal("0.80"))
+    resp, notices, _ = await _buy(db_session, game.id, buyer.id, 6, resting_limit)
     await db_session.flush()
     assert notices == []
     order = await _order(db_session, resp.id)
@@ -707,7 +761,7 @@ async def test_dealer_fill_keeps_the_quantity_invariant_and_a_per_fill_ledger_ke
     pool = await _pool(db_session, game.id, stock.id)
     notice = await _execute(
         db_session, order, game, stock, ref, pf, holding, short, pool,
-        Decimal("900.00"), datetime.now(timezone.utc),
+        resting_limit, datetime.now(timezone.utc),
     )
     await db_session.flush()
 
@@ -716,7 +770,7 @@ async def test_dealer_fill_keeps_the_quantity_invariant_and_a_per_fill_ledger_ke
     assert order.remaining_quantity == 0
     assert order.filled_quantity + order.remaining_quantity == order.quantity
     assert order.status == OrderStatus.FILLED.value
-    assert Decimal(order.avg_fill_price) == Decimal("900.0000")
+    assert Decimal(order.avg_fill_price) == resting_limit
 
     # The ledger entry is identified by the fill's own sequence (the pre-fill
     # count), so a second print on the same order gets its own identity instead

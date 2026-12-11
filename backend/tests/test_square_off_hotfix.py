@@ -28,6 +28,7 @@ from app.modules.accounting.reconcile import verify_game_accounting_invariants
 from app.modules.matching.schemas import PlaceOrderRequest
 from app.modules.matching.service import place_order
 from app.modules.matching.square_off import (
+    lifecycle_anchor_for,
     position_id_for,
     quote_square_off,
     square_off_position,
@@ -151,21 +152,15 @@ async def test_replaying_a_square_off_returns_a_receipt_instead_of_raising(db_se
         stock = await _stock(db_session, game, "TATAMOTORS")
         await _publish_quotes(db_session, game)
 
-        # Close HALF the seeded lot, so the re-opened quantity is fundable and the
-        # repeat lands on the same deterministic close id.
-        half = (await _holding(db_session, seat.id, stock.id)).available_shares // 2
         first = await square_off_position(
             db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol,
         )
         assert first.idempotent_replay is False
         executions_after_first = len(await _executions(db_session, first.order.id))
-
-        # Re-open exactly what was closed: the deterministic id depends on the live
-        # quantity, so this request must be answered from the replay branch.
-        await _buy(db_session, game, seat, stock, first.filled_quantity)
-        await db_session.flush()
         cash_before_replay = (await _portfolio(db_session, seat.id)).available_cash
 
+        # The book is flat and nothing was re-opened, so this is unambiguously a
+        # retry of the close that just executed.
         replay = await square_off_position(
             db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol
         )
@@ -179,6 +174,61 @@ async def test_replaying_a_square_off_returns_a_receipt_instead_of_raising(db_se
     # The reported quantity is the state of the closed book, never a net.
     assert replay.net_position_quantity == replay.long_position_quantity_after
     assert replay.net_position_quantity >= 0
+
+
+async def test_close_reopen_same_quantity_and_close_again_executes_twice(db_session):
+    """Phase 7 item 11 -- the idempotency collision the brief reports.
+
+    ``(game, participant, stock, side, quantity)`` is not a position identity. A
+    participant who closes 100 shares, re-buys 100 and closes again produces the
+    same shape twice; the second request must execute a real second close, not
+    replay the first receipt while the re-opened position stays open.
+
+    The close key is now anchored to the position lifecycle (the sequence number of
+    the fill that opened the book), so the retry case above and this case are
+    distinguishable.
+    """
+    async with db_session.begin():
+        game, _, seats = await _make_game(db_session, n_players=2)
+        seat = seats[0]
+        stock = await _stock(db_session, game, "RELIANCE")
+        await _publish_quotes(db_session, game)
+
+        first = await square_off_position(
+            db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol,
+        )
+        assert first.idempotent_replay is False
+        qty = first.filled_quantity
+        assert qty > 0
+
+        # Exactly the same quantity back on the book: same symbol, same side, same
+        # size -- only the lifecycle differs.
+        await _buy(db_session, game, seat, stock, qty)
+        await _publish_quotes(db_session, game)
+        await db_session.flush()
+        assert (await _holding(db_session, seat.id, stock.id)).available_shares == qty
+
+        second = await square_off_position(
+            db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol,
+        )
+        holding_after = await _holding(db_session, seat.id, stock.id)
+        long_after = holding_after.available_shares + holding_after.reserved_shares
+        second_lifecycle = await lifecycle_anchor_for(
+            db_session, participant_id=seat.id, stock_id=stock.id, side="LONG"
+        )
+
+    assert second.idempotent_replay is False, "a new lifecycle must execute, not replay"
+    assert second.order.id != first.order.id
+    assert second.order.client_order_id != first.order.client_order_id
+    # The re-opened position really is closed.
+    assert long_after == 0
+    assert second.net_position_quantity == 0
+    assert second.filled_quantity == qty
+    # The second close has its own execution and ledger trail.
+    assert len(await _executions(db_session, second.order.id)) == 1
+    # ... and it is anchored to the fill that re-opened the book, which is a later
+    # sequence number than the one the first close was anchored to.
+    assert second_lifecycle > 0
     report = await verify_game_accounting_invariants(db_session, game.id)
     assert report.passed, report.violations
 
@@ -194,18 +244,22 @@ async def test_replay_reports_the_side_that_was_closed_not_a_net(db_session):
             db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol,
             position_side="LONG",
         )
-        await _buy(db_session, game, seat, stock, 30)
-        await db_session.flush()
+        assert first.idempotent_replay is False
+        # The short book is untouched by the long close and stays open. Naming LONG
+        # makes this unambiguously a retry of the long close, so the short still
+        # being open must not turn the retry into a refusal.
         replay = await square_off_position(
             db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol,
             position_side="LONG",
         )
+        short_after = await _short(db_session, seat.id, stock.id)
 
     assert replay.side == "LONG"
     assert replay.position_side == "LONG"
     assert replay.idempotent_replay is True
     # 20 short shares are a different position and must not appear as "remaining".
     assert replay.short_position_quantity_after == 20
+    assert int(short_after.borrowed_shares) == 20
     assert replay.net_position_quantity == replay.long_position_quantity_after
     assert replay.position_id == position_id_for(game.id, stock.id, "LONG")
 
@@ -571,21 +625,31 @@ async def test_a_supplied_position_id_selects_the_book_and_is_validated(db_sessi
 
 
 @pytest.mark.asyncio
-async def test_missing_position_is_a_validation_error_not_a_crash(db_session):
+async def test_position_that_was_never_opened_is_a_validation_error(db_session):
+    """A participant with no position at all gets a clean 422, never a crash.
+
+    Note the distinction the exact-key replay introduces: a book that *was* closed
+    replays its receipt (tested above), while a book that was never opened has no
+    close to replay and must raise. This uses a second participant who never bought
+    the instrument, so the two cases cannot be confused.
+    """
     from app.core.exceptions import OrderValidationError
 
     async with db_session.begin():
         game, _, seats = await _make_game(db_session, n_players=2)
-        seat = seats[0]
+        seat = seats[1]
         stock = await _stock(db_session, game, "TATAMOTORS")
-        # Flatten the seeded position through the engine first.
         await _publish_quotes(db_session, game)
+        # Flatten the seeded lot so the participant provably holds nothing.
         await square_off_position(
             db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol
         )
+        # Asking to close the SHORT book exercises a side that was never opened at
+        # all, so there is no close of it to replay.
         with pytest.raises(OrderValidationError) as caught:
             await square_off_position(
-                db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol
+                db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol,
+                position_side="SHORT",
             )
     assert "No open" in caught.value.message
 

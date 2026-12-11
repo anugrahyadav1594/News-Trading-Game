@@ -19,6 +19,12 @@ from app.models.game import Game
 from app.models.market import GameStockMarketData, MarketCandle, MarketDataRecord, MarketDataSet
 from app.models.scenario import MarketTrajectoryPoint
 from app.models.stock import Stock
+from app.modules.market_data.continuity import (
+    ContinuityReport,
+    ContinuityThresholds,
+    build_continuity_report,
+    record_from_market_row,
+)
 from app.modules.market_data.playback import DEFAULT_HISTORICAL_RECORDS, invalidate_playback_context
 
 MIN_HISTORICAL_RECORDS = 1
@@ -46,6 +52,61 @@ def split_limits(record_count: int) -> tuple[int, int]:
             "A dataset needs at least two source rows to split into history and playback."
         )
     return MIN_HISTORICAL_RECORDS, record_count - 1
+
+
+async def dataset_continuity_report(
+    session: AsyncSession,
+    dataset_id: uuid.UUID,
+    *,
+    thresholds: ContinuityThresholds | None = None,
+) -> ContinuityReport:
+    """Continuity report for one imported dataset (never modifies the rows)."""
+    rows = (
+        await session.execute(
+            select(MarketDataRecord)
+            .where(MarketDataRecord.dataset_id == dataset_id)
+            .order_by(MarketDataRecord.sequence_no)
+        )
+    ).scalars().all()
+    return build_continuity_report(
+        [record_from_market_row(row) for row in rows], thresholds=thresholds
+    )
+
+
+async def unreviewed_continuity_blocks(
+    session: AsyncSession, game: Game
+) -> list[dict[str, Any]]:
+    """Datasets mapped into ``game`` whose continuity blocks a session start.
+
+    Every mapped instrument is checked, because a session is only as continuous as
+    its worst file: one spliced dataset would give every participant a jump the
+    source never contained. The check is on the *file*, not on the replay, so it can
+    run before trading starts.
+    """
+    mappings = (
+        await session.execute(
+            select(GameStockMarketData, Stock.symbol)
+            .join(Stock, Stock.id == GameStockMarketData.stock_id)
+            .where(GameStockMarketData.game_id == game.id)
+            .order_by(Stock.symbol)
+        )
+    ).all()
+    blocking: list[dict[str, Any]] = []
+    for mapping, symbol in mappings:
+        report = await dataset_continuity_report(session, mapping.dataset_id)
+        if report.blocks_session_start:
+            blocking.append(
+                {
+                    "symbol": symbol,
+                    "dataset_id": str(mapping.dataset_id),
+                    "worst_severity": report.worst_severity,
+                    "gap_count": len(report.gaps),
+                    "sequence_hole_count": len(report.sequence_holes),
+                    "max_abs_gap_pct": str(report.max_abs_gap_pct),
+                    "thresholds": report.thresholds.as_payload(),
+                }
+            )
+    return blocking
 
 
 async def assign_dataset(
@@ -157,6 +218,11 @@ async def assign_dataset(
         "playback_records": record_count - historical_record_count,
         "playback_duration_sec": (record_count - historical_record_count) * 10,
         "bounds": {"min": low, "max": high},
+        # The file's own continuity, recorded at assignment time so the mapping
+        # response already tells the administrator whether the session will start.
+        "continuity": (
+            await dataset_continuity_report(session, dataset.id)
+        ).as_payload(limit=20),
     }
 
 
@@ -239,8 +305,11 @@ __all__ = [
     "MarketDataConfigurationError",
     "assign_dataset",
     "clear_dataset_assignment",
+    "dataset_continuity_report",
     "describe_assignment",
+    "instrument_uses_market_data",
     "split_limits",
+    "unreviewed_continuity_blocks",
 ]
 
 

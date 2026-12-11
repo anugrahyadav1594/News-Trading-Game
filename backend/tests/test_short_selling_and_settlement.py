@@ -85,6 +85,9 @@ async def _create_short_test_game(session, *, pool_shares: int = 200, n_players:
     # Existing shorting regression tests cover compatibility for active legacy games.
     game.scenario_id = None
     game.scenario_seed = None
+    from tests.conftest import map_datasets_for_game
+
+    await map_datasets_for_game(session, game)
     await start_main_trading(session, game.id, admin_user=admin)
     return game, admin, seats
 

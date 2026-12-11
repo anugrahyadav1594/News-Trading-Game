@@ -135,6 +135,9 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
     )
     assert player_leaderboard.status_code == 403
 
+    from tests.conftest import map_datasets_via_api
+
+    await map_datasets_via_api(api_client, game_id, admin_headers)
     started = await api_client.post(
         f"/api/v1/admin/games/{game_id}/lifecycle/start",
         headers={"Authorization": f"Bearer {admin_token}"},
@@ -177,8 +180,15 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
             assert first_read.market_price > 0
             # Replay never fabricates a trade: the last traded price is untouched.
             assert ref.last_traded_price == opening_ltp
-            # With no participant executions the live price equals the reference.
-            assert first_read.live_price == first_read.market_price
+            # With no participant executions the live price carries no impact. It is
+            # the reference snapped to the instrument tick, so it may differ from the
+            # raw source close by less than one tick -- never by an impact term.
+            drift = abs(first_read.live_price - first_read.market_price)
+            assert drift <= Decimal(str(first_stock.tick_size)), (
+                f"live price moved {drift} from the reference with no fills"
+            )
+            assert first_read.impact is not None
+            assert Decimal(str(first_read.impact.impact_fraction)) == 0
 
     for window in ("1m", "5m"):
         recent = await api_client.get(
@@ -202,7 +212,12 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
     assert executions.status_code == 200, executions.text
     assert executions.json()[0]["counterparty_code"] == "SIMULATED-LIQUIDITY"
 
-    # A nonmarketable limit rests, then fills on the authoritative simulated quote trigger.
+    # A nonmarketable limit rests, then fills on the authoritative simulated quote
+    # trigger. The limit is derived from the current tape as a FRACTION of it rather
+    # than a fixed offset: the replay advances a candle every ten seconds, and under
+    # load this test can straddle such a boundary, so a 50-point offset could become
+    # marketable and fill immediately. Half the tape price cannot be crossed by one
+    # ten-second record.
     async with factory() as session:
         resting_stock = (await session.execute(select(Stock).where(
             Stock.game_id == game_id, Stock.symbol == symbol,
@@ -211,8 +226,13 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
             MarketReferencePrice.game_id == game_id,
             MarketReferencePrice.stock_id == resting_stock.id,
         ))).scalar_one()
-        resting_limit = current_ref.best_bid - Decimal("50.0000")
-        assert resting_limit > 0 and current_ref.best_ask > resting_limit
+        tick = Decimal(str(resting_stock.tick_size))
+        reference_px = Decimal(str(current_ref.fundamental_ref_price or 0))
+        assert reference_px > 0
+        resting_limit = ((reference_px * Decimal("0.5")) / tick).to_integral_value(
+            rounding="ROUND_FLOOR"
+        ) * tick
+        assert resting_limit > 0
     resting = await api_client.post(f"/api/v1/games/{game_id}/orders",
         headers={"Authorization": f"Bearer {player_tokens[0]}"},
         json={"symbol": symbol, "intent": "BUY_LONG", "price_type": "LIMIT",

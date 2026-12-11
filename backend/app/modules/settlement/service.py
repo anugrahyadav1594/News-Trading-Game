@@ -89,6 +89,52 @@ async def start_main_trading(
             await join_and_initialize_participant(session, game_id=game_id, user=player)
 
     stocks = (await session.execute(select(Stock).where(Stock.game_id == game_id))).scalars().all()
+
+    # ------------------------------------------------------------------
+    # CSV-DRIVEN MARKET ONLY.
+    #
+    # A playable session must be backed by validated datasets. Two refusals happen
+    # here, before any money or position is touched, so a misconfigured session can
+    # never start and then fail halfway through:
+    #
+    #   1. the file's own continuity (a spliced or mis-sorted dataset would hand
+    #      every participant a jump the source never contained);
+    #   2. an instrument with no dataset mapping at all. There is no synthetic
+    #      fallback any more, so such an instrument has no prices to replay and the
+    #      session must not pretend otherwise.
+    #
+    # Both are administrator-facing validation errors with a precise reason.
+    # ------------------------------------------------------------------
+    from app.modules.market_data.configure import unreviewed_continuity_blocks
+
+    blocking = await unreviewed_continuity_blocks(session, game)
+    if blocking:
+        detail = "; ".join(
+            f"{item['symbol']}: {item['gap_count']} gap(s), worst {item['worst_severity']} "
+            f"({item['max_abs_gap_pct']}% max), {item['sequence_hole_count']} sequence hole(s)"
+            for item in blocking
+        )
+        raise InvalidGamePhaseError(
+            "The mapped market dataset is not continuous enough to start a session: "
+            f"{detail}. Review the continuity report in the administrator panel."
+        )
+
+    # Every playable instrument must replay a validated dataset. Without one there
+    # is nothing to replay: the synthetic fallback is gone, so an unmapped stock
+    # would sit on a flat opening price forever while participants traded against it.
+    from app.modules.market_data.configure import instrument_uses_market_data
+
+    unmapped: list[str] = []
+    for stock in stocks:
+        if not await instrument_uses_market_data(session, game_id=game.id, stock_id=stock.id):
+            unmapped.append(stock.symbol)
+    if unmapped:
+        raise InvalidGamePhaseError(
+            "Cannot start the session: no CSV dataset is mapped for "
+            f"{', '.join(sorted(unmapped))}. Map a validated dataset to every stock in "
+            "the administrator panel before starting."
+        )
+
     if game.scenario_id is not None:
         try:
             await initialize_game_scenario(session, game=game, now=now)

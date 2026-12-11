@@ -79,6 +79,9 @@ async def _setup_active_game_with_players(session, n_players: int = 3):
     # These regression cases deliberately exercise preserved legacy CDA games.
     game.scenario_id = None
     game.scenario_seed = None
+    from tests.conftest import map_datasets_for_game
+
+    await map_datasets_for_game(session, game)
     await start_main_trading(session, game.id, admin_user=admin)
     return game, admin, users, seats
 

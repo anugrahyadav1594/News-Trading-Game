@@ -107,6 +107,54 @@ async def ensure_demo_tournament_seeded(session: AsyncSession) -> None:
         await join_and_initialize_participant(session, game_id=live_game.id, user=u)
         await join_and_initialize_participant(session, game_id=lobby_game.id, user=u)
 
+    # A playable session replays validated CSV data, so the demo games are mapped
+    # to the shipped five sets before they start. Without this the seeder would
+    # create a running tournament with nothing to replay -- which the start gate
+    # now refuses (correctly).
+    from app.modules.market_data.configure import assign_dataset
+    from app.modules.market_data.ingestion import DEFAULT_HISTORICAL_DIR, import_market_data_directory
+    from app.models.market import MarketDataRecord, MarketDataSet
+    from app.models.stock import Stock
+
+    await import_market_data_directory(session, DEFAULT_HISTORICAL_DIR)
+    datasets = list(
+        (
+            await session.execute(select(MarketDataSet).order_by(MarketDataSet.source_filename))
+        )
+        .scalars()
+        .all()
+    )
+    for demo_game in (live_game, lobby_game):
+        stocks = list(
+            (
+                await session.execute(
+                    select(Stock).where(Stock.game_id == demo_game.id).order_by(Stock.symbol)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for index, stock in enumerate(stocks):
+            if not datasets:
+                break
+            dataset = datasets[index % len(datasets)]
+            has_rows = (
+                await session.execute(
+                    select(MarketDataRecord.id)
+                    .where(MarketDataRecord.dataset_id == dataset.id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none() is not None
+            if not has_rows:
+                continue
+            await assign_dataset(
+                session,
+                game=demo_game,
+                symbol=stock.symbol,
+                dataset_id=dataset.id,
+                historical_record_count=80,
+            )
+
     # Starting this game persists its complete seeded trajectory and its
     # scenario-aligned news schedule. The worker advances both independently
     # of connected players; the seed process does not create executions.

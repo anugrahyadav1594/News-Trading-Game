@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.decimal_utils import ZERO, to_dec
@@ -54,9 +54,13 @@ from app.models.enums import (
     OrderStatus,
 )
 from app.models.game import Game, GameParticipant
+from app.modules.matching.liquidity import (
+    CloseLiquidityDecision,
+    decide_close_liquidity,
+)
 from app.models.market import MarketReferencePrice
 from app.models.order import Order, OrderExecution
-from app.models.portfolio import PlayerStockHolding
+from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.shorting import ShortPosition
 from app.models.stock import Stock
 from app.modules.accounting.service import compute_participant_valuation
@@ -89,6 +93,9 @@ class SquareOffResult:
     position_side: str | None = None
     long_position_quantity_after: int = 0
     short_position_quantity_after: int = 0
+    #: The close-liquidity policy that governed this execution. Reported so the
+    #: receipt states WHY the fill was (or was not) complete.
+    liquidity: CloseLiquidityDecision | None = None
     idempotent_replay: bool = False
     warnings: list[str] = field(default_factory=list)
     portfolio: dict = field(default_factory=dict)
@@ -121,6 +128,7 @@ class SquareOffResult:
             "position_side": self.position_side or self.side,
             "long_position_quantity_after": self.long_position_quantity_after,
             "short_position_quantity_after": self.short_position_quantity_after,
+            "liquidity": self.liquidity.as_payload() if self.liquidity is not None else None,
             "fully_closed": self.net_position_quantity == 0,
             "idempotent_replay": self.idempotent_replay,
             "warnings": list(self.warnings),
@@ -141,6 +149,20 @@ def position_id_for(game_id: uuid.UUID, stock_id: uuid.UUID, side: str) -> str:
     and guessing from a net quantity is exactly the bug this replaces.
     """
     return f"{game_id.hex[:8]}:{stock_id.hex[:8]}:{(side or '').upper()}"
+
+
+def _position_side_hint(
+    position_side: str | None, expected_side: str | None, position_id: str | None
+) -> str | None:
+    """The side a request names, from the explicit field or the position id."""
+    wanted = (position_side or expected_side or "").strip().upper() or None
+    if wanted in ("LONG", "SHORT"):
+        return wanted
+    if position_id:
+        tail = position_id.strip().upper().rsplit(":", 1)[-1]
+        if tail in ("LONG", "SHORT"):
+            return tail
+    return None
 
 
 def _position_quantities(holding, short_pos) -> tuple[int, int]:
@@ -215,16 +237,87 @@ def resolve_position_side(
     raise OrderValidationError(f"No open {symbol} position to square off.")
 
 
-def square_off_client_order_id(*, game_id: uuid.UUID, participant_id: uuid.UUID,
-                               stock_id: uuid.UUID, side: str, quantity: int) -> str:
-    """Deterministic key: one square-off per (position, quantity).
+def square_off_client_order_id(
+    *,
+    game_id: uuid.UUID,
+    participant_id: uuid.UUID,
+    stock_id: uuid.UUID,
+    side: str,
+    quantity: int,
+    lifecycle_anchor: int = 0,
+) -> str:
+    """Deterministic key: one square-off per *position lifecycle*.
 
-    Two clicks on the same fully-open position produce the same key, so the
-    exchange's own idempotency guard returns the first order instead of executing
-    a second time. Once the position is closed (or reduced to a different
-    quantity) a later request naturally maps to a different key.
+    The key has to do two opposite jobs, and the previous version could only do
+    one of them:
+
+    * a retry, a double click or a client timeout must resolve to the SAME key, so
+      the engine's idempotency guard replays the first close instead of executing
+      a second one;
+    * a genuinely new close must resolve to a DIFFERENT key, even when it closes
+      the same instrument, on the same side, for the same quantity.
+
+    ``(game, participant, stock, side, quantity)`` alone cannot express that: a
+    participant who closes 100 shares, re-buys 100 and closes again produces an
+    identical key, so the second close silently replays the first one's receipt
+    and the new position is never closed.
+
+    ``lifecycle_anchor`` is what separates the two cases. It is the sequence number
+    of the position's *own* creation -- the most recent fill that opened quantity
+    on this side. Within one lifecycle that number cannot change, so a retry
+    reproduces the key exactly. A new lifecycle always has a later anchor, so it
+    can never collide with the previous close.
     """
-    return f"SQOFF-{game_id.hex[:8]}-{participant_id.hex[:8]}-{stock_id.hex[:8]}-{side}-{quantity}"
+    base = (
+        f"SQOFF-{game_id.hex[:8]}-{participant_id.hex[:8]}-{stock_id.hex[:8]}-{side}-{quantity}"
+    )
+    # Anchor 0 is the "no position history" case (a legacy row with no fills at
+    # all). It is kept out of the suffix so these keys stay byte-identical to the
+    # ones earlier versions produced, which keeps any in-flight retry valid.
+    return base if lifecycle_anchor <= 0 else f"{base}-L{int(lifecycle_anchor)}"
+
+
+def _tick_for(stock) -> Decimal:
+    """Tick size of an instrument, with the exchange default when unset."""
+    raw = getattr(stock, "tick_size", None)
+    tick = to_dec(raw) if raw is not None else ZERO
+    return tick if tick > ZERO else Decimal("0.05")
+
+
+async def lifecycle_anchor_for(
+    session: AsyncSession,
+    *,
+    participant_id: uuid.UUID,
+    stock_id: uuid.UUID,
+    side: str,
+) -> int:
+    """Sequence number of the latest execution that opened quantity on ``side``.
+
+    A LONG book is opened by a BUY_LONG fill and a SHORT book by a SHORT_SELL
+    fill; these are the only two events that start a new lifecycle. The anchor is
+    read from ``order_executions`` (the immutable per-fill record) rather than from
+    an order's mutable status, so a partially filled opening order still yields a
+    stable value and a closed-and-reopened position always yields a new one.
+
+    Returns 0 when there is no such execution, which is only possible for a
+    position seeded without a fill (legacy/demo allocation); those keys fall back
+    to the pre-lifecycle format.
+    """
+    opening_intent = (
+        OrderIntent.BUY_LONG.value if (side or "").upper() == "LONG" else OrderIntent.SHORT_SELL.value
+    )
+    value = (
+        await session.execute(
+            select(func.max(Order.sequence_num))
+            .join(OrderExecution, OrderExecution.order_id == Order.id)
+            .where(
+                OrderExecution.game_participant_id == participant_id,
+                OrderExecution.stock_id == stock_id,
+                OrderExecution.intent == opening_intent,
+            )
+        )
+    ).scalar_one_or_none()
+    return int(value) if value is not None else 0
 
 
 async def _load_position(session: AsyncSession, *, participant_id: uuid.UUID, stock_id: uuid.UUID):
@@ -295,6 +388,162 @@ async def _realized_pnl_for_order(session: AsyncSession, *, order_id: uuid.UUID,
     return to_dec(sum((to_dec(r) for r in rows), start=ZERO))
 
 
+async def _replay_exact_square_off(
+    session: AsyncSession,
+    *,
+    game: Game,
+    participant_id: uuid.UUID,
+    stock,
+    symbol_norm: str,
+    requested_side: str | None,
+    requested_position_id: str | None,
+) -> SquareOffResult | None:
+    """Return the receipt of *this exact* close if it already ran, else ``None``.
+
+    Called only when the book is already flat. The question is narrow: "did the
+    close identified by this request already execute?" -- never "was there any
+    close recently?".
+
+    How the identity is recovered without the position to read a quantity from:
+
+    1. the side comes from the request (or from ``position_id``); when neither is
+       given both sides are considered;
+    2. the lifecycle anchor for that side is recomputed from the fill history, and
+       it is *still* the anchor of the closed position because closing a book does
+       not create an opening fill;
+    3. each candidate square-off order is re-hashed from its own quantity and that
+       same anchor. Only an order whose key reproduces exactly is replayed.
+
+    Because an older lifecycle has a different anchor, its order can never satisfy
+    step 3. That is what stops a receipt for a previous position being returned for
+    a new request -- the failure the 120-second lookup caused.
+    """
+    candidates: list[str] = []
+    hint = (requested_side or "").strip().upper()
+    if requested_position_id:
+        tail = requested_position_id.strip().upper().rsplit(":", 1)[-1]
+        if tail in ("LONG", "SHORT") and not hint:
+            hint = tail
+    if hint in ("LONG", "SHORT"):
+        candidates = [hint]
+    else:
+        candidates = ["LONG", "SHORT"]
+
+    for side in candidates:
+        anchor = await lifecycle_anchor_for(
+            session, participant_id=participant_id, stock_id=stock.id, side=side
+        )
+        if anchor <= 0:
+            # No opening fill on record, so this position was seeded rather than
+            # traded. Its closes were keyed without an anchor; fall through to the
+            # un-anchored key below.
+            anchor = 0
+        closing_side = OrderSide.SELL.value if side == "LONG" else OrderSide.BUY.value
+        # Candidate closes on this instrument and side. The key is verified below,
+        # so this list only has to be wide enough to contain the real one; it is
+        # ordered newest-first because a retry follows its close immediately.
+        recent = (
+            await session.execute(
+                select(Order)
+                .where(
+                    Order.game_participant_id == participant_id,
+                    Order.stock_id == stock.id,
+                    Order.side == closing_side,
+                )
+                .order_by(Order.sequence_num.desc())
+                .limit(50)
+            )
+        ).scalars().all()
+        for order in recent:
+            expected = square_off_client_order_id(
+                game_id=game.id,
+                participant_id=participant_id,
+                stock_id=stock.id,
+                side=closing_side,
+                quantity=int(order.quantity),
+                lifecycle_anchor=anchor,
+            )
+            # ``remark`` is written after the engine returns (it is a label on the
+            # receipt, not part of the submission), so it is not used to select the
+            # candidate. The client order id is the identity, and it must match
+            # exactly -- that is the whole point of the anchor.
+            if expected != order.client_order_id:
+                continue
+            if order.remark not in (None, SQUARE_OFF_REMARK):
+                continue
+            # A close that did not execute must not be reported as one.
+            if order.filled_quantity <= 0:
+                continue
+            realized = await _realized_pnl_for_order(
+                session, order_id=order.id, participant_id=participant_id
+            )
+            # Read the books as they are NOW rather than assuming both are flat: a
+            # retry of a long close must report the short that is still open, or the
+            # receipt would tell the participant they are flat when they are not.
+            holding_now, short_now = await _load_position(
+                session, participant_id=participant_id, stock_id=stock.id
+            )
+            long_now, short_now_qty = _position_quantities(holding_now, short_now)
+            closed_side_after = long_now if side == "LONG" else short_now_qty
+
+            # A replay reports the SAME published policy the original close used,
+            # recomputed from the current quote. A retry must never look like a
+            # different decision, and it must never look like a fresh fill either.
+            replay_ref = (
+                await session.execute(
+                    select(MarketReferencePrice).where(
+                        MarketReferencePrice.game_id == game.id,
+                        MarketReferencePrice.stock_id == stock.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            replay_liquidity = decide_close_liquidity(
+                side=side,
+                quantity=int(order.quantity),
+                best_bid=(
+                    to_dec(replay_ref.best_bid)
+                    if replay_ref is not None and replay_ref.best_bid is not None
+                    else None
+                ),
+                best_ask=(
+                    to_dec(replay_ref.best_ask)
+                    if replay_ref is not None and replay_ref.best_ask is not None
+                    else None
+                ),
+                reference_price=(
+                    to_dec(replay_ref.fundamental_ref_price)
+                    if replay_ref is not None and replay_ref.fundamental_ref_price is not None
+                    else None
+                ),
+                tick=_tick_for(stock),
+            )
+            return SquareOffResult(
+                symbol=symbol_norm,
+                side=side,
+                closing_side=order.side,
+                intent=order.intent,
+                order=serialize_order(order, stock.symbol),
+                requested_quantity=order.quantity,
+                filled_quantity=order.filled_quantity,
+                remaining_quantity=order.remaining_quantity,
+                average_price=(
+                    to_dec(order.avg_fill_price) if order.avg_fill_price is not None else None
+                ),
+                realized_pnl=realized,
+                net_position_quantity=closed_side_after,
+                position_id=order.position_id or position_id_for(game.id, stock.id, side),
+                position_side=side,
+                long_position_quantity_after=long_now,
+                short_position_quantity_after=short_now_qty,
+                idempotent_replay=True,
+                portfolio=await _portfolio_snapshot(
+                    session, game=game, participant_id=participant_id
+                ),
+                liquidity=replay_liquidity,
+            )
+    return None
+
+
 async def square_off_position(
     session: AsyncSession,
     *,
@@ -322,9 +571,17 @@ async def square_off_position(
     if game is None:
         raise ResourceNotFoundError("Game not found.")
 
+    # The instrument row is taken FOR UPDATE here, before any position row, so the
+    # canonical lock order (game -> stock -> portfolio -> holding -> short -> pool)
+    # holds. It previously read the stock without a row lock and only then took the
+    # advisory matching lock, which let another transaction lock the holding first
+    # and then wait on this instrument -- the classic ABBA deadlock. Taking the row
+    # lock up front makes the order the same in every path that closes or opens.
     stock = (
         await session.execute(
-            select(Stock).where(Stock.game_id == game_id, Stock.symbol == symbol_norm)
+            select(Stock)
+            .where(Stock.game_id == game_id, Stock.symbol == symbol_norm)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if stock is None:
@@ -357,6 +614,22 @@ async def square_off_position(
             "the position cannot be squared off right now."
         )
 
+    # Cash and positions are locked in the canonical order: portfolio, then the long
+    # holding, then the short. The close reports a portfolio snapshot and the nested
+    # order entry locks these same rows, so taking them here -- in the right order --
+    # is what keeps two concurrent closes from interleaving differently from an
+    # ordinary BUY. Skipping it let the nested entry lock the portfolio AFTER this
+    # function had already locked the short position.
+    await session.execute(
+        select(PlayerPortfolio)
+        .where(
+            PlayerPortfolio.game_participant_id == participant_id,
+            PlayerPortfolio.game_id == game_id,
+        )
+        .with_for_update()
+    )
+
+
     holding, short_pos = await _load_position(session, participant_id=participant_id, stock_id=stock.id)
 
     long_qty = (
@@ -364,55 +637,41 @@ async def square_off_position(
     )
     short_qty = int(short_pos.borrowed_shares) if short_pos is not None else 0
 
+    # ------------------------------------------------------------------
+    # Already flat on the requested side? Then this is either a retry of a close
+    # that succeeded (replay its receipt, execute nothing) or a request against a
+    # position that does not exist (refuse).
+    #
+    # The exact operation identity decides between the two. The previous
+    # implementation looked up "any square-off on this instrument in the last 120
+    # seconds", which is not an identity: it could return a receipt for a
+    # *different* position lifecycle and report a successful close that never
+    # happened for this request.
+    #
+    # This runs when the named side is flat, even if the OTHER book is still open:
+    # a double click on a long close must replay the long receipt rather than fail
+    # because a short happens to exist. When no side is named, both books must be
+    # flat before a replay is considered -- otherwise the request is ambiguous and
+    # ``resolve_position_side`` below is the right place to refuse it.
+    # ------------------------------------------------------------------
+    requested = _position_side_hint(position_side, expected_side, position_id)
+    side_is_flat = (
+        (requested == "LONG" and long_qty <= 0)
+        or (requested == "SHORT" and short_qty <= 0)
+    )
+    if side_is_flat or (long_qty <= 0 and short_qty <= 0):
+        replayed = await _replay_exact_square_off(
+            session,
+            game=game,
+            participant_id=participant_id,
+            stock=stock,
+            symbol_norm=symbol_norm,
+            requested_side=requested,
+            requested_position_id=position_id,
+        )
+        if replayed is not None:
+            return replayed
     if long_qty <= 0 and short_qty <= 0:
-        # A double click, or a retry that raced the first close to completion, finds the
-        # position already flat. Replay the receipt of the close that just happened
-        # instead of reporting an error or (worse) trading again.
-        recent = (
-            await session.execute(
-                select(Order)
-                .where(
-                    Order.game_participant_id == participant_id,
-                    Order.stock_id == stock.id,
-                    Order.remark == SQUARE_OFF_REMARK,
-                    Order.created_at >= datetime.now(timezone.utc) - timedelta(seconds=120),
-                )
-                .order_by(Order.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if recent is not None:
-            realized = await _realized_pnl_for_order(
-                session, order_id=recent.id, participant_id=participant_id
-            )
-            replayed_side = (
-                "LONG"
-                if (recent.position_side or "").upper() == "LONG"
-                else "SHORT"
-                if (recent.position_side or "").upper() == "SHORT"
-                # Legacy row without the column: a close that SOLD was a long.
-                else "LONG"
-                if recent.side == OrderSide.SELL.value
-                else "SHORT"
-            )
-            return SquareOffResult(
-                symbol=symbol_norm,
-                side=replayed_side,
-                closing_side=recent.side,
-                intent=recent.intent,
-                order=serialize_order(recent, stock.symbol),
-                requested_quantity=recent.quantity,
-                filled_quantity=recent.filled_quantity,
-                remaining_quantity=recent.remaining_quantity,
-                average_price=to_dec(recent.avg_fill_price) if recent.avg_fill_price is not None else None,
-                realized_pnl=realized,
-                net_position_quantity=0,
-                position_id=recent.position_id
-                or position_id_for(game_id, stock.id, replayed_side),
-                position_side=replayed_side,
-                idempotent_replay=True,
-                portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
-            )
         raise OrderValidationError(f"No open {symbol_norm} position to square off.")
 
     # ------------------------------------------------------------------
@@ -514,12 +773,60 @@ async def square_off_position(
             },
         )
 
+    # The close is identified by the position lifecycle it is closing, not just by
+    # its shape. ``lifecycle_anchor`` is the sequence number of the fill that opened
+    # this book, which is stable across retries of the same close and different for
+    # a close of a position opened later. This is what makes item 11 of the
+    # phase-7 matrix correct: close, reopen the same quantity, close again.
+    lifecycle_anchor = await lifecycle_anchor_for(
+        session,
+        participant_id=participant_id,
+        stock_id=stock.id,
+        side=label,
+    )
     client_oid = square_off_client_order_id(
         game_id=game_id,
         participant_id=participant_id,
         stock_id=stock.id,
         side=position_side_enum,
         quantity=quantity,
+        lifecycle_anchor=lifecycle_anchor,
+    )
+
+    # Read the live quote while holding the instrument lock. It is read BEFORE the
+    # idempotency pre-check so a replay and a fresh close are priced by the same
+    # policy against the same row, and the receipt can say "this is the price you
+    # saw" rather than a stale mark.
+    ref_row = (
+        await session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game_id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    # Apply the published close-liquidity policy. It is the same pure function the
+    # preview used, so the confirmation dialog and this receipt cannot disagree.
+    liquidity = decide_close_liquidity(
+        side=label,
+        quantity=quantity,
+        best_bid=(
+            to_dec(ref_row.best_bid)
+            if ref_row is not None and ref_row.best_bid is not None
+            else None
+        ),
+        best_ask=(
+            to_dec(ref_row.best_ask)
+            if ref_row is not None and ref_row.best_ask is not None
+            else None
+        ),
+        reference_price=(
+            to_dec(ref_row.fundamental_ref_price)
+            if ref_row is not None and ref_row.fundamental_ref_price is not None
+            else None
+        ),
+        tick=_tick_for(stock),
     )
 
     # Idempotency pre-check: a replayed request gets the original order back and
@@ -567,18 +874,23 @@ async def square_off_position(
                 else []
             ),
             portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
+            liquidity=liquidity,
         )
 
-    # Re-read the live quote while holding the instrument lock so the response can
-    # report the price the participant actually saw, not a stale mark.
-    ref_row = (
-        await session.execute(
-            select(MarketReferencePrice).where(
-                MarketReferencePrice.game_id == game_id,
-                MarketReferencePrice.stock_id == stock.id,
-            )
+    if not liquidity.fully_fillable and liquidity.expected_fill_quantity <= 0:
+        # Nothing can be closed at a price the policy accepts. Refuse with the
+        # reason instead of submitting an order that is certain to be cancelled.
+        raise PositionSharesReservedError(
+            f"The {label} position in {symbol_norm} cannot be closed right now: "
+            f"{', '.join(liquidity.reasons) or 'no executable price'}.",
+            details={
+                "symbol": symbol_norm,
+                "position_side": label,
+                "position_quantity": quantity,
+                "remediation": "RETRY_WHEN_QUOTED",
+                "liquidity": liquidity.as_payload(),
+            },
         )
-    ).scalar_one_or_none()
 
     req = PlaceOrderRequest(
         symbol=symbol_norm,
@@ -680,6 +992,7 @@ async def square_off_position(
         warnings=warnings,
         portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
         trades=list(notices or []),
+        liquidity=liquidity,
     )
 
 
@@ -702,6 +1015,9 @@ class SquareOffQuote:
     position_id: str | None = None
     execution: str = "MARKET (IMMEDIATE)"
     remark: str = SQUARE_OFF_REMARK
+    #: The published close-liquidity policy applied to this preview, so the dialog
+    #: and the execution that follows it quote the same fill and the same price.
+    liquidity: CloseLiquidityDecision | None = None
 
     def as_payload(self) -> dict:
         return {
@@ -722,6 +1038,7 @@ class SquareOffQuote:
             "execution": self.execution,
             "remark": self.remark,
             "price_is_indicative": True,
+            "liquidity": self.liquidity.as_payload() if self.liquidity is not None else None,
         }
 
 
@@ -786,6 +1103,35 @@ async def quote_square_off(
         )
 
     spread = to_dec(best_ask - best_bid) if best_bid is not None and best_ask is not None else None
+
+    # The published close-liquidity policy decides the fill and the price. The
+    # preview must never promise something the execution would not do, so both
+    # paths call the same pure function.
+    liquidity = decide_close_liquidity(
+        side=label,
+        quantity=quantity,
+        best_bid=best_bid,
+        best_ask=best_ask,
+        reference_price=(
+            to_dec(ref_row.fundamental_ref_price)
+            if ref_row is not None and ref_row.fundamental_ref_price is not None
+            else None
+        ),
+        tick=_tick_for(stock),
+    )
+    if liquidity.price is not None:
+        # Quote the policy price, not the raw touch: these must agree.
+        estimated = liquidity.price
+        if label == "LONG":
+            unrealized = to_dec((estimated - to_dec(holding.avg_entry_price)) * Decimal(quantity)) \
+                if holding is not None else ZERO
+        else:
+            unrealized = (
+                to_dec((to_dec(short_pos.weighted_avg_open_price) - estimated) * Decimal(quantity))
+                if short_pos is not None
+                else ZERO
+            )
+
     return SquareOffQuote(
         symbol=symbol_norm,
         side=label,
@@ -800,4 +1146,5 @@ async def quote_square_off(
         unrealized_pnl=unrealized,
         net_position_quantity=quantity,
         position_id=position_id_for(game_id, stock.id, label),
+        liquidity=liquidity,
     )
