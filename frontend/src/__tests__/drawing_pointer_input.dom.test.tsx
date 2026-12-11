@@ -26,6 +26,15 @@ import { asSeries, EPOCH_MS, fakeChart, fakeSeries } from "./helpers/fakeChart";
 
 const SCOPE = { participantId: "p1", gameId: "g1", symbol: "RELIANCE" };
 
+/**
+ * jsdom lays nothing out, so every element reports a zero size. The overlay now sizes
+ * itself from its host element (that is how it knows the height of the *plot*, as
+ * opposed to the time-axis strip), so give the tree a real box. The numbers match the
+ * chart fake's axes: 800 x 320, with the price scale already excluded from the width.
+ */
+Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 800 });
+Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 320 });
+
 let container: HTMLDivElement;
 let root: Root;
 let layer: React.RefObject<DrawingLayerHandle | null>;

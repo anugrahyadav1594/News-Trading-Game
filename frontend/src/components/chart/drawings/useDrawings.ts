@@ -57,12 +57,6 @@ export interface DrawingController {
   unavailableReason: string | null;
 }
 
-export interface DrawingUiState {
-  panelOpen: boolean;
-  activeTool: DrawingTool | null;
-  selectedId: string | null;
-}
-
 /**
  * Bind the drawing store to the current instrument.
  *

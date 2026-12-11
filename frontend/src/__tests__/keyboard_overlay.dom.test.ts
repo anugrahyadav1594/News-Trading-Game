@@ -37,7 +37,7 @@ const CTX: OrderEntryContext = {
 const TEXT_ENTRY_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 
 /**
- * Mirrors KeyboardOrderEntry: one global-shortcut listener followed by the
+ * Mirrors KeyboardShortcutHost: one global-shortcut listener followed by the
  * overlay's typed-character listener, both capture-phase on window.
  */
 function mount(initial: OrderEntrySnapshot = initialOrderEntry()) {

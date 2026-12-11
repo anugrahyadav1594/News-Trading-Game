@@ -17,7 +17,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { IChartApi, ISeriesApi } from "lightweight-charts";
 import { DrawingToolbar } from "./DrawingToolbar";
-import { DrawingPanel } from "./DrawingPanel";
 import { DrawingLayer, type DrawingLayerHandle } from "./DrawingLayer";
 import { useDrawings } from "./useDrawings";
 import { useDrawingUiStore } from "@/store/drawingUiStore";
@@ -36,15 +35,17 @@ export interface DrawingSurfaceProps {
 export interface DrawingHandle {
   toolbar: React.ReactNode;
   overlay: React.ReactNode;
-  /** The desktop/mobile panel, which the host positions over the chart card. */
-  panel: React.ReactNode;
   /**
-   * True while the desktop panel is open, so the host can reserve its width instead of
-   * letting it cover the candles. Reserving the width resizes the chart container, which
-   * the chart already handles (a ResizeObserver that calls `applyOptions({width})`) —
-   * the instance is not re-created and, because the visible range is locked on resize,
-   * the viewport is preserved.
+   * The panel node. Always `null` now: the drawing panel is docked in the terminal's
+   * left column (`DrawingsSidebar`) rather than beside the candles.
+   *
+   * `panel` and `panelOpen` are kept in the handle so the chart's JSX does not have to
+   * change shape, and so nothing that reads them breaks. The chart no longer reserves
+   * width for the panel — that width was being taken off the plotting area at exactly
+   * the moment a participant needed it to place a line.
    */
+  panel: React.ReactNode;
+  /** Retained for compatibility; always `false`. The chart is never resized by this. */
   panelOpen: boolean;
   /** True while a drawing tool owns the pointer, so the host can stop its own handlers. */
   drawingMode: boolean;
@@ -58,7 +59,7 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
   const controller = useDrawings();
   /*
    * Tool / selection / panel visibility live in a dedicated UI store, not here: the
-   * docked panel in the terminal's right column has to arm the same tool, and passing
+   * docked panel in the terminal's left column has to arm the same tool, and passing
    * callbacks down through the page layout to reach it would be worse than a 40-line
    * store. It is deliberately separate from both the market store and the drawing store,
    * so toggling a tool re-renders nothing else.
@@ -236,25 +237,18 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
     />
   );
 
-  const panel = panelOpen ? (
-    <DrawingPanel
-      open={panelOpen}
-      drawings={controller.drawings}
-      selectedId={selectedId}
-      activeTool={activeTool}
-      onPickTool={(tool) => pickTool(tool)}
-      onSelectDrawing={setSelectedId}
-      onDeleteDrawing={(id) => {
-        controller.remove(id);
-        if (id === selectedId) setSelectedId(null);
-      }}
-      onToggleVisibility={(id) => controller.toggleVisibility(id)}
-      onStyleChange={(id, patch) => controller.setStyle(id, patch)}
-      onClose={() => setPanelOpen(false)}
-    />
-  ) : null;
-
-  return { toolbar, overlay, panel, panelOpen, drawingMode: activeTool !== null };
+  /*
+   * NO PANEL HERE.
+   *
+   * `panelOpen` still drives the toolbar's Draw button (and the Escape handler), but the
+   * panel itself is rendered by `DrawingsSidebar` in the terminal's left column. Both
+   * read the same `drawingUiStore`, so the chart's icon still toggles the panel — it is
+   * simply on the other side of the screen, where opening it costs the chart nothing.
+   *
+   * Returning `null` (and `panelOpen: false`) is what guarantees the chart never
+   * shrinks: the host has no panel node to position and no width to reserve.
+   */
+  return { toolbar, overlay, panel: null, panelOpen: false, drawingMode: activeTool !== null };
 }
 
 /** Convenience wrapper for callers that do not need the slots. */

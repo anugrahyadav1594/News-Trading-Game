@@ -5,8 +5,8 @@
  * clock) nor drawing data (it must not be persisted, and it must not join the undo
  * history — pressing undo should not un-arm a tool). Keeping it separate means:
  *
- *   • the chart host does not own it, so a second entry point (the docked panel in the
- *     terminal's right column) can arm the same tool without prop-drilling through the
+ *   • the chart host does not own it, so a second entry point (the panel docked in the
+ *     terminal's left column) can arm the same tool without prop-drilling through the
  *     layout;
  *   • arming a tool cannot re-render anything that subscribes to drawings or to the market,
  *     because neither store is written when the tool changes.
@@ -22,7 +22,10 @@ export interface DrawingUiState {
   /** Armed tool, or null for cursor/navigation mode. */
   activeTool: DrawingTool | null;
   selectedId: string | null;
-  /** Desktop sheet / mobile bottom sheet inside the chart card. */
+  /**
+   * Whether the drawing tools panel is showing. It is rendered by `DrawingsSidebar` in
+   * the terminal's left column; the chart's own Draw button toggles the same flag.
+   */
   panelOpen: boolean;
   arm: (tool: DrawingTool | null) => void;
   select: (id: string | null) => void;

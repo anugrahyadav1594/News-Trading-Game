@@ -44,7 +44,7 @@ export interface DrawingPanelProps {
   onStyleChange: (id: string, patch: Partial<Drawing["style"]>) => void;
   /**
    * Render as the body of a card instead of a positioned sheet. Used by the docked
-   * `DrawingsCard` in the terminal's right column, which must not pop a modal over the
+   * `DrawingsSidebar` in the terminal's left column, which must not pop a modal over the
    * page.
    */
   inline?: boolean;

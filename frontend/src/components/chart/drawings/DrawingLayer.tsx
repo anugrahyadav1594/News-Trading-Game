@@ -45,6 +45,7 @@ import {
   type Pt,
 } from "@/lib/drawings/geometry";
 import { reduceInteraction, shouldCapturePointer, type InteractionEvent, type InteractionState } from "@/lib/drawings/interaction";
+import { CANDLE_RECORD_EPOCH as CANDLE_EPOCH, SECONDS_PER_CANDLE as CANDLE_SECONDS } from "@/lib/format";
 import type { Drawing, DrawingTool } from "@/lib/drawings/types";
 
 /** What the parent needs from the overlay besides rendering. */
@@ -74,8 +75,6 @@ export interface DrawingLayerProps {
   /** The tool was consumed (completed or cancelled): the parent may disarm it. */
   onToolConsumed: () => void;
   onInteractionChange?: (state: InteractionState) => void;
-  /** Extra bottom padding so drawings do not sit under the time axis. */
-  bottomInset?: number;
 }
 
 /**
@@ -93,9 +92,13 @@ const asLogical = (index: number): Logical => index as unknown as Logical;
  * without the epoch would silently shift every drawing by ~square-root-of-years worth of
  * bars — the kind of error that looks fine on a test fixture and is wrong on screen. This
  * is asserted in `drawing_geometry.test.ts`.
+ *
+ * The two values are shared with the rest of the app (`lib/format`) and aliased locally
+ * with short names because the projection reads them on every repaint.
  */
-const CANDLE_RECORD_EPOCH = 946684800;
-const SECONDS_PER_CANDLE = 10;
+const CANDLE_RECORD_EPOCH = CANDLE_EPOCH;
+const SECONDS_PER_CANDLE = CANDLE_SECONDS;
+
 const barIndexOf = (time: number) => Math.round((time - CANDLE_RECORD_EPOCH) / SECONDS_PER_CANDLE);
 
 const HANDLE_RADIUS = 4.5;
@@ -126,7 +129,6 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
     onEditEnd,
     onToolConsumed,
     onInteractionChange,
-    bottomInset = 0,
   },
   ref,
 ) {
@@ -160,28 +162,48 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
   const buildProjection = useCallback((): Projection | null => {
     if (!chart || !series) return null;
     const timeScale = chart.timeScale();
-    const width = timeScale.width();
-    const height = timeScale.height();
-    if (!width || !height) return null;
+    /*
+     * THE PLOTTING BOX, DERIVED FROM THE LIBRARY'S OWN NUMBERS.
+     *
+     * `timeScale().width()` is the width of the **pane** (the grid the candles are
+     * painted on, excluding the price axis) and `timeScale().height()` is the height
+     * of the **time axis strip** — the little ruler under the pane. It is NOT the
+     * chart's height.
+     *
+     * That distinction was the vertical-line bug: the overlay used `height()` as if it
+     * were the plotting height, so a vertical line was clipped to the ~28 px of the
+     * ruler and appeared as a short stub at the very top of the chart instead of a line
+     * spanning the plot. The pane is the host element's height minus that strip,
+     * because the overlay is positioned `inset-0` over exactly the chart element.
+     *
+     * If the numbers are ever inconclusive (a chart that has not been laid out yet), fall
+     * back to the measured host so a line is still drawn at a sensible size rather than
+     * vanishing.
+     */
+    const paneWidth = timeScale.width();
+    const axisStripHeight = timeScale.height();
+    const hostHeight = hostRef.current?.clientHeight ?? 0;
+    const overlayHeight = size.height || hostHeight;
+    if (!paneWidth || !overlayHeight) return null;
 
-    // The overlay's box is the visible plotting area. Deriving it from the time scale
-    // rather than from `bounds` is what makes a horizontal line stop at the axis instead
-    // of running under it, and what makes it correct on a phone.
+    // A visible time axis is 20-40 px; anything that is not a plausible strip means the
+    // chart has not finished its first layout, so do not subtract it yet.
+    const strip = axisStripHeight > 0 && axisStripHeight < overlayHeight / 2 ? axisStripHeight : 0;
+    const plotHeight = Math.max(1, overlayHeight - strip);
+
+    // The overlay's origin is the chart element's top-left corner, which is also the
+    // pane's top-left corner (the price scale lives to the right of the pane, not to
+    // its left), so the pane spans x ∈ [0, paneWidth] and y ∈ [0, plotHeight].
     const visible = timeScale.getVisibleLogicalRange();
     let leftPx = 0;
-    let rightPx = width;
     if (visible) {
       const fromX = timeScale.logicalToCoordinate(asLogical(visible.from));
-      const toX = timeScale.logicalToCoordinate(asLogical(visible.to));
-      if (fromX !== null && toX !== null) {
-        leftPx = Math.max(0, fromX);
-        rightPx = Math.min(width, toX);
-      }
+      if (fromX !== null) leftPx = Math.max(0, Math.min(paneWidth, fromX));
     }
 
     const first = drawings.find((d) => d.anchors.length)?.anchors[0];
     const probe = first ? first.time : CANDLE_RECORD_EPOCH;
-    if (timeScale.logicalToCoordinate(asLogical(probe)) === null) return null;
+    if (timeScale.logicalToCoordinate(asLogical(barIndexOf(probe))) === null) return null;
 
     const priceProbe = first ? first.price : 100;
     const priceY = series.priceToCoordinate(priceProbe);
@@ -214,9 +236,12 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
         const index = probeIndex + (x - probeX) / safePxPerBar;
         return CANDLE_RECORD_EPOCH + index * SECONDS_PER_CANDLE;
       },
-      bounds: { width: rightPx, height, left: leftPx },
+      // `left` is where the first visible bar sits, so a full-width line starts inside
+      // the plot even when the participant has scrolled into history. `right` is the
+      // pane's right edge — where the price label belongs.
+      bounds: { width: paneWidth, height: plotHeight, left: leftPx, right: paneWidth, top: 0 },
     };
-  }, [chart, series, drawings]);
+  }, [chart, series, drawings, size.height]);
 
   // --------------------------------------------------------------------- painting
   const paint = useCallback(() => {
@@ -282,7 +307,9 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
     const x0 = timeScale.logicalToCoordinate(asLogical(index));
     const x1 = timeScale.logicalToCoordinate(asLogical(index + 1));
     const y0 = series.priceToCoordinate(first ? first.price : 100);
-    return `${timeScale.width()}x${timeScale.height()}|${x0},${x1}|${y0}`;
+    // The axis strip is part of the signature: a pane that grew while its strip stayed
+    // the same height is still a new plotting box.
+    return `${timeScale.width()}x${timeScale.height()}|${x0},${x1}|${y0}|${hostRef.current?.clientHeight ?? 0}`;
   }, [chart, series, drawings]);
 
   // Repaint when the inputs change (drawings, selection, mode, pointer).
@@ -427,6 +454,12 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
       if (interaction.mode === "DRAWING" && activeTool) {
         event.preventDefault();
         event.stopPropagation();
+        // An anchor is stored in market coordinates. The horizontal line keeps the exact
+        // price under the pointer (it is a level, so rounding it would move the line off
+        // the level the participant chose); the vertical line keeps the exact pixel, so
+        // it stays exactly where the pointer was rather than jumping to a candle boundary.
+        // A half-pixel error here would compound into the "slightly off" line the
+        // participant reported, so nothing is snapped on the way in.
         dispatch({
           type: "ANCHOR_PLACED",
           anchor: { time: projection.toTime(point.x), price: projection.toPrice(point.y) },
@@ -529,8 +562,8 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
   const cursor = interaction.mode === "DRAWING" ? "crosshair" : drag ? "grabbing" : hovering ? "grab" : "default";
 
   const bounds = useMemo(
-    () => ({ width: Math.max(0, size.width), height: Math.max(0, size.height - bottomInset) }),
-    [size.width, size.height, bottomInset],
+    () => ({ width: Math.max(0, size.width), height: Math.max(0, size.height) }),
+    [size.width, size.height],
   );
 
   return (
@@ -633,23 +666,39 @@ function Primitive({ primitive }: { primitive: RenderPrimitive }) {
         </g>
       );
     }
-    case "priceTag":
+    case "priceTag": {
+      /*
+       * The tag is right-aligned to `at.x` and grows leftwards, so a wider price (a
+       * six-figure one, or a long decimal) stays readable instead of being clipped by
+       * a fixed-width box. The right edge is pinned 2 px inside the plot so the label
+       * never straddles the price scale.
+       */
+      const tagWidth = Math.max(50, primitive.text.length * 6 + 10);
+      const right = primitive.at.x - 2;
       return (
         <g>
           <rect
-            x={primitive.at.x - 52}
+            x={right - tagWidth}
             y={primitive.at.y - 8}
-            width={50}
+            width={tagWidth}
             height={16}
             rx={2}
             fill={primitive.style.color}
             opacity={0.9}
           />
-          <text x={primitive.at.x - 27} y={primitive.at.y + 3} fill="#0B0F17" fontSize={9} fontFamily="JetBrains Mono, monospace" textAnchor="middle">
+          <text
+            x={right - tagWidth / 2}
+            y={primitive.at.y + 3}
+            fill="#0B0F17"
+            fontSize={9}
+            fontFamily="JetBrains Mono, monospace"
+            textAnchor="middle"
+          >
             {primitive.text}
           </text>
         </g>
       );
+    }
     default:
       return null;
   }

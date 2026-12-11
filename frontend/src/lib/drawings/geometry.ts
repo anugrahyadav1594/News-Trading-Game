@@ -19,6 +19,7 @@ import {
   type PfPoint,
   type PitchforkVariant,
 } from "./pitchfork";
+import { CANDLE_RECORD_EPOCH, SECONDS_PER_CANDLE } from "../format";
 import {
   type Drawing,
   type DrawingAnchor,
@@ -39,13 +40,34 @@ export interface Projection {
   /** Pixel x → candle record time (for hit-testing a vertical drag). */
   toTime: (x: number) => number;
   /**
-   * The drawable area in CSS pixels.
+   * The drawable area in CSS pixels — the PLOT, not the chart element.
    *
-   * `left` is the x of the first visible bar, which is where full-width tools
-   * (horizontal lines, and therefore now the price tag) must start. It defaults to 0 for
-   * the charts that plot from the origin.
+   * `left` is the x of the first visible bar, which is where full-width tools (a
+   * horizontal line, and therefore its price tag) must start; it defaults to 0 for
+   * charts that plot from the origin.
+   *
+   * `right` is the x of the plot's right edge, defaulting to `width`. It exists because
+   * the price label of a horizontal line belongs at the edge of the *plot*, which is
+   * not always the edge of the element: the price scale lives to the right of the pane.
+   *
+   * `height` is the height of the PLOT, excluding the time-axis strip. It is the bottom
+   * edge for a vertical line, so getting it wrong does not merely misplace a label — it
+   * shortens the line itself.
    */
-  bounds: { width: number; height: number; left?: number };
+  bounds: { width: number; height: number; left?: number; right?: number; top?: number };
+}
+
+/** The horizontal span a full-width tool may draw across. */
+function plotSpan(projection: Projection): { left: number; right: number } {
+  const left = projection.bounds.left ?? 0;
+  const right = Math.max(left, projection.bounds.right ?? projection.bounds.width);
+  return { left, right };
+}
+
+/** The vertical span a full-height tool may draw across. */
+function plotColumn(projection: Projection): { top: number; bottom: number } {
+  const top = projection.bounds.top ?? 0;
+  return { top, bottom: Math.max(top, projection.bounds.height) };
 }
 
 export interface Pt {
@@ -88,6 +110,9 @@ export interface RenderPriceTag {
 }
 
 export type RenderPrimitive = RenderSegment | RenderHandle | RenderLabel | RenderPriceTag;
+
+/** Half a price tag's height, so a label at the plot's edge stays fully visible. */
+const PRICE_TAG_HALF_HEIGHT = 8;
 
 /** Fraction of the width a forward extension travels past the last anchor. */
 const FUTURE_PROJECTION_FRACTION = 1;
@@ -293,15 +318,32 @@ export function renderDrawing(
     }
     case "horizontalLine": {
       if (points.length < 1) break;
-      const y = points[0].y;
-      const left = projection.bounds.left ?? 0;
-      // Spans exactly the visible plotting area, edge to edge.
-      const clipped = clipLineToBox({ x: left, y }, { x: projection.bounds.width, y }, box);
+      // A horizontal line has ONE degree of freedom: its price. The anchor's time is
+      // irrelevant to the geometry (it only records where it was placed). The y comes
+      // from the price through the chart's own scale, so the line stays on its level
+      // through any zoom, pan or resize.
+      const y = projection.toY(drawing.anchors[0].price);
+      if (!Number.isFinite(y)) break;
+      const { left, right } = plotSpan(projection);
+      const { top, bottom } = plotColumn(projection);
+      // Clip against the plot box: a level outside the visible price range produces no
+      // segment (drawing it off-screen would be a line the participant cannot see but
+      // can accidentally hit-test).
+      const clipped = clipLineToBox({ x: left, y }, { x: right, y }, {
+        left,
+        right,
+        top,
+        bottom,
+      });
       if (clipped) {
         out.push({ kind: "segment", points: [...clipped], style, halo: true });
+        // The price label sits at the RIGHT edge of the plot, vertically centred on the
+        // line, and is clamped so a line at the very top or bottom of the visible range
+        // still shows a readable tag instead of half a box.
+        const labelY = Math.min(Math.max(y, top + PRICE_TAG_HALF_HEIGHT), bottom - PRICE_TAG_HALF_HEIGHT);
         out.push({
           kind: "priceTag",
-          at: { x: projection.bounds.width - 2, y },
+          at: { x: right, y: labelY },
           text: drawing.anchors[0].price.toFixed(2),
           style,
         });
@@ -310,14 +352,30 @@ export function renderDrawing(
     }
     case "verticalLine": {
       if (points.length < 1) break;
-      const x = points[0].x;
-      const clipped = clipLineToBox({ x, y: 0 }, { x, y: projection.bounds.height }, box);
+      // The mirror image: one degree of freedom, its candle. The x comes from the
+      // record time through the time scale, and the line spans the PLOT's full height —
+      // not the chart element's, which would run under the time axis, and certainly not
+      // the axis strip's, which was the bug that made this tool draw a stub at the top.
+      const x = projection.toX(drawing.anchors[0].time);
+      if (!Number.isFinite(x)) break;
+      const { left, right } = plotSpan(projection);
+      const { top, bottom } = plotColumn(projection);
+      if (x < left || x > right) break; // the marked candle has scrolled out of view
+      const clipped = clipLineToBox({ x, y: top }, { x, y: bottom }, {
+        left,
+        right,
+        top,
+        bottom,
+      });
       if (clipped) {
         out.push({ kind: "segment", points: [...clipped], style, halo: true });
         out.push({
           kind: "label",
-          at: { x, y: 12 },
-          text: `REC ${Math.max(1, Math.round((drawing.anchors[0].time - 946684800) / 10) + 1)}`,
+          at: { x: Math.min(Math.max(x, left), right), y: top + 12 },
+          text: `REC ${Math.max(
+            1,
+            Math.round((drawing.anchors[0].time - CANDLE_RECORD_EPOCH) / SECONDS_PER_CANDLE) + 1,
+          )}`,
           tone: "neutral",
         });
       }

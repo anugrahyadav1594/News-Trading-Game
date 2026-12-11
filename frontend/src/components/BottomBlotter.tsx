@@ -12,6 +12,7 @@ import {
   toNum,
 } from "@/lib/format";
 import { useStableStocks } from "@/lib/selectors";
+import { useAccountValuation } from "@/lib/useAccountValuation";
 import { SquareOffDialog, type SquareOffTarget } from "@/components/SquareOffDialog";
 import type { PositionRow } from "@/lib/accountSync";
 import { useTerminalStore } from "@/store/terminalStore";
@@ -61,38 +62,37 @@ export function BottomBlotter() {
   const openOrders = orders.filter((o) => o.status === "OPEN" || o.status === "PARTIALLY_FILLED");
   const filteredOrders = orders.filter((o) => statusFilter === "ALL" || o.status === statusFilter);
 
-  // Unified positions: one row per instrument per side, long and short together.
-  const positions = useMemo(() => {
-    const longs = (portfolio?.long_holdings || [])
-      .filter((p) => p.total_quantity > 0)
-      .map((p) => ({
-        side: "LONG" as const,
-        positionId: p.position_id ?? null,
-        symbol: p.symbol,
-        quantity: p.total_quantity,
-        average: p.avg_entry_price,
-        ltp: p.has_trades ? p.last_traded_price : null,
-        pnl: p.unrealized_pnl,
-        note: "",
-        markPrice: p.mtm_price ?? null,
-      }));
-    const shorts = (portfolio?.short_positions || [])
-      .filter((p) => p.borrowed_quantity > 0)
-      .map((p) => ({
-        side: "SHORT" as const,
-        positionId: p.position_id ?? null,
-        symbol: p.symbol,
-        quantity: p.borrowed_quantity,
-        average: p.avg_short_price,
-        ltp: p.has_trades ? p.last_traded_price : null,
-        pnl: p.unrealized_pnl,
-        note: p.margin_status === "HEALTHY" ? "" : p.margin_status.replaceAll("_", " "),
-        markPrice: p.mtm_price ?? null,
-      }));
-    return [...longs, ...shorts].sort(
-      (a, b) => a.symbol.localeCompare(b.symbol) || a.side.localeCompare(b.side)
-    );
-  }, [portfolio]);
+  /*
+   * Unified positions, straight from the live valuation.
+   *
+   * This table used to be built by hand from `portfolio.long_holdings` and
+   * `portfolio.short_positions` — both frozen at the last snapshot — with
+   * `last_traded_price` shown as each row's price and `unrealized_pnl` copied
+   * unchanged. A position the market had moved in favour of therefore sat still
+   * until something forced a REST read, and the "price" column showed a traded price
+   * that stops existing for an instrument nobody trades.
+   *
+   * `useAccountValuation` marks every row from the latest published quote and
+   * re-derives its unrealised P&L, on the same tick the rest of the terminal uses.
+   */
+  const account = useAccountValuation();
+  const positions = useMemo(
+    () =>
+      account.rows.map((row) => ({
+        side: row.side,
+        positionId: row.positionId,
+        symbol: row.symbol,
+        quantity: row.quantity,
+        average: row.average,
+        mark: row.markPrice,
+        pnl: row.unrealizedPnl,
+        note: row.marginStatus,
+        markPrice: row.markPrice,
+        live: row.live,
+        freshness: row.freshness,
+      })),
+    [account.rows]
+  );
 
   const cancel = async (orderId: string, symbol: string) => {
     if (!activeGame) return;
@@ -138,7 +138,9 @@ export function BottomBlotter() {
       positionId: position.positionId,
       quantity: position.quantity,
       average: String(position.average),
-      indicativePrice: position.ltp ?? position.markPrice ?? null,
+      // The official mark, not a traded price: the confirmation shows the same
+      // number the row does, and the server's preview is authoritative anyway.
+      indicativePrice: position.markPrice ?? null,
     });
   };
 
@@ -264,7 +266,7 @@ export function BottomBlotter() {
           <table className="w-full text-left font-mono text-xs min-w-[720px]">
             <thead className="sticky top-0 bg-[#070A10] text-[10px] uppercase text-terminal-muted">
               <tr>
-                {["Side", "Symbol", "Net Qty", "Avg. Price", "LTP", "P&L", "Margin", "Actions"].map((heading) => (
+                {["Side", "Symbol", "Net Qty", "Avg. Price", "Mark", "P&L (MTM)", "Margin", "Actions"].map((heading) => (
                   <th
                     key={heading}
                     className={`px-3 py-1.5 ${heading === "Actions" ? "text-right sticky right-0 bg-[#070A10]" : ""}`}
@@ -279,7 +281,7 @@ export function BottomBlotter() {
                 <tr><td colSpan={8} className="px-3 py-6 text-center text-terminal-muted">No open positions.</td></tr>
               )}
               {positions.map((position) => {
-                const pnl = toNum(position.pnl);
+                const pnl = toNum(position.pnl, 0);
                 return (
                   <tr key={`${position.side}-${position.symbol}`}
                     onClick={() => void setSelectedSymbol(position.symbol)}
@@ -292,8 +294,19 @@ export function BottomBlotter() {
                       {position.side === "SHORT" ? "-" : ""}{formatQty(position.quantity)}
                     </td>
                     <td className="px-3 py-1.5 text-right tabular-nums">{formatPrice(position.average)}</td>
-                    <td className="px-3 py-1.5 text-right tabular-nums">
-                      {position.ltp ? formatPrice(position.ltp) : <span className="text-terminal-muted">NO TRADE</span>}
+                    <td
+                      className="px-3 py-1.5 text-right tabular-nums"
+                      title={
+                        position.markPrice != null
+                          ? "Official MTM mark, re-valued on every published quote"
+                          : "No quote yet for this instrument"
+                      }
+                    >
+                      {position.markPrice != null ? (
+                        formatPrice(position.markPrice)
+                      ) : (
+                        <span className="text-terminal-muted">NO QUOTE</span>
+                      )}
                     </td>
                     <td className={`px-3 py-1.5 text-right font-bold tabular-nums ${pnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
                       {formatSignedINR(pnl)}

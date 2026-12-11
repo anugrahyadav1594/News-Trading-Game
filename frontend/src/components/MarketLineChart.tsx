@@ -675,20 +675,35 @@ export function MarketLineChart({ height = 320 }: Props) {
           </span>
         )}
         <span>1 candle / 10s · provisional updates every 2s · intermediate values are synthetic animation, not intraday source data</span>
+        {/*
+          Discoverability for the keyboard order workflow.
+
+          The "Keyboard Entry" card in the right-hand column was the only thing on
+          screen that told a participant F1/F2 exist. Removing the card removed no
+          keyboard handling — but it did remove the signpost, so here it is as a single
+          non-interactive line, where the participant is already looking.
+        */}
+        <span className="ml-auto text-terminal-muted" data-testid="keyboard-shortcut-hint">
+          Orders: <kbd className="px-1 rounded border border-terminal-border text-slate-300">F1</kbd> buy /{" "}
+          <kbd className="px-1 rounded border border-terminal-border text-slate-300">F2</kbd> sell ·{" "}
+          <kbd className="px-1 rounded border border-terminal-border text-slate-300">Esc</kbd> cancel
+        </span>
       </div>
 
       {/* The chart container is untouched: same ref, same height, same class. The
-          overlay and the panel are siblings positioned over it, so the canvas is never
-          unmounted, re-keyed or re-parented when the drawing UI opens. */}
+          overlay is a sibling positioned over it, so the canvas is never unmounted,
+          re-keyed or re-parented when the drawing UI opens. */}
       <div className="relative w-full" style={{ height }}>
-        {/* The chart yields the panel's width on desktop rather than being covered by it.
-            The container change is a *resize*, which the init effect's ResizeObserver
-            already handles via `applyOptions({ width })`; the effect itself does not
-            re-run, so candles, the provisional candle and the viewport all survive. */}
-        <div
-          className={drawingSurface.panelOpen ? "w-full md:pr-[320px]" : "w-full"}
-          style={{ height }}
-        >
+        {/*
+          The canvas keeps its FULL width, always.
+
+          This wrapper used to shrink (`md:pr-[320px]`) whenever the drawing panel was
+          open, because the panel was docked to the right of the candles. That cost the
+          participant almost half the plotting area at the exact moment they needed it
+          to place a line. The panel now lives in the terminal's left column, so there
+          is nothing to reserve here and the chart is never resized by the drawing UI.
+        */}
+        <div className="w-full" style={{ height }}>
           <div className="relative w-full" style={{ height }}>
             <div ref={containerRef} className="w-full" style={{ height }} />
             {/*

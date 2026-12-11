@@ -1,12 +1,36 @@
 "use client";
 
+/**
+ * `KeyboardShortcutHost` — the keyboard order workflow, with NO launcher panel.
+ *
+ * WHY THERE IS NO PANEL ANY MORE
+ * ------------------------------
+ * The terminal's right-hand column used to hold a "Keyboard Entry" card. It held no
+ * keyboard handling of its own: F1/F2, L, M, Enter and Escape were always read by the
+ * shared shortcut table and handled by the centred overlay below. The card was only a
+ * *launcher* — a button that did what a key already did — and it was spending a
+ * permanent slot in a three-of-twelve column to do it.
+ *
+ * So the launcher was deleted and everything behind it was kept, in this file:
+ *
+ *   • `useKeyboardShortcuts` is still mounted, exactly once, from here;
+ *   • F1/F2 still open the centred `TradingOverlay`, which walks `orderEntryMachine`
+ *     through ORDER TYPE → QUANTITY → [LIMIT PRICE] → REVIEW → SUBMITTING → COMPLETED;
+ *   • the digits/decimal/Backspace capture listener, the keyboard latch, the
+ *     single-submission guard and the Escape handling are unchanged;
+ *   • the POST, the toasts and the post-fill refreshes are unchanged.
+ *
+ * With nothing open it renders NOTHING (`return null` where the card used to be). The
+ * first-run hint lives in the chart's header strip instead, so a participant who never
+ * read the documentation can still discover that F1/F2 exist.
+ */
+
 import { describeRejection, orderToast, rejectionHint } from "@/lib/orderFeedback";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   CornerDownLeft,
   Delete,
-  Keyboard,
   Loader2,
   ShieldCheck,
 } from "lucide-react";
@@ -54,11 +78,11 @@ const isModal = (state: OrderEntrySnapshot["state"]) =>
  * context, the POST, and rendering.
  *
  * This is a presentation change on top of the existing machine: there is no
- * second state machine and no second path to the exchange. The previous corner
- * panel is now the launcher below, and its behaviour is preserved — F1/F2 still
- * open the workflow, and the buttons still do exactly what the keys do.
+ * second state machine and no second path to the exchange. The launcher card that
+ * used to sit in the right-hand column is gone, so the keys are the only entry
+ * point — that is why they are listed in the chart's header strip.
  */
-export function KeyboardOrderEntry({ enabled }: Props) {
+export function KeyboardShortcutHost({ enabled }: Props) {
   const activeGame = useTerminalStore((s) => s.activeGame);
   const clock = useTerminalStore((s) => s.clock);
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
@@ -340,49 +364,12 @@ export function KeyboardOrderEntry({ enabled }: Props) {
     dispatch({ type: "CANCEL" });
   }, [dispatch, snapshot.state]);
 
-  // ---- corner launcher (closed state) --------------------------------------
-  if (!overlayUp) {
-    return (
-      <section
-        className="rounded-lg border border-terminal-border bg-terminal-panel px-3 py-2"
-        aria-label="Keyboard order entry launcher"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-terminal-muted">
-            <Keyboard className="h-3 w-3" /> Keyboard Entry
-          </span>
-          <span
-            className={`font-mono text-[9px] font-bold uppercase tracking-wide ${
-              tradingLive ? "text-emerald-400" : "text-terminal-muted"
-            }`}
-          >
-            {tradingLive ? "LIVE" : status}
-          </span>
-        </div>
-        <div className="mt-2 flex gap-1.5">
-          <button
-            type="button"
-            onClick={() => perform("BUY")}
-            disabled={!enabled || !tradingLive}
-            className="flex-1 rounded border border-emerald-500/50 bg-emerald-500/10 px-2 py-1.5 text-[10px] font-black uppercase tracking-wide text-emerald-300 transition-colors hover:bg-emerald-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange disabled:opacity-40"
-          >
-            F1 Buy
-          </button>
-          <button
-            type="button"
-            onClick={() => perform("SELL")}
-            disabled={!enabled || !tradingLive}
-            className="flex-1 rounded border border-rose-500/50 bg-rose-500/10 px-2 py-1.5 text-[10px] font-black uppercase tracking-wide text-rose-300 transition-colors hover:bg-rose-500/20 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange disabled:opacity-40"
-          >
-            F2 Sell
-          </button>
-        </div>
-        <p className="mt-1.5 text-[10px] leading-relaxed text-terminal-muted">
-          <Kbd>F1</Kbd>/<Kbd>F2</Kbd> opens the order overlay in the centre of the screen.
-        </p>
-      </section>
-    );
-  }
+  // ---- idle: nothing on screen --------------------------------------------
+  //
+  // The corner launcher used to live here. It is deliberately gone: the shortcut
+  // table above is mounted and does all the work, so with no workflow open there is
+  // nothing to render. (A first-run hint is rendered by the chart header.)
+  if (!overlayUp) return null;
 
   // ---- the centred overlay -------------------------------------------------
   return (

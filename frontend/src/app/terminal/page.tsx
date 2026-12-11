@@ -4,10 +4,10 @@ import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
 import { MarketLineChart } from "@/components/MarketLineChart";
-import { DrawingsCard } from "@/components/chart/drawings/DrawingsCard";
+import { DrawingsSidebar } from "@/components/chart/drawings/DrawingsSidebar";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
-import { KeyboardOrderEntry } from "@/components/Trading/KeyboardOrderEntry";
+import { KeyboardShortcutHost } from "@/components/Trading/KeyboardShortcutHost";
 import { SimulationBanner } from "@/components/SimulationBanner";
 import { TopCommandBar } from "@/components/TopCommandBar";
 import { WatchlistPanel } from "@/components/WatchlistPanel";
@@ -62,23 +62,43 @@ export default function TradingTerminalPage() {
       <SimulationBanner />
       <TopCommandBar />
 
+      {/*
+        The keyboard shortcuts' host, not a panel.
+
+        F1/F2, L, M, Enter and Escape keep working exactly as before — removing the
+        "Keyboard Entry" card removed a launcher, not the feature. This component owns
+        the shared shortcut listening and the centred order overlay; it renders nothing
+        until a shortcut opens the workflow.
+      */}
+      <KeyboardShortcutHost enabled={activeTab === "TERMINAL"} />
+
       <main className="flex-1">
         {activeTab === "LOBBY" && <LobbyView />}
 
         {activeTab === "TERMINAL" && (
           <div className="p-2.5 grid grid-cols-1 lg:grid-cols-12 gap-2.5">
-            {/* Left Column (3 cols): 5-Stock Market Watch */}
+            {/* Left Column (3 cols): 5-Stock Market Watch, then the drawing tools.
+                The drawing panel lives HERE, not beside the candles: opening it used
+                to take 320 px off the chart, which is exactly the width a participant
+                needs to place a line accurately. */}
             <div className="lg:col-span-3 space-y-2.5">
               <WatchlistPanel />
+              <DrawingsSidebar />
             </div>
 
-            {/* Center Column (6 cols): Real-Time Candlestick Chart + Docked Blotter */}
+            {/* Center Column (6 cols): Real-Time Candlestick Chart + Docked Blotter.
+                The chart keeps its full width whether or not the drawing panel is
+                open; nothing in this column reserves space for it any more. */}
             <div className="lg:col-span-6 space-y-2.5">
               <MarketLineChart height={355} />
               <BottomBlotter />
             </div>
 
-            {/* Right Column (3 cols): L2 Order Book, click-through ticket, keyboard entry */}
+            {/* Right Column (3 cols): L2 order book and the click-through ticket.
+                The Keyboard Entry launcher and the standalone Chart Drawings card
+                were removed: both duplicated a surface that already exists (the
+                keyboard overlay and the chart's own drawing toolbar), and both were
+                spending a third of the right-hand column doing it. */}
             <div className="lg:col-span-3 space-y-2.5">
               <OrderBookLadder />
               {/* While the keyboard overlay is open it is the only order surface:
@@ -94,12 +114,6 @@ export default function TradingTerminalPage() {
               >
                 <OrderTicket />
               </div>
-              <KeyboardOrderEntry enabled />
-              {/* A second, full-width entry point for the drawing tools. The chart's own
-                  toolbar is the primary one; this card exists because six-of-twelve
-                  columns on a phone is a narrow strip to hit a 44 px tile in. Both share
-                  one store, so a tool armed here is the tool the chart uses. */}
-              <DrawingsCard />
             </div>
           </div>
         )}

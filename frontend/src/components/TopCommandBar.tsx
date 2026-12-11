@@ -21,6 +21,7 @@ import {
   formatSignedPct,
   toNum,
 } from "@/lib/format";
+import { useAccountValuation } from "@/lib/useAccountValuation";
 import { useAuthStore } from "@/store/authStore";
 import { type PlayerTab, useTerminalStore } from "@/store/terminalStore";
 
@@ -64,9 +65,23 @@ export function TopCommandBar() {
     return () => clearInterval(timer);
   }, [clock?.status, clock?.phase_ends_at, clock?.remaining_phase_sec, clock?.server_time, serverOffsetMs]);
 
-  const netWorth = toNum(portfolio?.net_worth, 500000);
-  const netPnl = netWorth - toNum(portfolio?.starting_net_worth, 500000);
-  const retPct = toNum(portfolio?.total_return_pct, 0);
+  /*
+   * Net worth and P&L come from the LIVE account valuation, not from the snapshot.
+   *
+   * The snapshot only advances when the account *mutates*, so between fills its
+   * `net_worth` was frozen at the price of the last fill while the positions table
+   * was already marking to this second's quote. Reading `portfolio.net_worth` here
+   * is exactly why this bar "did not update" while the rest of the terminal did.
+   * `useAccountValuation` re-derives the same totals from the same marks the rows
+   * use, so the two cannot disagree.
+   */
+  const account = useAccountValuation();
+  // A joined seat with no rows and no cash is a real 0, not a missing value: fall
+  // back to the snapshot only when there is no seat at all.
+  const netWorth = portfolio ? account.totals.netWorth : 500000;
+  const netPnl = account.totals.netPnl;
+  const retPct = account.totals.returnPct;
+  const unrealizedPnl = account.totals.unrealizedPnl;
   const unfundedDebt = toNum(portfolio?.unfunded_settlement_debt, 0);
 
   const phaseBadge = (() => {
@@ -169,6 +184,18 @@ export function TopCommandBar() {
                   }`}
                 >
                   {formatSignedINR(netPnl)} ({formatSignedPct(retPct)})
+                </div>
+              </div>
+              <div className="hidden xl:block">
+                <div className="text-[10px] text-terminal-muted uppercase">Open P&amp;L (MTM)</div>
+                <div
+                  className={`font-semibold tabular-nums ${
+                    unrealizedPnl > 0.01 ? "text-terminal-bid" : unrealizedPnl < -0.01 ? "text-terminal-ask" : "text-slate-300"
+                  }`}
+                  title="Unrealised P&L of every open position at the official mark, re-valued on every quote"
+                  data-testid="topbar-unrealized-pnl"
+                >
+                  {formatSignedINR(unrealizedPnl)}
                 </div>
               </div>
               <div className="hidden xl:block">

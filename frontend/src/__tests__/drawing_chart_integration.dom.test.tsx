@@ -182,6 +182,7 @@ vi.mock("lightweight-charts", () => {
 
 // Imports must come after the mock declaration for vi.mock hoisting to apply as intended.
 import { MarketLineChart } from "../components/MarketLineChart";
+import { DrawingsSidebar } from "../components/chart/drawings/DrawingsSidebar";
 import { useTerminalStore } from "../store/terminalStore";
 import { useDrawingStore } from "../store/drawingStore";
 import { useDrawingUiStore } from "../store/drawingUiStore";
@@ -317,8 +318,28 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+/**
+ * Render the chart card and the left-column drawing panel together.
+ *
+ * The panel used to be a sibling *inside* the chart card, so these tests could mount
+ * `MarketLineChart` alone. It now lives in the terminal's left column, and the chart's
+ * own Draw button controls it through `drawingUiStore`. Mounting both here reproduces
+ * the real page: one store, two places on screen, no shared parent component.
+ */
 function render() {
-  act(() => root.render(<MarketLineChart height={320} />));
+  act(() =>
+    root.render(
+      <div>
+        <DrawingsSidebar />
+        <MarketLineChart height={320} />
+      </div>
+    )
+  );
+}
+
+/** Count the chart wrappers that reserve horizontal space for a side panel. */
+function panelsReservingWidth(): number {
+  return container.querySelectorAll(".md\\:pr-\\[320px\\]").length;
 }
 
 /** React needs a flush for effects; jsdom has requestAnimationFrame. */
@@ -372,7 +393,7 @@ describe("chart instance stability", () => {
 
     click(query("drawing-panel-open"));
     await settle();
-    expect(query("drawing-panel")).not.toBeNull();
+    expect(query("drawings-sidebar")).not.toBeNull();
     expect(createChartCalls).toBe(before);
 
     click(query("drawing-panel-open"));
@@ -382,22 +403,22 @@ describe("chart instance stability", () => {
     expect(chartInstances[0].removed).toBe(false);
   });
 
-  it("reserves the panel's width instead of covering the candles, and still does not recreate the chart", async () => {
+  it("never takes width off the chart when the drawing panel opens", async () => {
     render();
     await settle();
     const before = createChartCalls;
-    // The chart container's parent must NOT carry the panel padding before opening.
-    const containerEl = container.querySelector('[data-testid="drawing-layer"]')?.parentElement
-      ?.querySelector("div") as HTMLElement | null;
-    expect(containerEl).not.toBeNull();
+    // Nothing reserves horizontal space for a side panel, before or after.
+    expect(panelsReservingWidth()).toBe(0);
 
     click(query("drawing-panel-open"));
     await settle();
 
-    // The panel exists and the wrapper now reserves 320 px on desktop.
-    expect(query("drawing-panel")).not.toBeNull();
-    const wrapper = container.querySelector(".md\\:pr-\\[320px\\]");
-    expect(wrapper).not.toBeNull();
+    // The panel exists — in the left column, not over the candles.
+    expect(query("drawings-sidebar")).not.toBeNull();
+    expect(panelsReservingWidth()).toBe(0);
+    // The plotting area is the full width of its container.
+    const host = container.querySelector('[data-testid="drawing-layer"]')?.parentElement;
+    expect(host?.className).toContain("w-full");
     expect(createChartCalls).toBe(before);
     expect(chartInstances[0].removed).toBe(false);
   });
@@ -641,7 +662,7 @@ describe("mode switching", () => {
     // One press: the tool is disarmed, the pointer returns to the chart, the panel closes.
     expect(svg().style.pointerEvents).toBe("none");
     expect(query("drawing-active-tool")?.textContent).toContain("Navigate");
-    expect(query("drawing-panel")).toBeNull();
+    expect(query("drawings-sidebar")).toBeNull();
   });
 
   it("cancels a half-placed drawing on Escape without leaving an anchor behind", async () => {
@@ -669,11 +690,12 @@ describe("two entry points, one engine", () => {
     render();
     await settle();
 
-    // The chart itself is not showing the panel yet.
-    expect(query("drawing-panel")).toBeNull();
+    // The left column is showing the collapsed row, not the panel.
+    expect(query("drawings-sidebar")).toBeNull();
+    expect(query("drawings-sidebar-collapsed")).not.toBeNull();
     expect(svg().style.pointerEvents).toBe("none");
 
-    // A tool armed from elsewhere (the docked `DrawingsCard` in the terminal's right
+    // A tool armed from elsewhere (the docked `DrawingsSidebar` in the terminal's left
     // column) reaches the chart, because both read the same UI store.
     act(() => {
       useDrawingUiStore.getState().arm("ray");

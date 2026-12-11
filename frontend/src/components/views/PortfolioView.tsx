@@ -3,12 +3,8 @@
 import React, { useMemo, useState } from "react";
 import { Loader2, RadioTower, ShieldCheck, Square, TriangleAlert } from "lucide-react";
 import { SquareOffDialog, type SquareOffTarget } from "@/components/SquareOffDialog";
-import {
-  accountTotals,
-  buildPositionRows,
-  type PositionRow,
-  type QuoteFreshness,
-} from "@/lib/accountSync";
+import type { PositionRow, QuoteFreshness } from "@/lib/accountSync";
+import { useAccountValuation } from "@/lib/useAccountValuation";
 import {
   formatINR,
   formatPrice,
@@ -49,21 +45,16 @@ export function PortfolioView() {
   const [target, setTarget] = useState<SquareOffTarget | null>(null);
   const [squaringOff, setSquaringOff] = useState<string | null>(null);
 
-  const quoteMap = useMemo(() => {
-    const map = new Map<string, StockMarketItem>();
-    for (const stock of stocks) map.set(stock.symbol, stock);
-    return map;
-  }, [stocks]);
-
-  const rows = useMemo(
-    () =>
-      buildPositionRows(portfolio, quoteMap, {
-        feeBps: portfolio?.transaction_fee_bps ?? activeGame?.transaction_fee_bps ?? null,
-      }),
-    [portfolio, quoteMap, activeGame?.transaction_fee_bps]
-  );
-
-  const totals = useMemo(() => accountTotals(portfolio, rows), [portfolio, rows]);
+  /*
+   * Rows AND totals from one derivation.
+   *
+   * These used to come from two functions: the rows re-derived their marks from the
+   * live quote while `accountTotals` copied `unrealized_pnl_total`, `long_market_value`
+   * and `net_worth` out of the snapshot. The rows therefore moved on a tick and the
+   * summary band did not — the same account showing two different P&Ls on one screen.
+   * `useAccountValuation` computes both from the same marks.
+   */
+  const { rows, totals, liveRows } = useAccountValuation();
 
   if (!portfolio) {
     return (
@@ -82,13 +73,17 @@ export function PortfolioView() {
     ["Invested Value", formatINR(totals.invested), "Cost basis of open positions"],
     ["Holdings Value", formatINR(totals.longMarketValue), "Long stocks at the official mark"],
     ["Realized P&L", formatSignedINR(totals.realizedPnl), "Closed trades, net of fees"],
-    ["MTM P&L", formatSignedINR(totals.mtmPnl), "Open positions at the official mark"],
+    [
+      "MTM P&L",
+      formatSignedINR(totals.unrealizedPnl),
+      "Open positions at the official mark, re-valued on every published quote",
+    ],
     [
       "Close Estimate (net)",
       formatSignedINR(totals.executablePnl),
       "If every open position were closed now at the executable side, after fees",
     ],
-    ["Total Portfolio Value", formatINR(totals.netWorth), "Cash + positions"],
+    ["Total Portfolio Value", formatINR(totals.netWorth), "Cash + positions at the official mark"],
   ];
 
   const hasShorts = rows.some((position) => position.side === "SHORT");
@@ -133,7 +128,11 @@ export function PortfolioView() {
           <strong className="text-slate-300">MTM P&amp;L</strong> values every open position at the
           official mark. <strong className="text-slate-300">Close Estimate</strong> is what a square
           off would realise right now — a long sells at the bid, a short buys back at the ask, and
-          fees are deducted. They differ by the spread; that difference is real, not an error.
+          fees are deducted. They differ by the spread; that difference is real, not an error.{" "}
+          <span data-testid="valuation-live-note">
+            Marks are re-valued on every market frame ({liveRows}/{rows.length} rows priced from a
+            live quote); cash and realised P&amp;L only move on an actual execution.
+          </span>
         </p>
         {toNum(portfolio.unfunded_settlement_debt) > 0 && (
           <div className="text-[10px] text-rose-300">
@@ -213,7 +212,7 @@ export function PortfolioView() {
                 </tr>
               ) : (
                 rows.map((position) => {
-                  const mtm = position.mtmPnl == null ? null : toNum(position.mtmPnl);
+                  const mtm = position.unrealizedPnl == null ? null : toNum(position.unrealizedPnl);
                   const executable =
                     position.estimatedNetClosePnl == null ? null : toNum(position.estimatedNetClosePnl);
                   const rowKey = position.positionId ?? `${position.side}-${position.symbol}`;
