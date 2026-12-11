@@ -311,12 +311,22 @@ async def recompute_stock_market_metrics(
     latest_trade_price: Decimal | None = None,
     latest_trade_qty: int = 0,
     quote_anchor: Decimal | None = None,
-    sync_history: bool = True,
+    sync_history: bool = False,
     trade_aggregates: dict[uuid.UUID, tuple] | None = None,
 ) -> MarketReferencePrice:
     """
-    Update Fundamental Reference Price, Best Bid/Ask, Trailing Window VWAP,
-    Realized Volatility, Official MTM Price, and 5s/60s Candles for a stock.
+    Update Best Bid/Ask, Trailing Window VWAP, Realized Volatility and the Official
+    MTM Price of one stock.
+
+    ``sync_history`` is OFF by default. It used to be on, which meant every order
+    fill re-read and locked two ``market_price_history`` rows per instrument inside
+    the order's own transaction -- 15 seconds' worth of contention on two rows, and
+    the largest single source of lock waits in a session. The legacy 5 s / 60 s
+    series is a chart artefact of the pre-replay design; the 10 s candle tape is the
+    chart now, and the authoritative tick already maintains this series once per
+    bucket (``workers/runtime.py``). Nothing needs it on the fill path.
+
+    Callers that genuinely want it can still pass ``sync_history=True``.
     """
     ts = now or datetime.now(timezone.utc)
 

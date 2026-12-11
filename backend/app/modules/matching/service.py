@@ -297,8 +297,14 @@ async def place_order(
         )
     ).scalar_one_or_none()
     if existing_order is not None:
-        st_row = (await session.execute(select(Stock).where(Stock.id == existing_order.stock_id))).scalar_one()
-        return serialize_order(existing_order, st_row.symbol), [], set()
+        # One statement instead of two: the retry path is the one place a warm
+        # client hits repeatedly, and it should not cost an extra round trip.
+        symbol = (
+            await session.execute(
+                select(Stock.symbol).where(Stock.id == existing_order.stock_id)
+            )
+        ).scalar_one()
+        return serialize_order(existing_order, symbol), [], set()
 
     if not isinstance(req.quantity, int) or req.quantity <= 0:
         raise OrderValidationError("Order quantity must be a strictly positive integer.")
@@ -326,12 +332,28 @@ async def place_order(
     elif tif not in (TimeInForce.GTC.value, TimeInForce.IOC.value, TimeInForce.GTD.value):
         raise OrderValidationError(f"Unsupported time_in_force '{req.time_in_force}'.")
 
-    # The game row is the ROOT of the canonical lock order, so it is taken FOR
-    # UPDATE here, before the instrument, the book or any participant row. Every
-    # other path (cancel, square-off, expiry) does the same, which is what makes the
-    # order identical for all of them.
+    # The game row is the ROOT of the canonical lock order, so it is taken here
+    # before the instrument, the book or any participant row. Every other path
+    # (cancel, square-off, expiry) does the same, which is what makes the order
+    # identical for all of them.
+    #
+    # It is taken FOR SHARE, not FOR UPDATE. Order entry only READS the row -- the
+    # session's status and phase decide whether the intent is allowed -- and the
+    # exclusive lock was the single biggest capacity limit in the system: every
+    # order in a game queued behind every other order, so measured throughput
+    # flattened at ~37 orders/s and stayed there from 50 to 500 participants
+    # (docs/LOAD_TEST_RESULTS.md). A shared lock gives exactly the guarantee that is
+    # actually needed -- no phase transition or settlement can complete while an
+    # order is being validated -- while letting orders proceed in parallel and
+    # serialise on the real resource, the per-(game, stock) book lock below.
+    #
+    # ``FOR SHARE`` still appears to ``lock_order.locked_table_names`` (it is a
+    # ``with_for_update(read=True)``), so the canonical-order audit keeps seeing
+    # ``games`` at rank 0 and the deadlock guarantee is unchanged.
     game = (
-        await session.execute(select(Game).where(Game.id == game_id).with_for_update())
+        await session.execute(
+            select(Game).where(Game.id == game_id).with_for_update(read=True)
+        )
     ).scalar_one_or_none()
     if game is None:
         raise ResourceNotFoundError("Game not found.")
@@ -1214,20 +1236,28 @@ async def place_order(
             limit_price=order.limit_price,
         )
 
-    # 7. Update stock quotes, VWAP, Official MTM, and candles
-    if trades_executed:
-        for tr in trades_executed:
-            await recompute_stock_market_metrics(
-                session,
-                game=game,
-                stock=stock,
-                ref_row=ref_row,
-                now=now,
-                latest_trade_price=tr.price,
-                latest_trade_qty=tr.quantity,
-            )
-    else:
-        await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref_row, now=now)
+    # 7. Update stock quotes, VWAP, Official MTM and trade aggregates.
+    #
+    # ONCE, at the end, with the LAST print -- not once per print. Every call
+    # re-reads the trade tape to rebuild the trailing VWAP, the realised
+    # volatility and the trade aggregates, so recomputing after each individual
+    # fill of a multi-fill sweep did the same aggregate query N times for an
+    # answer that only the final state matters for. Ordering is preserved:
+    # ``trades_executed`` is in execution order, so the last trade is the latest
+    # price and the quantity is the sum of what actually printed.
+    traded_quantity = sum(
+        int(getattr(tr, "quantity", 0) or 0) for tr in trades_executed
+    )
+    last_trade_price = trades_executed[-1].price if trades_executed else None
+    await recompute_stock_market_metrics(
+        session,
+        game=game,
+        stock=stock,
+        ref_row=ref_row,
+        now=now,
+        latest_trade_price=last_trade_price,
+        latest_trade_qty=traded_quantity,
+    )
 
     # Refresh net_worth_achieved_at tie-breaker timestamps for affected players
     for pid in affected_participants:
