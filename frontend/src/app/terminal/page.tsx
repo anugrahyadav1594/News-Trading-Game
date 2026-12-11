@@ -4,7 +4,6 @@ import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
 import { MarketLineChart } from "@/components/MarketLineChart";
-import { NewsWirePanel } from "@/components/NewsWirePanel";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
 import { KeyboardOrderEntry } from "@/components/Trading/KeyboardOrderEntry";
@@ -67,13 +66,12 @@ export default function TradingTerminalPage() {
 
         {activeTab === "TERMINAL" && (
           <div className="p-2.5 grid grid-cols-1 lg:grid-cols-12 gap-2.5">
-            {/* Left Column (3 cols): 5-Stock Market Watch + Live Simulated News Wire */}
+            {/* Left Column (3 cols): 5-Stock Market Watch */}
             <div className="lg:col-span-3 space-y-2.5">
               <WatchlistPanel />
-              <NewsWirePanel maxHeightClass="max-h-[410px]" />
             </div>
 
-            {/* Center Column (6 cols): Real-Time Simulated Reference Line + Docked Blotter */}
+            {/* Center Column (6 cols): Real-Time Candlestick Chart + Docked Blotter */}
             <div className="lg:col-span-6 space-y-2.5">
               <MarketLineChart height={355} />
               <BottomBlotter />

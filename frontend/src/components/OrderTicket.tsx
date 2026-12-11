@@ -192,7 +192,7 @@ export function OrderTicket() {
         <p>
           Administrators cannot submit personal trading orders (strict separation of Exchange
           Surveillance &amp; Player Execution). Switch to a Player account or open the{" "}
-          <strong className="text-terminal-orange">Control Room</strong> to manage news &amp; game phases.
+          <strong className="text-terminal-orange">Control Room</strong> to manage game phases.
         </p>
       </div>
     );

@@ -59,7 +59,6 @@ function Shell({ children }: { children: React.ReactNode }) {
           </div>
           <div className="h-40 rounded-lg border border-terminal-border bg-terminal-panel p-3">
             <p className="text-[10px] font-black uppercase tracking-widest text-terminal-muted">
-              News wire
             </p>
             <p className="mt-2 text-[10px] leading-relaxed text-slate-400">
               Simulated headlines appear here as the replay advances.

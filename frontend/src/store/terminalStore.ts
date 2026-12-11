@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { clockOffset, mergeCandle } from "@/lib/candles";
-import { exchangeApi, normalizeClock, normalizeNewsItem, normalizeStock } from "@/lib/api";
+import { exchangeApi, normalizeClock, normalizeStock } from "@/lib/api";
 import type {
   CandleWindow,
   CandleBar,
@@ -10,7 +10,6 @@ import type {
   OrderIntent,
   OrderRecord,
   PortfolioValuation,
-  ReleasedNewsItem,
   StockMarketItem,
   TradeRecord,
 } from "@/types/exchange";
@@ -51,7 +50,6 @@ interface TerminalState {
   candleMeta: { intervalSec: number; updateSec: number; marketElapsedSec: number };
   /** Server wall-clock offset so the countdown never drifts on the client. */
   serverOffsetMs: number;
-  newsFeed: ReleasedNewsItem[];
   portfolio: PortfolioValuation | null;
   orders: OrderRecord[];
   trades: TradeRecord[];
@@ -300,7 +298,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   candles: [],
   candleMeta: { intervalSec: 10, updateSec: 2, marketElapsedSec: 0 },
   serverOffsetMs: 0,
-  newsFeed: [],
   portfolio: null,
   orders: [],
   trades: [],
@@ -384,7 +381,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         stocks: s.stocks.length ? state.stocks : state.stocks,
         candles: state.candlesBySymbol[sym] ?? s.candles,
         selectedSymbol: sym,
-        newsFeed: state.news.length ? state.news : s.newsFeed,
       }));
       candleEpoch += 1;
       await get().refreshPrivateData();
@@ -517,10 +513,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     const { activeGameId, selectedSymbol } = get();
     if (!activeGameId) return;
     try {
-      const [gameDetail, stocksRes, newsRes] = await Promise.all([
+      const [gameDetail, stocksRes] = await Promise.all([
         exchangeApi.getGame(activeGameId),
         exchangeApi.getStocks(activeGameId),
-        exchangeApi.getNewsFeed(activeGameId),
       ]);
 
       const symExists = stocksRes.stocks.some((s) => s.symbol === selectedSymbol);
@@ -531,7 +526,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         clock: stocksRes.clock || gameDetail.clock,
         stocks: stocksRes.stocks,
         selectedSymbol: nextSym,
-        newsFeed: newsRes.items,
         serverOffsetMs: clockOffset(
           (stocksRes.clock || gameDetail.clock)?.server_time ?? gameDetail.clock?.server_time
         ),
@@ -626,17 +620,6 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
               pendingStream.book = payload;
               scheduleFlush(flushPendingStream);
             }
-          } else if (eventName === "NEWS_RELEASED") {
-            const normNews = normalizeNewsItem(payload);
-            get().pushToast({
-              tone: normNews.status === "REVERSED" ? "info" : "warning",
-              title: `SIMULATED WIRE: ${normNews.severity} • ${normNews.archetype}`,
-              detail: normNews.headline,
-            });
-            exchangeApi
-              .getNewsFeed(gameId)
-              .then((r) => set({ newsFeed: r.items }))
-              .catch(() => {});
           } else if (eventName === "GAME_STARTED") {
             get().pushToast({
               tone: "success",

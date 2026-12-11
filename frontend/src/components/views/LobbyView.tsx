@@ -32,9 +32,9 @@ export function LobbyView() {
           </div>
           <h1 className="text-2xl font-bold text-white">{activeGame.name}</h1>
           <p className="text-xs text-terminal-muted max-w-2xl leading-relaxed">
-            Fictional scenario-driven market simulation. The scenario controls price trajectories
-            and news independently of participant orders; executions route against simulated exchange
-            liquidity, not other players.
+            Replayed-market tournament simulation. Prices follow the historical CSV tape the
+            administrator mapped to this session, one authoritative tick per second; participant
+            orders meet each other first, and a simulated dealer absorbs the residual.
           </p>
           <div className="flex flex-wrap items-center gap-4 pt-1 text-xs font-mono text-slate-300">
             <span className="inline-flex items-center gap-1.5">
@@ -157,9 +157,8 @@ export function LobbyView() {
           <ul className="text-xs text-slate-300 space-y-1.5 leading-relaxed">
             <li>
               • <strong>Phase A (45m):</strong> Two actions only — <strong>BUY</strong> and{" "}
-              <strong>SHORT SELL</strong> — with full Market &amp; Limit orders, plus live simulated
-              Breaking News shocks. Every close is a one-click <strong>SQUARE OFF</strong> on the
-              position.
+              <strong>SHORT SELL</strong> — with full Market &amp; Limit orders. Every close is a
+              one-click <strong>SQUARE OFF</strong> on the position.
             </li>
             <li>
               • <strong>Phase B (5m Settlement):</strong> Close-only window! Order entry is locked; close

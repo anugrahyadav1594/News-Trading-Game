@@ -24,7 +24,6 @@ import { exchangeApi } from "@/lib/api";
 import { formatCountdown, formatINR, formatPrice, formatQty, toNum } from "@/lib/format";
 import { useAuthStore } from "@/store/authStore";
 import type {
-  AdminNewsEvent,
   AuditEntry,
   GameSummary,
   MarketDataAssignment,
@@ -32,12 +31,7 @@ import type {
   SurveillanceDashboard,
 } from "@/types/exchange";
 
-type AdminTab = "LIFECYCLE" | "NEWS_DESK" | "SURVEILLANCE" | "AUDIT";
-const parseScenarioSeed = (raw: string): number => {
-  const value = Number(raw);
-  return Number.isSafeInteger(value) && value >= 0 ? value : 81357;
-};
-
+type AdminTab = "LIFECYCLE" | "SURVEILLANCE" | "AUDIT";
 export default function AdminControlRoomPage() {
   const router = useRouter();
   const { user, hydrated, hydrate, logout } = useAuthStore();
@@ -46,10 +40,6 @@ export default function AdminControlRoomPage() {
   const [games, setGames] = useState<GameSummary[]>([]);
   const [selectedGameId, setSelectedGameId] = useState<string>("");
   const [surveillance, setSurveillance] = useState<SurveillanceDashboard | null>(null);
-  const [newsEvents, setNewsEvents] = useState<AdminNewsEvent[]>([]);
-  const [categories, setCategories] = useState<
-    Array<{ slug: string; name: string; is_builtin: boolean }>
-  >([]);
   const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
   const [bannerMsg, setBannerMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -64,7 +54,6 @@ export default function AdminControlRoomPage() {
   const [newInitMargin, setNewInitMargin] = useState("0.50");
   const [newMaintMargin, setNewMaintMargin] = useState("0.25");
   const [newInitialCash, setNewInitialCash] = useState("500000");
-  const [scenarios, setScenarios] = useState<Array<Record<string, unknown>>>([]);
   const [marketDatasets, setMarketDatasets] = useState<MarketDataSetSummary[]>([]);
   const [datasetDirectory, setDatasetDirectory] = useState("");
   const [datasetFilesOnDisk, setDatasetFilesOnDisk] = useState<string[]>([]);
@@ -74,34 +63,9 @@ export default function AdminControlRoomPage() {
   const [historicalRecordCount, setHistoricalRecordCount] = useState("80");
   const [newScenarioId, setNewScenarioId] = useState("");
   const [newScenarioSeed, setNewScenarioSeed] = useState("81357");
-  const [scenarioPreview, setScenarioPreview] = useState<Record<string, unknown> | null>(null);
-  const [configuredScenarioId, setConfiguredScenarioId] = useState("");
-  const [configuredScenarioSeed, setConfiguredScenarioSeed] = useState("81357");
-  const [newVolatilityScale, setNewVolatilityScale] = useState("1.00");
-  const [newSentimentScale, setNewSentimentScale] = useState("1.00");
 
   // Emergency / Lifecycle Reason
   const [actionReason, setActionReason] = useState("Tournament Director operational command");
-
-  // News Generator & Manual Event State
-  const [batchCount, setBatchCount] = useState("15");
-  const [batchIncludeChains, setBatchIncludeChains] = useState(true);
-  const [batchAutoApprove, setBatchAutoApprove] = useState(true);
-  const [newsStatusFilter, setNewsStatusFilter] = useState<string>("ALL");
-  const [scheduleOffsetSec, setScheduleOffsetSec] = useState<string>("60");
-
-  // Manual News Form
-  const [manualHeadline, setManualHeadline] = useState("");
-  const [manualBody, setManualBody] = useState("");
-  const [manualCat, setManualCat] = useState("rbi_monetary_policy");
-  const [manualSeverity, setManualSeverity] = useState("HIGH");
-  const [manualSymbol, setManualSymbol] = useState("RELIANCE");
-  const [manualDir, setManualDir] = useState<number>(1);
-  const [manualMagPct, setManualMagPct] = useState("5.5");
-
-  // Custom Category Form
-  const [catSlug, setCatSlug] = useState("");
-  const [catName, setCatName] = useState("");
 
   useEffect(() => {
     hydrate();
@@ -131,18 +95,14 @@ export default function AdminControlRoomPage() {
     }
   }, []);
 
-  /** The slow-moving block: news, categories, audit trail and dataset mapping. */
+  /** The slow-moving block: audit trail and dataset mapping. */
   const refreshAdminReference = useCallback(async (gid: string) => {
     if (!gid) return;
     try {
-      const [nRes, cRes, aRes, assignment] = await Promise.all([
-        exchangeApi.adminListNewsEvents(gid),
-        exchangeApi.adminListCategories(),
+      const [aRes, assignment] = await Promise.all([
         exchangeApi.adminAuditLogs(gid, 120),
         exchangeApi.adminGameMarketData(gid).catch(() => null),
       ]);
-      setNewsEvents(nRes.events);
-      setCategories(cRes.categories);
       setAuditLogs(aRes.audit_logs);
       setDatasetAssignment(assignment);
     } catch (err) {
@@ -169,17 +129,6 @@ export default function AdminControlRoomPage() {
     }
     loadGamesList();
   }, [hydrated, user, router, loadGamesList]);
-
-  useEffect(() => {
-    if (!hydrated || user?.role !== "ADMIN") return;
-    exchangeApi.adminListScenarios().then((items) => {
-      setScenarios(items);
-      if (!newScenarioId) {
-        const mixed = items.find((item) => item.scenario_key === "MIXED" && item.status === "APPROVED");
-        if (mixed?.id) setNewScenarioId(String(mixed.id));
-      }
-    }).catch((err) => notify("err", err instanceof Error ? err.message : "Failed to load market scenarios"));
-  }, [hydrated, user?.role, newScenarioId]);
 
   useEffect(() => {
     if (!hydrated || user?.role !== "ADMIN") return;
@@ -224,12 +173,6 @@ export default function AdminControlRoomPage() {
   };
 
   const activeGame = games.find((g) => g.game_id === selectedGameId);
-
-  useEffect(() => {
-    if (!activeGame) return;
-    setConfiguredScenarioId(activeGame.scenario_id ?? "");
-    setConfiguredScenarioSeed(String(activeGame.scenario_seed ?? 81357));
-  }, [selectedGameId, activeGame?.scenario_id, activeGame?.scenario_seed]);
 
   if (!hydrated || !user || user.role !== "ADMIN") {
     return (
@@ -336,7 +279,6 @@ export default function AdminControlRoomPage() {
         {(
           [
             { id: "SURVEILLANCE", label: "Live Exchange Surveillance", icon: Activity },
-            { id: "NEWS_DESK", label: "News Generator & Release Desk", icon: Radio },
             { id: "LIFECYCLE", label: "Game Setup & Emergency Controls", icon: Sliders },
             { id: "AUDIT", label: "Immutable SHA-256 Audit Trail", icon: FileCheck2 },
           ] as const
@@ -524,385 +466,6 @@ export default function AdminControlRoomPage() {
           </div>
         )}
 
-        {/* TAB 2: NEWS GENERATOR, EDITORIAL APPROVAL & BREAKING RELEASE CONSOLE */}
-        {tab === "NEWS_DESK" && (
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-            {/* Left 4 Cols: Batch Generator + Manual Shock Composer + Custom Category */}
-            <div className="xl:col-span-4 space-y-4 text-xs">
-              {/* Batch Generator */}
-              <div className="bg-terminal-panel border border-terminal-border rounded p-4 space-y-3">
-                <div className="font-bold uppercase tracking-wider text-terminal-orange flex items-center gap-1.5">
-                  <Flame className="w-4 h-4" />
-                  1. Parameter-First Scenario Batch Generator
-                </div>
-                <p className="text-terminal-muted leading-relaxed">
-                  Generates deterministic multi-factor news scenarios and 3-stage narrative chains
-                  across the 25+ tournament categories with zero runtime LLM dependency.
-                </p>
-                <div className="grid grid-cols-2 gap-2 font-mono">
-                  <div>
-                    <label className="block text-[10px] text-terminal-muted mb-1">EVENT COUNT</label>
-                    <input
-                      type="number"
-                      min={3}
-                      max={100}
-                      value={batchCount}
-                      onChange={(e) => setBatchCount(e.target.value)}
-                      className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white"
-                    />
-                  </div>
-                  <div className="flex flex-col justify-end gap-1.5 font-sans">
-                    <label className="inline-flex items-center gap-1.5 text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={batchIncludeChains}
-                        onChange={(e) => setBatchIncludeChains(e.target.checked)}
-                      />
-                      Include 3-Stage Chains
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={batchAutoApprove}
-                        onChange={(e) => setBatchAutoApprove(e.target.checked)}
-                      />
-                      Auto-Approve Queue
-                    </label>
-                  </div>
-                </div>
-                <button
-                  disabled={busy}
-                  onClick={() =>
-                    runAction(async () => {
-                      const res = await exchangeApi.adminGenerateNewsBatch(selectedGameId, {
-                        count: Math.trunc(toNum(batchCount, 15)),
-                        include_chains: batchIncludeChains,
-                        auto_approve: batchAutoApprove,
-                      });
-                      notify("ok", `Generated ${res.generated_count} structured scenarios.`);
-                    })
-                  }
-                  className="w-full py-2 rounded bg-terminal-orange hover:bg-terminal-orangeHover text-black font-mono font-bold uppercase"
-                >
-                  Generate Structured News Batch
-                </button>
-              </div>
-
-              {/* Manual Structured News Shock Composer */}
-              <div className="bg-terminal-panel border border-terminal-border rounded p-4 space-y-2.5">
-                <div className="font-bold uppercase tracking-wider text-white">
-                  2. Compose Custom Breaking Event
-                </div>
-                <input
-                  type="text"
-                  placeholder="[SIMULATED] Headline (min 10 chars)..."
-                  value={manualHeadline}
-                  onChange={(e) => setManualHeadline(e.target.value)}
-                  className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white"
-                />
-                <textarea
-                  rows={3}
-                  placeholder="Detailed simulated tournament story body (min 20 chars)..."
-                  value={manualBody}
-                  onChange={(e) => setManualBody(e.target.value)}
-                  className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white"
-                />
-                <div className="grid grid-cols-2 gap-2 font-mono">
-                  <select
-                    value={manualCat}
-                    onChange={(e) => setManualCat(e.target.value)}
-                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1.5 text-white text-[11px]"
-                  >
-                    {categories.map((c) => (
-                      <option key={c.slug} value={c.slug}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={manualSeverity}
-                    onChange={(e) => setManualSeverity(e.target.value)}
-                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1.5 text-white text-[11px]"
-                  >
-                    {["LOW", "MEDIUM", "HIGH", "CRITICAL"].map((sv) => (
-                      <option key={sv} value={sv}>
-                        {sv}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="grid grid-cols-3 gap-2 font-mono">
-                  <select
-                    value={manualSymbol}
-                    onChange={(e) => setManualSymbol(e.target.value)}
-                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1.5 text-white text-[11px]"
-                  >
-                    {["RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"].map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={manualDir}
-                    onChange={(e) => setManualDir(Number(e.target.value))}
-                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1.5 text-white text-[11px]"
-                  >
-                    <option value={1}>BULLISH (+1)</option>
-                    <option value={-1}>BEARISH (-1)</option>
-                  </select>
-                  <input
-                    type="number"
-                    step={0.5}
-                    min={0.5}
-                    max={30}
-                    value={manualMagPct}
-                    onChange={(e) => setManualMagPct(e.target.value)}
-                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1.5 text-white text-[11px]"
-                    title="Magnitude %"
-                  />
-                </div>
-                <button
-                  disabled={busy || manualHeadline.length < 10 || manualBody.length < 20}
-                  onClick={() =>
-                    runAction(async () => {
-                      const sevNum =
-                        manualSeverity === "CRITICAL"
-                          ? "0.95"
-                          : manualSeverity === "HIGH"
-                          ? "0.75"
-                          : manualSeverity === "MEDIUM"
-                          ? "0.50"
-                          : "0.30";
-                      await exchangeApi.adminCreateManualNews(selectedGameId, {
-                        category: manualCat || categories[0]?.slug || "MONETARY_POLICY",
-                        news_type: "BREAKING",
-                        headline: manualHeadline,
-                        body: manualBody,
-                        primary_symbol: manualSymbol,
-                        direction: manualDir >= 0 ? "POSITIVE" : "NEGATIVE",
-                        severity: sevNum,
-                        credibility: "0.95",
-                        surprise_factor: Math.min(1.5, Math.max(0.2, toNum(manualMagPct, 5) / 8)).toFixed(2),
-                        direct_weights: { [manualSymbol]: 1.0 },
-                        auto_approve: true,
-                      });
-                      setManualHeadline("");
-                      setManualBody("");
-                      notify("ok", "Created & approved custom news event.");
-                    })
-                  }
-                  className="w-full py-2 rounded bg-emerald-500 hover:bg-emerald-400 text-black font-mono font-bold uppercase disabled:opacity-40"
-                >
-                  Add Approved Event to Queue
-                </button>
-              </div>
-
-              {/* Extensible Custom Category Creator */}
-              <div className="bg-terminal-panel border border-terminal-border rounded p-4 space-y-2">
-                <div className="font-bold uppercase tracking-wider text-white">
-                  3. Register Custom Category ({categories.length} Active)
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    placeholder="slug_name"
-                    value={catSlug}
-                    onChange={(e) => setCatSlug(e.target.value)}
-                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1.5 font-mono text-white"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Display Name"
-                    value={catName}
-                    onChange={(e) => setCatName(e.target.value)}
-                    className="bg-[#070A10] border border-terminal-border rounded px-2 py-1.5 text-white"
-                  />
-                </div>
-                <button
-                  disabled={busy || catSlug.length < 3 || catName.length < 3}
-                  onClick={() =>
-                    runAction(async () => {
-                      await exchangeApi.adminCreateCategory({
-                        slug: catSlug.toLowerCase().replace(/[^a-z0-9_]/g, "_"),
-                        name: catName,
-                        description: "Custom tournament director news category",
-                        default_polarity_bias: 1,
-                        factor_weights: { india_gdp: 0.5, fiscal_capex: 0.4 },
-                      });
-                      setCatSlug("");
-                      setCatName("");
-                      notify("ok", "Custom category added to news engine.");
-                    })
-                  }
-                  className="w-full py-1.5 rounded bg-terminal-elevated border border-terminal-border hover:border-terminal-orange text-slate-200 font-mono font-bold uppercase disabled:opacity-40"
-                >
-                  + Add Category
-                </button>
-              </div>
-            </div>
-
-            {/* Right 8 Cols: Editorial Queue, Scheduling, Immediate Release & Retraction */}
-            <div className="xl:col-span-8 bg-terminal-panel border border-terminal-border rounded flex flex-col overflow-hidden">
-              <div className="px-4 py-2.5 border-b border-terminal-border bg-[#090D15] flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-white">
-                  Tournament News Queue &amp; Live Release Console ({newsEvents.length})
-                </span>
-                <div className="flex items-center gap-2 font-mono text-[10px]">
-                  <span>SCHED OFFSET (s):</span>
-                  <input
-                    type="number"
-                    min={5}
-                    value={scheduleOffsetSec}
-                    onChange={(e) => setScheduleOffsetSec(e.target.value)}
-                    className="w-16 bg-[#070A10] border border-terminal-border rounded px-1.5 py-0.5 text-white"
-                  />
-                  {["ALL", "DRAFT", "APPROVED", "SCHEDULED", "RELEASED", "REVERSED"].map((st) => (
-                    <button
-                      key={st}
-                      onClick={() => setNewsStatusFilter(st)}
-                      className={`px-2 py-0.5 rounded border ${
-                        newsStatusFilter === st
-                          ? "bg-terminal-orange text-black font-bold border-terminal-orange"
-                          : "border-terminal-border text-terminal-muted"
-                      }`}
-                    >
-                      {st}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="overflow-y-auto max-h-[680px] divide-y divide-terminal-border/60">
-                {newsEvents
-                  .filter((ev) => (newsStatusFilter === "ALL" ? true : ev.status === newsStatusFilter))
-                  .map((ev) => (
-                    <div key={ev.event_id} className="p-3.5 hover:bg-white/[0.02] space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-                          <span className="px-2 py-0.5 rounded bg-terminal-elevated border border-terminal-border text-terminal-orange font-bold">
-                            {ev.status}
-                          </span>
-                          <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-200">
-                            {ev.severity} • {ev.archetype}
-                          </span>
-                          <span className="text-terminal-muted">{ev.category_slug}</span>
-                          {ev.chain_id && (
-                            <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300">
-                              CHAIN {ev.chain_stage}/{ev.chain_total_stages}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 font-mono text-[10px]">
-                          {ev.status === "DRAFT" && (
-                            <button
-                              disabled={busy}
-                              onClick={() =>
-                                runAction(async () => {
-                                  await exchangeApi.adminApproveNews(selectedGameId, ev.event_id);
-                                  notify("ok", "News event approved.");
-                                })
-                              }
-                              className="px-2.5 py-1 rounded bg-sky-500/20 border border-sky-500/40 text-sky-300 font-bold"
-                            >
-                              APPROVE
-                            </button>
-                          )}
-
-                          {(ev.status === "APPROVED" || ev.status === "SCHEDULED") && (
-                            <>
-                              <button
-                                disabled={busy}
-                                onClick={() =>
-                                  runAction(async () => {
-                                    await exchangeApi.adminReleaseOrScheduleNews(
-                                      selectedGameId,
-                                      ev.event_id,
-                                      {
-                                        mode: "SCHEDULED",
-                                        scheduled_offset_sec: Math.trunc(
-                                          toNum(scheduleOffsetSec, 60)
-                                        ),
-                                      }
-                                    );
-                                    notify("ok", `Scheduled at T+${scheduleOffsetSec}s`);
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 font-bold"
-                              >
-                                SCHEDULE
-                              </button>
-                              <button
-                                disabled={busy}
-                                onClick={() =>
-                                  runAction(async () => {
-                                    await exchangeApi.adminReleaseOrScheduleNews(
-                                      selectedGameId,
-                                      ev.event_id,
-                                      { mode: "IMMEDIATE" }
-                                    );
-                                    notify("ok", `Released breaking wire: ${ev.headline}`);
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded bg-terminal-orange hover:bg-terminal-orangeHover text-black font-black"
-                              >
-                                FIRE BREAKING NOW
-                              </button>
-                            </>
-                          )}
-
-                          {ev.status === "RELEASED" && (
-                            <button
-                              disabled={busy}
-                              onClick={() =>
-                                runAction(async () => {
-                                  await exchangeApi.adminReverseNews(
-                                    selectedGameId,
-                                    ev.event_id,
-                                    "Official Tournament Director Retraction / Reversal"
-                                  );
-                                  notify("ok", "Issued official retraction & reversed fundamental shock.");
-                                })
-                              }
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 font-bold"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              REVERSE / RETRACT
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="text-xs font-bold text-white">{ev.headline}</div>
-                      <p className="text-[11px] text-terminal-muted line-clamp-2">{ev.body}</p>
-
-                      {/* Exact Pre-Computed Stock Impact Preview */}
-                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-                        <span className="text-terminal-muted">REF SHOCKS:</span>
-                        {ev.impacts.map((imp) => {
-                          const signedPct = imp.direction * toNum(imp.magnitude_pct, 0) * 100;
-                          return (
-                            <span
-                              key={imp.symbol}
-                              className={`px-1.5 py-0.5 rounded border ${
-                                signedPct >= 0
-                                  ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
-                                  : "bg-rose-500/10 border-rose-500/30 text-rose-300"
-                              }`}
-                            >
-                              {imp.symbol} {signedPct >= 0 ? `+${signedPct.toFixed(2)}%` : `${signedPct.toFixed(2)}%`}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* TAB 3: GAME SETUP, CONFIG & EMERGENCY LIFECYCLE CONTROLS */}
         {tab === "LIFECYCLE" && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
@@ -911,32 +474,6 @@ export default function AdminControlRoomPage() {
               <div className="font-bold uppercase tracking-wider text-terminal-orange flex items-center gap-2">
                 <Shield className="w-4 h-4" />
                 Live Phase &amp; Emergency Circuit Controls ({activeGame?.code})
-              </div>
-
-              <div className="rounded border border-terminal-border p-3 space-y-2">
-                <div className="font-bold text-white uppercase">Scenario configuration • {activeGame?.scenario_id ? `v${activeGame.scenario_version ?? "?"}` : "unassigned"}</div>
-                <div className="flex flex-wrap gap-2">
-                  <select aria-label="Selected game market scenario" value={configuredScenarioId}
-                    onChange={(e) => setConfiguredScenarioId(e.target.value)}
-                    disabled={!['DRAFT', 'LOBBY'].includes(activeGame?.status ?? "")}
-                    className="min-w-48 flex-1 bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white">
-                    {scenarios.filter((item) => item.status === "APPROVED").map((item) =>
-                      <option key={String(item.id)} value={String(item.id)}>{String(item.name)} • v{String(item.version)}</option>
-                    )}
-                  </select>
-                  <input aria-label="Selected game scenario seed" type="number" min="0" max="9007199254740991" value={configuredScenarioSeed}
-                    onChange={(e) => setConfiguredScenarioSeed(e.target.value)}
-                    disabled={!['DRAFT', 'LOBBY'].includes(activeGame?.status ?? "")}
-                    className="w-32 bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white" />
-                  <button type="button" disabled={busy || !configuredScenarioId || !['DRAFT', 'LOBBY'].includes(activeGame?.status ?? "")}
-                    onClick={() => runAction(async () => {
-                      await exchangeApi.adminSelectScenario(selectedGameId, configuredScenarioId,
-                        parseScenarioSeed(configuredScenarioSeed), actionReason);
-                      notify("ok", "Scenario, version, and replay seed saved to the immutable audit trail.");
-                    })}
-                    className="px-3 py-1.5 rounded bg-terminal-orange text-black font-bold">SAVE SCENARIO</button>
-                </div>
-                <p className="text-[10px] text-terminal-muted">Scenario changes are locked when authoritative trajectory playback begins. Replay seed and override reason are audited.</p>
               </div>
 
               <div className="rounded border border-terminal-border p-3 space-y-2">
@@ -1242,48 +779,10 @@ export default function AdminControlRoomPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] text-terminal-muted mb-1">MARKET VOLATILITY SCALE (0.1–5.0)</label>
-                  <input type="number" min="0.1" max="5" step="0.1" value={newVolatilityScale}
-                    onChange={(e) => setNewVolatilityScale(e.target.value)}
-                    className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white" />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-terminal-muted mb-1">MARKET SENTIMENT SCALE (0–3.0)</label>
-                  <input type="number" min="0" max="3" step="0.1" value={newSentimentScale}
-                    onChange={(e) => setNewSentimentScale(e.target.value)}
-                    className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white" />
-                </div>
-                <div>
                   <label className="block text-[10px] text-terminal-muted mb-1">STARTING SIMULATED CASH PER PLAYER (₹)</label>
                   <input type="number" min="1" step="1000" value={newInitialCash}
                     onChange={(e) => setNewInitialCash(e.target.value)}
                     className="w-full bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white" />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-[10px] text-terminal-muted mb-1">APPROVED MARKET SCENARIO</label>
-                  <div className="flex gap-2">
-                    <select value={newScenarioId} onChange={(e) => { setNewScenarioId(e.target.value); setScenarioPreview(null); }}
-                      className="flex-1 bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white">
-                      {scenarios.filter((s) => s.status === "APPROVED").map((s) => (
-                        <option key={String(s.id)} value={String(s.id)}>{String(s.name)} • v{String(s.version)}</option>
-                      ))}
-                    </select>
-                    <input aria-label="Scenario replay seed" type="number" min="0" max="9007199254740991" value={newScenarioSeed}
-                      onChange={(e) => { setNewScenarioSeed(e.target.value); setScenarioPreview(null); }}
-                      className="w-28 bg-[#070A10] border border-terminal-border rounded px-2.5 py-1.5 text-white" />
-                    <button type="button" disabled={!newScenarioId} onClick={() => runAction(async () => {
-                      setScenarioPreview(await exchangeApi.adminPreviewScenario(newScenarioId, parseScenarioSeed(newScenarioSeed)));
-                    })} className="px-3 py-1.5 rounded border border-terminal-border text-xs text-white">Preview</button>
-                  </div>
-                  <p className="mt-1 text-[9px] text-terminal-muted">SEED • immutable per-game trajectory replay. Quotes and scheduled fictional news are generated from this scenario.</p>
-                  {scenarioPreview && <div className="mt-2 rounded border border-terminal-border p-2 text-[10px] text-emerald-300">
-                    <p>{String(scenarioPreview.name)} v{String(scenarioPreview.version)} • seed {String(scenarioPreview.seed)} • {Array.isArray(scenarioPreview.news_schedule) ? scenarioPreview.news_schedule.length : 0} fictional news events</p>
-                    <div className="mt-1 grid grid-cols-2 sm:grid-cols-5 gap-1 text-terminal-muted">
-                      {Object.entries((scenarioPreview.trajectories || {}) as Record<string, Array<{ price: string }>>).map(([symbol, path]) =>
-                        <span key={symbol}>{symbol}: ₹{path[0]?.price ?? "—"} → ₹{path[path.length - 1]?.price ?? "—"}</span>
-                      )}
-                    </div>
-                  </div>}
                 </div>
               </div>
 
@@ -1301,10 +800,8 @@ export default function AdminControlRoomPage() {
                       initial_margin_ratio: newInitMargin,
                       maintenance_margin_ratio: newMaintMargin,
                       initial_cash: newInitialCash,
-                      scenario_id: newScenarioId,
-                      scenario_seed: parseScenarioSeed(newScenarioSeed),
-                      simulation_volatility_scale: newVolatilityScale,
-                      simulation_sentiment_scale: newSentimentScale,
+                      // A session is quoted from the CSV datasets mapped to it after
+                      // creation; there is no synthetic trajectory to select.
                     });
                     setSelectedGameId(created.game_id);
                     notify("ok", `Provisioned game ${created.code} with 5 simulated Indian stocks.`);

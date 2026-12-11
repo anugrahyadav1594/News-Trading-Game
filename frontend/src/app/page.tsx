@@ -8,7 +8,7 @@ import { useAuthStore } from "@/store/authStore";
 const QUICK_ACCOUNTS = [
   {
     label: "Tournament Director (Admin)",
-    sub: "Control Room, News Desk & Surveillance",
+    sub: "Control Room, Market Data & Surveillance",
     email: "admin@quantrelic-mtt.in",
     pass: "MttAdmin@2026!",
     role: "ADMIN" as const,
@@ -95,8 +95,8 @@ export default function EntryGatePage() {
         <ShieldAlert className="w-4 h-4 text-terminal-orange shrink-0" />
         <span>
           <strong className="text-terminal-orange">TOURNAMENT SIMULATION PLATFORM:</strong> All stock
-          prices and breaking news scenarios in NEWS TRADING — MTT are
-          fictional tournament constructs created for Quantrelic Analytics. Never real NSE/BSE data.
+          prices on the MTT tournament terminal are replayed from administrator-uploaded
+          historical CSV data — never a live NSE/BSE feed, and never a real order.
         </span>
       </div>
 

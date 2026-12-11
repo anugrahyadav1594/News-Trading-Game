@@ -2,7 +2,6 @@
 
 import React from "react";
 import { MarketLineChart } from "@/components/MarketLineChart";
-import { NewsWirePanel } from "@/components/NewsWirePanel";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
 import { formatQty } from "@/lib/format";
@@ -100,7 +99,7 @@ export function StockDetailView() {
               </div>
             </div>
 
-            {/* Short-Borrow Pool & Company News */}
+            {/* Short-Borrow Pool */}
             <div className="space-y-3">
               <div className="bg-terminal-panel border border-terminal-border rounded p-3.5 space-y-2">
                 <div className="text-xs font-bold uppercase tracking-wider text-white">
@@ -131,8 +130,6 @@ export function StockDetailView() {
                   <span>Player Short Cap: {formatQty(stock?.short_position_limit ?? 500)} sh</span>
                 </div>
               </div>
-
-              <NewsWirePanel filterSymbol={selectedSymbol} maxHeightClass="max-h-[250px]" />
             </div>
           </div>
         </div>

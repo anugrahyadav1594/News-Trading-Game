@@ -384,68 +384,6 @@ export interface TradeRecord {
   remark?: string | null;
 }
 
-export interface ReleasedNewsItem {
-  event_id: string;
-  headline: string;
-  body: string;
-  category_slug: string;
-  archetype: string;
-  severity: string;
-  is_Chain?: boolean;
-  chain_id: string | null;
-  chain_stage: number | null;
-  chain_total_stages: number | null;
-  certainty_pct: string;
-  affected_symbols: string[];
-  released_at: string | null;
-  status: string;
-  simulation_disclaimer: string;
-}
-
-export interface LeaderboardEntry {
-  rank: number;
-  game_participant_id: string;
-  tournament_code: string;
-  username: string;
-  display_name: string;
-  institution: string | null;
-  net_worth: string;
-  return_pct: string;
-  realized_pnl: string;
-  available_cash: string;
-  order_reserved_cash: string;
-  long_market_value: string;
-  short_liability: string;
-  unfunded_debt: string;
-  is_final: boolean;
-}
-
-export interface AdminNewsImpactItem {
-  symbol: string;
-  direction: number;
-  magnitude_pct: string;
-  transient_Ratio?: string;
-  transient_ratio?: string;
-  half_life_sec: number;
-}
-
-export interface AdminNewsEvent {
-  event_id: string;
-  category_slug: string;
-  archetype: string;
-  severity: string;
-  headline: string;
-  body: string;
-  status: string;
-  chain_id: string | null;
-  chain_stage: number | null;
-  chain_total_stages: number | null;
-  scheduled_offset_sec: number | null;
-  scheduled_release_at: string | null;
-  released_at: string | null;
-  impacts: AdminNewsImpactItem[];
-}
-
 export interface SurveillanceDashboard {
   game_id: string;
   status: GameStatus;
@@ -578,6 +516,5 @@ export interface MarketReconnectState {
   candlesBySymbol: Record<string, CandleBar[]>;
   open_orders: OrderRecord[];
   portfolio: Record<string, unknown> | null;
-  news: ReleasedNewsItem[];
   game: Record<string, unknown> | null;
 }

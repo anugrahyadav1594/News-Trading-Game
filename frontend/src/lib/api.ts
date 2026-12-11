@@ -1,5 +1,4 @@
 import type {
-  AdminNewsEvent,
   AuditEntry,
   AuthResponse,
   CandleBar,
@@ -18,7 +17,6 @@ import type {
   OrderPriceType,
   OrderRecord,
   PortfolioValuation,
-  ReleasedNewsItem,
   ReplayPosition,
   SellPreview,
   SquareOffPreview,
@@ -195,45 +193,6 @@ export function normalizeStock(
       reserved_order_shares: Number(pool.reserved_pool_shares ?? 0),
       remaining_shares: Number(pool.available_pool_shares ?? 15000),
     },
-  };
-}
-
-function severityLabel(sevVal: unknown): string {
-  const n = Number(sevVal);
-  if (!Number.isFinite(n)) return String(sevVal || "MEDIUM").toUpperCase();
-  if (n >= 0.85) return "CRITICAL";
-  if (n >= 0.65) return "HIGH";
-  if (n >= 0.4) return "MEDIUM";
-  return "LOW";
-}
-
-export function normalizeNewsItem(ev: Record<string, unknown>): ReleasedNewsItem {
-  const syms = new Set<string>();
-  if (typeof ev.primary_symbol === "string" && ev.primary_symbol) syms.add(ev.primary_symbol);
-  if (Array.isArray(ev.secondary_symbols)) {
-    for (const s of ev.secondary_symbols) if (typeof s === "string" && s) syms.add(s);
-  }
-  if (syms.size === 0) {
-    for (const s of ["RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"]) syms.add(s);
-  }
-  return {
-    event_id: String(ev.id ?? ev.event_id ?? ""),
-    headline: String(ev.headline ?? ""),
-    body: String(ev.body ?? ""),
-    category_slug: String(ev.category ?? ""),
-    archetype: String(ev.news_type ?? "BREAKING"),
-    severity: severityLabel(ev.severity),
-    chain_id: ev.chain_id ? String(ev.chain_id) : null,
-    chain_stage: ev.chain_stage != null ? Number(ev.chain_stage) : null,
-    chain_total_stages: ev.chain_total_stages != null ? Number(ev.chain_total_stages) : null,
-    certainty_pct: String(ev.credibility ?? "0.90"),
-    affected_symbols: Array.from(syms),
-    released_at: ev.released_at ? String(ev.released_at) : null,
-    status: String(ev.news_type === "REVERSAL" ? "REVERSED" : "RELEASED"),
-    simulation_disclaimer: String(
-      ev.simulation_label ??
-        "SIMULATED TOURNAMENT WIRE — Fictional scenario for Mumbai Trading Tournament (Quantrelic Analytics)."
-    ),
   };
 }
 
@@ -481,18 +440,7 @@ export const exchangeApi = {
         ? (raw.open_orders as Array<Record<string, unknown>>).map(normalizeOrder)
         : [],
       portfolio: (raw.portfolio as Record<string, unknown>) || null,
-      news: Array.isArray(raw.news)
-        ? (raw.news as Array<Record<string, unknown>>).map(normalizeNewsItem)
-        : [],
       game: (raw.game as Record<string, unknown>) || null,
-    };
-  },
-
-  getNewsFeed: async (gameId: string) => {
-    const arr = await request<Array<Record<string, unknown>>>(`/api/v1/games/${gameId}/news`);
-    return {
-      simulation_notice: "SIMULATED TOURNAMENT NEWS",
-      items: arr.map(normalizeNewsItem),
     };
   },
 
@@ -724,9 +672,6 @@ export const exchangeApi = {
   },
 
   // Admin Control Room Endpoints
-  adminListScenarios: async (): Promise<Array<Record<string, unknown>>> =>
-    request<Array<Record<string, unknown>>>("/api/v1/admin/scenarios"),
-
   adminListMarketDatasets: async (): Promise<MarketDatasetListing> => {
     const raw = await request<Record<string, unknown>>("/api/v1/admin/market-data/datasets");
     return {
@@ -779,14 +724,6 @@ export const exchangeApi = {
       method: "DELETE", body: JSON.stringify(payload),
     }),
 
-  adminPreviewScenario: async (scenarioId: string, seed?: number): Promise<Record<string, unknown>> =>
-    request<Record<string, unknown>>(`/api/v1/admin/scenarios/${scenarioId}/preview${seed != null ? `?seed=${seed}` : ""}`),
-
-  adminSelectScenario: async (gameId: string, scenarioId: string, seed?: number, reason?: string) =>
-    request<Record<string, unknown>>(`/api/v1/admin/games/${gameId}/scenario`, {
-      method: "PUT", body: JSON.stringify({ scenario_id: scenarioId, seed, reason }),
-    }),
-
   adminCreateGame: async (payload: Record<string, unknown>): Promise<GameSummary> => {
     const g = await request<Record<string, unknown>>("/api/v1/admin/games", {
       method: "POST",
@@ -827,145 +764,6 @@ export const exchangeApi = {
       }
     );
     return { cancelled_orders: res.cancelled_count };
-  },
-
-  adminListCategories: async () => {
-    const arr = await request<Array<Record<string, unknown>>>("/api/v1/admin/news/categories");
-    return {
-      categories: arr.map((c) => ({
-        category_id: String(c.code),
-        slug: String(c.code),
-        name: String(c.display_name),
-        description: String(c.domain_group || ""),
-        default_polarity_bias: 1,
-        is_builtin: Boolean(c.is_builtin),
-      })),
-    };
-  },
-
-  adminCreateCategory: async (payload: {
-    slug: string;
-    name: string;
-    description: string;
-    default_polarity_bias: number;
-    factor_weights: Record<string, number>;
-  }) => {
-    const c = await request<Record<string, unknown>>("/api/v1/admin/news/categories", {
-      method: "POST",
-      body: JSON.stringify({
-        code: payload.slug,
-        display_name: payload.name,
-        domain_group: "Director Custom",
-        default_factors: Object.keys(payload.factor_weights),
-      }),
-    });
-    return { category_id: String(c.code), slug: String(c.code), name: String(c.display_name) };
-  },
-
-  adminGenerateNewsBatch: async (
-    gameId: string,
-    payload: { count: number; include_chains: boolean; seed?: number | null; auto_approve: boolean }
-  ) => {
-    const res = await request<{ generated_count: number }>(
-      `/api/v1/admin/games/${gameId}/news/generate`,
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }
-    );
-    return { generated_count: res.generated_count };
-  },
-
-  adminCreateManualNews: async (gameId: string, payload: Record<string, unknown>) => {
-    const ev = await request<Record<string, unknown>>(
-      `/api/v1/admin/games/${gameId}/news/custom`,
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }
-    );
-    return { event_id: String(ev.id), status: String(ev.approval_status) };
-  },
-
-  adminListNewsEvents: async (gameId: string): Promise<{ events: AdminNewsEvent[] }> => {
-    const arr = await request<Array<Record<string, unknown>>>(`/api/v1/admin/games/${gameId}/news`);
-    return {
-      events: arr.map((ev) => {
-        const imps = Array.isArray(ev.impacts) ? ev.impacts : [];
-        return {
-          event_id: String(ev.id),
-          category_slug: String(ev.category),
-          archetype: String(ev.news_type),
-          severity: severityLabel(ev.severity),
-          headline: String(ev.headline),
-          body: String(ev.body),
-          status: String(ev.approval_status),
-          chain_id: ev.chain_id ? String(ev.chain_id) : null,
-          chain_stage: ev.chain_stage != null ? Number(ev.chain_stage) : null,
-          chain_total_stages: ev.chain_total_stages != null ? Number(ev.chain_total_stages) : null,
-          scheduled_offset_sec: ev.scheduled_game_sec != null ? Number(ev.scheduled_game_sec) : null,
-          scheduled_release_at: null,
-          released_at: ev.released_at ? String(ev.released_at) : null,
-          impacts: imps.map((m: Record<string, unknown>) => {
-            const pctDelta = Number(m.estimated_pct_delta ?? 0);
-            return {
-              symbol: String(m.symbol),
-              direction: pctDelta >= 0 ? 1 : -1,
-              magnitude_pct: String(Math.abs(pctDelta) / 100),
-              half_life_sec: 120,
-            };
-          }),
-        };
-      }),
-    };
-  },
-
-  adminApproveNews: async (gameId: string, eventId: string) => {
-    const ev = await request<Record<string, unknown>>(
-      `/api/v1/admin/games/${gameId}/news/${eventId}/approve`,
-      {
-        method: "POST",
-        body: JSON.stringify({ approve: true }),
-      }
-    );
-    return { event_id: String(ev.id), status: String(ev.approval_status) };
-  },
-
-  adminReleaseOrScheduleNews: async (
-    gameId: string,
-    eventId: string,
-    payload: { mode: "IMMEDIATE" | "SCHEDULED"; scheduled_offset_sec?: number }
-  ) => {
-    const ev = await request<Record<string, unknown>>(
-      `/api/v1/admin/games/${gameId}/news/${eventId}/release`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          mode: payload.mode,
-          scheduled_game_sec: payload.scheduled_offset_sec ?? null,
-        }),
-      }
-    );
-    return {
-      event_id: String(ev.id),
-      status: String(ev.approval_status),
-      released_at: ev.released_at ? String(ev.released_at) : null,
-    };
-  },
-
-  adminReverseNews: async (gameId: string, eventId: string, reason: string) => {
-    const ev = await request<Record<string, unknown>>(
-      `/api/v1/admin/games/${gameId}/news/${eventId}/reverse`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          reversal_ratio: "1.0",
-          release_immediately: true,
-          body: reason,
-        }),
-      }
-    );
-    return { reversed_event_id: String(ev.id), status: String(ev.approval_status) };
   },
 
   adminSurveillance: async (gameId: string): Promise<SurveillanceDashboard> => {
