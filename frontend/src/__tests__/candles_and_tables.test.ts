@@ -4,7 +4,14 @@ import {
   candleRecordLabel,
   CANDLE_RECORD_EPOCH,
 } from "../lib/format";
-import { clockOffset, mergeCandle, mergeSeries, remainingFromDeadline } from "../lib/candles";
+import {
+  bufferCandle,
+  clockOffset,
+  mergeCandle,
+  mergeCandles,
+  mergeSeries,
+  remainingFromDeadline,
+} from "../lib/candles";
 import type { CandleBar } from "../types/exchange";
 
 const candle = (index: number, overrides: Partial<CandleBar> = {}): CandleBar => ({
@@ -84,6 +91,70 @@ describe("incremental candle merging (no full chart reload)", () => {
     const merged = mergeSeries(live, snapshot);
     expect(merged.map((c) => c.sequence_no)).toEqual([1, 2, 3]);
     expect(merged[1].close).toBe(250);
+  });
+});
+
+describe("frame-batched candle buffer", () => {
+  it("keeps one row per timestamp and the newest state for that row", () => {
+    const buffer = new Map<number, CandleBar>();
+    for (const close of [101, 102, 103]) {
+      bufferCandle(buffer, candle(4, { is_final: false, close }));
+    }
+    expect(buffer.size).toBe(1);
+    expect(buffer.get(candle(4).time)?.close).toBe(103);
+  });
+
+  it("retains every distinct timestamp of a catch-up burst", () => {
+    const buffer = new Map<number, CandleBar>();
+    // Four forming ticks of one candle interleaved with six completions.
+    for (const index of [0, 1, 1, 2, 2, 3, 3, 3, 4, 5]) {
+      bufferCandle(buffer, candle(index, { is_final: index < 5 }));
+    }
+    expect(Array.from(buffer.keys()).sort((a, b) => a - b)).toEqual(
+      [0, 1, 2, 3, 4, 5].map((index) => candle(index).time)
+    );
+  });
+
+  it("refuses to downgrade a completed record inside the buffer", () => {
+    const buffer = new Map<number, CandleBar>();
+    bufferCandle(buffer, candle(2, { is_final: true, close: 500 }));
+    bufferCandle(buffer, candle(2, { is_final: false, close: 111 }));
+    const stored = buffer.get(candle(2).time);
+    expect(stored?.is_final).toBe(true);
+    expect(stored?.close).toBe(500);
+  });
+
+  it("merges a whole batch in one pass, sorted and unique", () => {
+    const series = [candle(0, { is_final: true }), candle(1)];
+    const merged = mergeCandles(series, [candle(4), candle(2), candle(1, { close: 777 })]);
+    expect(merged.map((c) => c.sequence_no)).toEqual([1, 2, 3, 5]);
+    expect(merged[1].close).toBe(777);
+    // The untouched head keeps its identity, so the chart appends rather than
+    // re-rendering the whole series.
+    expect(merged[0]).toBe(series[0]);
+  });
+
+  it("keeps a completed tail when the batch rewrites only earlier rows", () => {
+    const series = [candle(0), candle(1), candle(2, { is_final: true })];
+    const merged = mergeCandles(series, [candle(1, { close: 321 })]);
+    expect(merged.map((c) => c.sequence_no)).toEqual([1, 2, 3]);
+    expect(merged[1].close).toBe(321);
+    expect(merged[2]).toBe(series[2]);
+  });
+
+  it("never downgrades a completed series row from a late provisional batch", () => {
+    const series = [candle(0), candle(1, { is_final: true, close: 404 })];
+    const merged = mergeCandles(series, [candle(1, { is_final: false, close: 99 })]);
+    expect(merged).toHaveLength(2);
+    expect(merged[1].is_final).toBe(true);
+    expect(merged[1].close).toBe(404);
+  });
+
+  it("repairs a gap by inserting the earlier record in order", () => {
+    const series = [candle(0, { is_final: true }), candle(2, { is_final: true })];
+    const merged = mergeCandles(series, [candle(1, { is_final: true })]);
+    expect(merged.map((c) => c.sequence_no)).toEqual([1, 2, 3]);
+    expect(mergeCandles(series, [])).toBe(series);
   });
 });
 

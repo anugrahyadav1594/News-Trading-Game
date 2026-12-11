@@ -24,6 +24,76 @@ export function mergeCandle(existing: CandleBar[], incoming: CandleBar): CandleB
   return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
 }
 
+/** A completed record outranks a provisional one for the same candle. */
+function isFinal(candle: CandleBar): boolean {
+  return candle.is_final === true;
+}
+
+/**
+ * Fold one streamed candle into a per-timestamp buffer.
+ *
+ * The buffer is keyed by candle time, so the many updates of one forming candle
+ * coalesce while every distinct record of a catch-up burst is retained. Finality
+ * is monotonic: once a timestamp holds a completed record, a stale provisional
+ * tick for the same timestamp is discarded instead of downgrading it.
+ */
+export function bufferCandle(buffer: Map<number, CandleBar>, candle: CandleBar): void {
+  const previous = buffer.get(candle.time);
+  if (previous && isFinal(previous) && !isFinal(candle)) return;
+  buffer.set(candle.time, previous ? { ...previous, ...candle } : candle);
+}
+
+/**
+ * Merge a batch of buffered records into the series in one pass.
+ *
+ * The normal tick keeps the tail fast path (identity of every earlier record is
+ * preserved, so the chart appends instead of re-rendering), and the batch stays
+ * sorted and unique either way. As in `bufferCandle`, a completed record is never
+ * replaced by a provisional one — including across flush boundaries.
+ */
+export function mergeCandles(existing: CandleBar[], incoming: CandleBar[]): CandleBar[] {
+  if (!incoming.length) return existing;
+  const sorted = incoming.length > 1 ? [...incoming].sort((a, b) => a.time - b.time) : incoming;
+  const tail = existing[existing.length - 1];
+
+  if (!tail || sorted[0].time >= tail.time) {
+    // Everything touches the tail: keep the head untouched and only rewrite the
+    // records the batch actually mentions (a batch may contain several new rows).
+    const body: CandleBar[] = [];
+    let tailPlaced = false;
+    const placeTail = () => {
+      body.push(tail);
+      tailPlaced = true;
+    };
+    for (const candle of sorted) {
+      // The batch never reaches behind the tail, so an untouched tail is simply the
+      // first record of this region; `existing` is sorted, so it cannot go last.
+      if (tail && !tailPlaced && candle.time > tail.time) placeTail();
+      if (tail && candle.time === tail.time) {
+        placeTail();
+        // A provisional record never overwrites a completed one.
+        if (isFinal(tail) && !isFinal(candle)) body[body.length - 1] = tail;
+        else body[body.length - 1] = { ...tail, ...candle };
+      } else {
+        body.push(candle);
+      }
+    }
+    if (tail && !tailPlaced) placeTail();
+    return existing.slice(0, tail ? -1 : 0).concat(body);
+  }
+
+  // Out-of-order or backfilled records: rebuild keyed by timestamp so the series
+  // keeps one row per candle and stays sorted.
+  const byTime = new Map<number, CandleBar>();
+  for (const candle of existing) byTime.set(candle.time, candle);
+  for (const candle of sorted) {
+    const previous = byTime.get(candle.time);
+    if (previous && isFinal(previous) && !isFinal(candle)) continue;
+    byTime.set(candle.time, previous ? { ...previous, ...candle } : candle);
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
+
 /** Merge a reconnect snapshot into a live series without gaps or duplicates. */
 export function mergeSeries(existing: CandleBar[], incoming: CandleBar[]): CandleBar[] {
   if (!incoming.length) return existing;

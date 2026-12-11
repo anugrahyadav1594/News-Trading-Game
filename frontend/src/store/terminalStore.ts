@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { clockOffset, mergeCandle } from "@/lib/candles";
+import { bufferCandle, clockOffset, mergeCandles } from "@/lib/candles";
 import { exchangeApi, normalizeClock, normalizeStock } from "@/lib/api";
 import type {
   CandleWindow,
@@ -127,13 +127,20 @@ function positionKeys(portfolio: { long_holdings?: { symbol: string; position_id
 type PendingStream = {
   clock: Record<string, unknown> | null;
   market: { stocks: Array<Record<string, unknown>>; meta: Record<string, unknown> } | null;
-  candle: CandleBar | null;
+  /**
+   * Keyed by candle `time`: one frame can carry several distinct records (a
+   * catch-up burst after a stall or a reconnect), so a single slot would keep only
+   * the last one and silently drop the rest. Repeated updates of the same candle
+   * still coalesce, because they share a timestamp.
+   */
+  candles: Map<number, CandleBar>;
   candleEpoch: number;
   book: Record<string, unknown> | null;
 };
-let pendingStream: PendingStream = {
-  clock: null, market: null, candle: null, candleEpoch: 0, book: null,
-};
+const emptyPendingStream = (): PendingStream => ({
+  clock: null, market: null, candles: new Map(), candleEpoch, book: null,
+});
+let pendingStream: PendingStream = emptyPendingStream();
 let flushHandle: number | null = null;
 let privateRefreshHandle: ReturnType<typeof setTimeout> | null = null;
 let privateRefreshAt = 0;
@@ -172,6 +179,49 @@ function scheduleFlush(flush: () => void) {
       : (setTimeout(run, 16) as unknown as number);
 }
 
+/**
+ * Development-only diagnostic for the streamed candle buffer.
+ *
+ * A catch-up burst must survive the frame coalescing intact, so each flush is
+ * measured: how many distinct timestamps arrived, how many were already in the
+ * series, how many landed, and how the series grew. A batch that reports fewer
+ * written rows than distinct timestamps means records are still being lost; a
+ * `seq_gaps` count above zero means the authoritative ordinals skipped a candle,
+ * which would be a server-side gap rather than a buffer problem.
+ */
+function reportCandleBatch(batch: CandleBar[], merged: CandleBar[], previous: CandleBar[]) {
+  const before = new Map(previous.map((item) => [item.time, item]));
+  const written = new Map(merged.map((item) => [item.time, item]));
+  let coalesced = 0;
+  let missing = 0;
+  let downgrades = 0;
+  for (const candle of batch) {
+    const had = before.get(candle.time);
+    if (had) coalesced += 1;
+    const stored = written.get(candle.time);
+    if (!stored) {
+      missing += 1;
+      continue;
+    }
+    if (had?.is_final === true && stored.is_final !== true) downgrades += 1;
+  }
+  let seqGaps = 0;
+  const ordered = [...batch].sort((a, b) => a.time - b.time);
+  for (let i = 1; i < ordered.length; i += 1) {
+    const prev = ordered[i - 1].sequence_no;
+    const next = ordered[i].sequence_no;
+    if (prev != null && next != null && next - prev !== 1) seqGaps += 1;
+  }
+  if (batch.length > 1 || missing > 0 || downgrades > 0) {
+    // eslint-disable-next-line no-console
+    console.debug(
+      `[candles] flush: distinct=${batch.length} coalesced=${coalesced} ` +
+        `new=${batch.length - coalesced} series=${previous.length}->${merged.length} ` +
+        `missing=${missing} downgrades=${downgrades} seq_gaps=${seqGaps}`
+    );
+  }
+}
+
 function cancelFlush() {
   if (flushHandle === null) return;
   if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
@@ -185,12 +235,13 @@ function cancelFlush() {
 /**
  * One store write and one render per animation frame, however many frames the
  * socket delivered in that frame: the clock supersedes itself, quotes supersede
- * themselves and a candle supersedes itself.
+ * themselves, and every distinct candle record of the frame is merged in one pass.
  */
 function flushPendingStream() {
   const pending = pendingStream;
-  if (!pending.clock && !pending.market && !pending.candle && !pending.book) return;
-  pendingStream = { clock: null, market: null, candle: null, candleEpoch, book: null };
+  if (!pending.clock && !pending.market && !pending.candles.size && !pending.book) return;
+  const batch = Array.from(pending.candles.values());
+  pendingStream = emptyPendingStream();
 
   const state = useTerminalStore.getState();
   const patch: Partial<TerminalState> = {};
@@ -261,8 +312,15 @@ function flushPendingStream() {
     };
   }
 
-  if (pending.candle && epochOk) {
-    patch.candles = mergeCandle(state.candles, pending.candle);
+  if (batch.length && epochOk) {
+    // Every record buffered for this frame lands in the same write: sorted by
+    // timestamp, one row per candle, and a completed candle is never reopened by a
+    // provisional tick that arrived late.
+    patch.candles = mergeCandles(state.candles, batch);
+    // Statically dead in a production bundle: the diagnostic never runs there.
+    if (process.env.NODE_ENV !== "production") {
+      reportCandleBatch(batch, patch.candles, state.candles);
+    }
   }
 
   useTerminalStore.setState(patch);
@@ -601,6 +659,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
               source_final_ohlc: (rawCandle.source_final_ohlc as CandleBar["source_final_ohlc"]) ?? null,
               is_final: eventName === "CANDLE_COMPLETED" ? true : Boolean(rawCandle.is_final),
               is_synthetic: Boolean(rawCandle.is_synthetic),
+              source_sequence_no:
+                rawCandle.source_sequence_no != null ? Number(rawCandle.source_sequence_no) : null,
               formation_elapsed_sec:
                 rawCandle.formation_elapsed_sec != null
                   ? Number(rawCandle.formation_elapsed_sec)
@@ -611,7 +671,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             // The chart is updated incrementally: only the touched record changes,
             // and only for the instrument currently on screen.
             if (symbol === get().selectedSymbol) {
-              pendingStream.candle = candle;
+              // Buffered by timestamp: a burst of distinct records survives until the
+              // frame flushes, while repeated updates of one candle coalesce.
+              bufferCandle(pendingStream.candles, candle);
               pendingStream.candleEpoch = candleEpoch;
               scheduleFlush(flushPendingStream);
             }
@@ -684,7 +746,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     currentStreamGameId = null;
     // Drop anything buffered for the closed stream so a stale tick can never be
     // applied after reconnecting to a different game, and release the timers.
-    pendingStream = { clock: null, market: null, candle: null, candleEpoch, book: null };
+    pendingStream = emptyPendingStream();
     cancelFlush();
     if (privateRefreshHandle !== null) {
       clearTimeout(privateRefreshHandle);
