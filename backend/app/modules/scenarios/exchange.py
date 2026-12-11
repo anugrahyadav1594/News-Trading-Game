@@ -3,7 +3,10 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import logging
 from decimal import Decimal
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -301,6 +304,63 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         latest_trade_price=price, latest_trade_qty=qty)
     return SimulatedTradeNotice(ex.id, order.sequence_num, order.game_participant_id, order.id,
                                 price, qty, gross, order.side, now)
+
+
+async def try_dealer_fill(
+    session: AsyncSession,
+    *,
+    game: Game,
+    stock: Stock,
+    ref: MarketReferencePrice,
+    order: Order,
+    submitter_pf: PlayerPortfolio,
+    submitter_holding: PlayerStockHolding,
+    submitter_short: ShortPosition,
+    pool: BorrowingPoolInventory,
+    now: datetime,
+) -> SimulatedTradeNotice | None:
+    """Fill an order's remainder against the simulated dealer.
+
+    Used by the player-vs-player path when the instrument is backed by a CSV
+    dataset: the dealer that publishes the quote is also the counterparty, exactly
+    as in a scenario game. That is what makes a dataset-mapped session tradable
+    without inventing a synthetic market -- and it deliberately reuses `_execute`,
+    so the cash ledger, share ledger, borrow pool and margin collateral are
+    updated by the ONE existing accounting path, not a parallel one.
+
+    Returns the notice when a print happened, ``None`` when the order was not
+    executable (no quote, price outside its limit, or nothing left to fill).
+    """
+    if order.remaining_quantity <= 0:
+        return None
+    if ref.best_bid is None or ref.best_ask is None:
+        # The quote is refreshed from the tape immediately before this call, so a
+        # missing quote at this point is a real condition worth reporting (it is
+        # what a halted or unmapped instrument looks like), not routine chatter.
+        logger.warning(
+            "dealer fill declined for %s: no quote (bid=%s ask=%s)",
+            stock.symbol, ref.best_bid, ref.best_ask,
+        )
+        return None
+    side = order.side
+    quote = to_dec(ref.best_ask) if side == OrderSide.BUY.value else to_dec(ref.best_bid)
+    if quote <= ZERO:
+        return None
+    limit = to_dec(order.limit_price) if order.limit_price is not None else None
+    if order.price_type == OrderPriceType.LIMIT.value and limit is not None:
+        # A marketable limit (buy limit >= ask, sell limit <= bid) is executable now
+        # and fills against the dealer at the touch, never worse than its limit.
+        # A limit the quote has not reached is NOT executable: it stays in the book
+        # and keeps its place in the queue.
+        if side == OrderSide.BUY.value and quote > limit:
+            return None
+        if side == OrderSide.SELL.value and quote < limit:
+            return None
+    price = _fill_price(side, order.price_type, limit, quote)
+    return await _execute(
+        session, order, game, stock, ref, submitter_pf,
+        submitter_holding, submitter_short, pool, price, now,
+    )
 
 
 async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,

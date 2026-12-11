@@ -92,16 +92,34 @@ def test_playback_does_not_read_market_trajectory_points():
 
 
 def test_news_release_returns_prices_unchanged():
-    """``apply_released_news_to_market`` must be a no-op for prices."""
+    """``apply_released_news_to_market`` must be a no-op for prices.
+
+    The real contract is not "this function contains no assignment" -- it needs
+    local variables to build its return value. It is "this function never writes a
+    price back to a persisted row": no attribute of a reference-price/stock object is
+    assigned, and no UPDATE is issued. That is what the AST check below asserts.
+    """
     tree = ast.parse(inspect.getsource(pricing_module.apply_released_news_to_market))
-    # The body reads prices and returns them; it never assigns a new one.
-    assignments = [
+
+    price_row_writes = [
         node
         for node in ast.walk(tree)
         if isinstance(node, (ast.Assign, ast.AugAssign))
-        and not (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        # ``something.price_field = ...`` -- an attribute write is the mutation to
+        # catch; plain locals like ``prices[symbol] = ...`` are just bookkeeping.
+        if isinstance(target, ast.Attribute)
     ]
-    assert not assignments, "news must not mutate price state"
+    assert not price_row_writes, "news must not write a price back to a row"
+
+    # No UPDATE of any price column, and no recompute that would republish one.
+    source = inspect.getsource(pricing_module.apply_released_news_to_market)
+    assert ".update(" not in source, "news must not issue an UPDATE"
+    assert "recompute_stock_market_metrics" not in source, (
+        "news must not republish a quote"
+    )
+    # It only ever READS the reference price.
+    assert "fundamental_ref_price" in source
     assert "REMOVED" in (pricing_module.apply_released_news_to_market.__doc__ or "")
 
 

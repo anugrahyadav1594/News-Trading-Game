@@ -300,6 +300,26 @@ async def describe_assignment(session: AsyncSession, game: Game) -> dict[str, An
     }
 
 
+async def mapping_for_instrument(
+    session: AsyncSession, game_id: uuid.UUID, stock_id: uuid.UUID
+) -> tuple[GameStockMarketData, MarketDataSet] | None:
+    """The dataset assignment for one instrument of one game, or None.
+
+    The single place that answers "what CSV is this stock replaying?", so the
+    administrator console, the session gate and the tests cannot drift apart.
+    """
+    return (
+        await session.execute(
+            select(GameStockMarketData, MarketDataSet)
+            .join(MarketDataSet, MarketDataSet.id == GameStockMarketData.dataset_id)
+            .where(
+                GameStockMarketData.game_id == game_id,
+                GameStockMarketData.stock_id == stock_id,
+            )
+        )
+    ).first()
+
+
 __all__ = [
     "DEFAULT_HISTORICAL_RECORDS",
     "MarketDataConfigurationError",
@@ -307,6 +327,7 @@ __all__ = [
     "clear_dataset_assignment",
     "dataset_continuity_report",
     "describe_assignment",
+    "mapping_for_instrument",
     "instrument_uses_market_data",
     "split_limits",
     "unreviewed_continuity_blocks",

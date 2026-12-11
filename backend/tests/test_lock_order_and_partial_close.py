@@ -35,11 +35,11 @@ def test_the_canonical_order_covers_every_shared_row():
     assert CANONICAL_LOCK_ORDER == (
         "games",
         "stocks",
+        "orders",
         "player_portfolios",
         "player_stock_holdings",
         "short_positions",
-        "stock_borrow_pools",
-        "orders",
+        "borrow_pools",
     )
 
 
@@ -58,6 +58,22 @@ def test_an_inverted_pair_is_reported_with_both_names():
 def test_repeated_locks_are_fine():
     """Re-locking a row you already hold is a no-op in PostgreSQL, not a defect."""
     assert verify_lock_order(["games", "stocks", "stocks", "player_stock_holdings"]) == []
+
+
+def test_a_new_closing_order_after_the_position_is_a_documented_exemption():
+    """A fresh order row is written after the position it closes -- by design."""
+    tables = ["games", "stocks", "player_portfolios", "player_stock_holdings", "orders"]
+    assert verify_lock_order(tables) == []
+    # The strict reading still reports it, so the exemption is visible rather than
+    # silently baked in.
+    strict = verify_lock_order(tables, allow_new_order_after_position=False)
+    assert strict and "orders" in strict[0]
+
+
+def test_table_aliases_are_canonicalised():
+    """``borrowing_pool_inventory`` is the borrow pool, not an unknown table."""
+    assert verify_lock_order(["games", "borrowing_pool_inventory"]) == []
+    assert verify_lock_order(["borrowing_pool_inventory", "stocks"]) != []
 
 
 def test_unknown_tables_are_ignored_rather_than_guessed():

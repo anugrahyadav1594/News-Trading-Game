@@ -73,6 +73,13 @@ class Game(Base):
     allow_simultaneous_long_short: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=sa.true()
     )
+    #: Whether the simulated dealer absorbs the residual of an order on a
+    #: dataset-backed instrument, at the published touch. Player orders still meet
+    #: each other first; this only decides what happens to what the book left.
+    #: Turning it off restores pure player-versus-player matching for this game.
+    dealer_primary_liquidity: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sa.true()
+    )
 
     # Market & settlement valuation model config
     market_order_collar_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False, default=Decimal("0.1000"))

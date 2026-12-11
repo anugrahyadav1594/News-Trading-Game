@@ -45,6 +45,12 @@ class Stock(Base):
     halt_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     next_order_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
     next_trade_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    #: Half-spread, in basis points of the tape price, at which the simulated dealer
+    #: quotes this instrument. Stored per stock so an administrator can widen the
+    #: spread on an illiquid name, and so a fill price is auditable from the row.
+    dealer_spread_bps: Mapped[Decimal] = mapped_column(
+        Numeric(8, 4), nullable=False, default=Decimal("12.0000"), server_default="12.0000"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     profile: Mapped["CompanyProfile | None"] = relationship("CompanyProfile", back_populates="stock", uselist=False)

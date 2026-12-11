@@ -12,7 +12,7 @@ from app.core.exceptions import (
 from app.db.session import get_session_factory
 from app.models.enums import OrderIntent, OrderPriceType, OrderStatus
 from app.models.order import Order
-from app.models.portfolio import PlayerPortfolio
+from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.shorting import BorrowingPoolInventory
 from app.models.stock import Stock
 from app.models.market import MarketReferencePrice
@@ -102,8 +102,37 @@ async def test_idempotent_initial_allocation_and_resting_price_match(db_session)
             initial_net_worth=game.initial_net_worth,
         )
         assert val0.available_cash == Decimal("500000.0000")
-        assert val0.long_market_value == Decimal("500000.0000")
-        assert val0.net_worth == Decimal("1000000.0000")
+        # Every holding is marked at the TAPE price now, not at the fixed 1000.00 the
+        # game was created with. A seat holds 100 shares of each of the five
+        # instruments, so the opening mark-to-market is the sum of their tape marks.
+        from app.models.market import MarketReferencePrice
+
+        refs = {
+            r.stock_id: Decimal(str(r.official_mtm_price))
+            for r in (
+                await db_session.execute(
+                    select(MarketReferencePrice).where(
+                        MarketReferencePrice.game_id == game.id
+                    )
+                )
+            ).scalars().all()
+        }
+        holdings = (
+            await db_session.execute(
+                select(PlayerStockHolding).where(
+                    PlayerStockHolding.game_participant_id == seats[0].id
+                )
+            )
+        ).scalars().all()
+        assert len(holdings) == 5
+        expected_market_value = sum(
+            refs[h.stock_id] * Decimal(int(h.available_shares) + int(h.reserved_shares))
+            for h in holdings
+        )
+        assert val0.long_market_value == expected_market_value.quantize(Decimal("0.0001"))
+        # Net worth is exactly cash plus the marked position -- no hidden term.
+        assert val0.net_worth == val0.available_cash + val0.long_market_value
+        assert val0.net_pnl == val0.net_worth - game.initial_net_worth
 
         # Exact Master Prompt §5 Example:
         # Player B places existing SELL 10 RELIANCE @ ₹1,040

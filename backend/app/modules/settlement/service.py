@@ -22,7 +22,11 @@ from app.models.enums import (
 )
 from app.models.game import Game, GameParticipant, GamePhase
 from app.models.leaderboard import LeaderboardSnapshot
-from app.models.market import MarketPriceHistory, MarketReferencePrice
+from app.models.market import (
+    MarketDataRecord,
+    MarketPriceHistory,
+    MarketReferencePrice,
+)
 from app.models.news import NewsCategoryRecord, NewsEvent
 from app.models.scenario import ScenarioNewsSchedule
 from app.models.order import Order, OrderExecution
@@ -105,7 +109,10 @@ async def start_main_trading(
     #
     # Both are administrator-facing validation errors with a precise reason.
     # ------------------------------------------------------------------
-    from app.modules.market_data.configure import unreviewed_continuity_blocks
+    from app.modules.market_data.configure import (
+        mapping_for_instrument,
+        unreviewed_continuity_blocks,
+    )
 
     blocking = await unreviewed_continuity_blocks(session, game)
     if blocking:
@@ -214,12 +221,46 @@ async def start_main_trading(
     game.status = GameStatus.MAIN_TRADING.value
     game.trading_started_at = now
     game.updated_at = now
-    if game.scenario_id is not None and game.trajectory_generated_at is not None:
-        for stock in stocks:
-            ref = (await session.execute(select(MarketReferencePrice).where(
-                MarketReferencePrice.game_id == game_id, MarketReferencePrice.stock_id == stock.id
-            ).with_for_update())).scalar_one()
-            await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref, now=now)
+    # Publish the opening quote for every instrument.
+    #
+    # This used to run only for scenario games, so a CSV-backed session started
+    # with ``best_bid = best_ask = None`` on every instrument: the price strip was
+    # empty, and a market order was refused for want of a quote. A dataset-mapped
+    # instrument has a tape price from its very first record, so it must be quoted
+    # here exactly like a scenario game. ``recompute_stock_market_metrics`` reads
+    # the mapping and quotes around the replay reference.
+    for stock in stocks:
+        ref = (await session.execute(select(MarketReferencePrice).where(
+            MarketReferencePrice.game_id == game_id, MarketReferencePrice.stock_id == stock.id
+        ).with_for_update())).scalar_one()
+
+        # Seed the reference from the FIRST replay record of the instrument's own
+        # dataset. Until this ran, a CSV session opened at whatever placeholder the
+        # game was created with (1000.00) and only caught up to the tape on the
+        # worker's next tick -- so an order placed in the first second filled at a
+        # price that appears nowhere in the file. The tape is the price source from
+        # the opening bell, not from the first tick.
+        mapping = await mapping_for_instrument(session, game_id, stock.id)
+        if mapping is not None:
+            assignment, _dataset = mapping
+            opening_record = (
+                await session.execute(
+                    select(MarketDataRecord)
+                    .where(MarketDataRecord.dataset_id == assignment.dataset_id)
+                    .order_by(MarketDataRecord.sequence_no)
+                    .offset(assignment.historical_record_count)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if opening_record is not None and opening_record.open_price > 0:
+                opening_px = to_dec(opening_record.open_price)
+                ref.fundamental_ref_price = opening_px
+                ref.last_traded_price = opening_px
+                ref.official_mtm_price = opening_px
+                ref.day_high = max(to_dec(ref.day_high), opening_px)
+                ref.day_low = min(to_dec(ref.day_low), opening_px)
+
+        await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref, now=now)
 
     session.add(
         GamePhase(

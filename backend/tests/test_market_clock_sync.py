@@ -422,7 +422,28 @@ async def test_fill_price_matches_the_price_on_the_chart(api_client, db_session)
     fills = trades.json()
     assert fills, "a market order must produce a trade-book row"
     fill_price = Decimal(fills[0]["price"])
-    # Within a single tick the fill may not drift away from the displayed price.
-    assert abs(fill_price - displayed) <= max(Decimal("0.05"), displayed * Decimal("0.0025")), (
-        f"fill {fill_price} disagrees with the chart price {displayed}"
+
+    # The invariant that actually protects the participant is: the fill price IS
+    # the published ask they were shown, and that ask sits within the dealer's
+    # advertised half-spread of the tape price at the moment of the fill.
+    #
+    # Comparing against the *snapshot taken before the request* would be wrong now
+    # that the tape is authoritative: the replay advances one source record per ten
+    # seconds, so a snapshot taken a moment earlier is legitimately stale. The quote
+    # the engine publishes at execution time is the number the participant crossed.
+    await db_session.refresh(ref_row)
+    published_ask = Decimal(str(ref_row.best_ask))
+    published_bid = Decimal(str(ref_row.best_bid))
+    reference = Decimal(str(ref_row.fundamental_ref_price))
+    assert fill_price == published_ask, (
+        f"fill {fill_price} is not the published ask {published_ask}"
+    )
+    assert published_bid < published_ask, "the quote must stay two-sided"
+    spread_pct = (published_ask - reference) / reference * Decimal("100")
+    assert spread_pct <= Decimal("0.25"), (
+        f"the ask sits {spread_pct}% from the tape price, beyond the dealer's spread"
+    )
+    # And the fill is still anchored to the chart: within a few ten-second records.
+    assert abs(fill_price - displayed) <= displayed * Decimal("0.02"), (
+        f"fill {fill_price} drifted from the chart price {displayed}"
     )

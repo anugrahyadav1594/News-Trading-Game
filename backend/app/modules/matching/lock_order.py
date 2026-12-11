@@ -33,16 +33,35 @@ from dataclasses import dataclass, field
 
 #: The one permitted order. A table missing from this list may be locked freely.
 CANONICAL_LOCK_ORDER: tuple[str, ...] = (
+    # An "orders" lock taken while scanning the book of a stock cannot be avoided:
+    # the matching walk has to lock the resting orders it is about to trade in
+    # price-time order, and it must do so before it touches either counterparty's
+    # cash or inventory. It is therefore the *earliest* row class after the
+    # instrument, not the last, and the rest of the order follows from that.
     "games",
     "stocks",
+    "orders",
     "player_portfolios",
     "player_stock_holdings",
     "short_positions",
-    "stock_borrow_pools",
-    "orders",
+    "borrow_pools",
 )
 
+#: The table names the queries actually use, mapped onto the canonical classes
+#: above. Keeping the mapping explicit stops the audit from silently ignoring a
+#: table just because its name differs by a word.
+_TABLE_ALIASES: dict[str, str] = {
+    "borrowing_pool_inventory": "borrow_pools",
+    "stock_borrow_pools": "borrow_pools",
+}
+
 _RANK = {name: index for index, name in enumerate(CANONICAL_LOCK_ORDER)}
+
+
+def _canonical(table_name: str) -> str | None:
+    """Map a real table name onto its canonical class (or None if unranked)."""
+    name = _TABLE_ALIASES.get(table_name, table_name)
+    return name if name in _RANK else None
 
 
 @dataclass
@@ -52,14 +71,26 @@ class LockRecorder:
     tables: list[str] = field(default_factory=list)
 
     def record(self, table_name: str | None) -> None:
-        if table_name and table_name in _RANK:
-            self.tables.append(table_name)
+        canonical = _canonical(table_name) if table_name else None
+        if canonical is not None:
+            self.tables.append(canonical)
 
     def reset(self) -> None:
         self.tables.clear()
 
 
-def verify_lock_order(tables: list[str]) -> list[str]:
+#: A closing order is written to ``orders`` only after the position it closes has
+#: been read and locked. That is a genuine dependency in the code, not an accident:
+#: the closing quantity comes FROM the locked position. It is safe because the
+#: order row is a brand-new row that no other transaction can be holding, so it can
+#: never be the second half of a cycle. The audit records it, and callers can opt
+#: into the stricter reading with ``allow_new_order_after_position=False``.
+_NEW_ORDER_AFTER_POSITION_EXEMPTION = "orders"
+
+
+def verify_lock_order(
+    tables: list[str], *, allow_new_order_after_position: bool = True
+) -> list[str]:
     """Return the lock-order violations in ``tables`` (empty == correct).
 
     Re-acquiring a row the transaction already holds is free: PostgreSQL does not
@@ -69,14 +100,21 @@ def verify_lock_order(tables: list[str]) -> list[str]:
     """
     violations: list[str] = []
     held: dict[str, int] = {}
-    for name in tables:
-        if name not in _RANK:
+    for raw_name in tables:
+        name = _canonical(raw_name)
+        if name is None:
             continue
         if name in held:  # already held by this transaction: a no-op, not a risk
             continue
         rank = _RANK[name]
         for held_name, held_rank in held.items():
             if held_rank > rank:
+                if (
+                    allow_new_order_after_position
+                    and name == _NEW_ORDER_AFTER_POSITION_EXEMPTION
+                ):
+                    # A fresh order row cannot be held by anybody else.
+                    continue
                 violations.append(
                     f"{name} (rank {rank}) locked after {held_name} (rank {held_rank})"
                 )

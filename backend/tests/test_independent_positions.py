@@ -81,8 +81,6 @@ async def _both_sides(session, *, seed_shares: int = 100):
     await session.flush()
     seat = seats[0]
     stock = await _stock(session, game.id)
-    await _publish_quotes(session, game)
-
     # Short 40 first (the seeded long would otherwise block it in older games).
     await place_order(
         session,

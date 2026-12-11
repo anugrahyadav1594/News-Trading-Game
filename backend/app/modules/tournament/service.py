@@ -201,22 +201,27 @@ async def create_game(
         (allocation[0] * Decimal(req.default_shares_per_stock) for allocation in opening_allocations.values()),
         start=ZERO,
     ))
-    from app.modules.scenarios.engine import ensure_default_scenarios
-    await ensure_default_scenarios(session)
+    # ------------------------------------------------------------------
+    # No scenario by default.
+    #
+    # A real session is priced by the admin-uploaded CSV datasets mapped to each
+    # instrument, so a game no longer needs a scenario at all. Previously this
+    # silently attached the MIXED scenario to every new game, which meant the
+    # synthetic trajectory became the price source even when an administrator had
+    # mapped CSV data -- the exact defect phase 4 removes.
+    #
+    # An explicit ``scenario_id`` is still honoured for archived/legacy games, and
+    # must then be approved.
+    # ------------------------------------------------------------------
     selected_scenario = None
     if req.scenario_id is not None:
         selected_scenario = (await session.execute(
             select(MarketScenario).where(MarketScenario.id == req.scenario_id)
         )).scalar_one_or_none()
-    else:
-        selected_scenario = (await session.execute(
-            select(MarketScenario).where(
-                MarketScenario.scenario_key == "MIXED",
-                MarketScenario.status == "APPROVED",
-            ).order_by(MarketScenario.version.desc()).limit(1)
-        )).scalar_one_or_none()
-    if selected_scenario is None or selected_scenario.status != "APPROVED":
-        raise InvalidGamePhaseError("Select an approved market scenario before creating this game.")
+        if selected_scenario is None:
+            raise InvalidGamePhaseError("The selected market scenario no longer exists.")
+        if selected_scenario.status != "APPROVED":
+            raise InvalidGamePhaseError("Select an approved market scenario before creating this game.")
 
     game = Game(
         code=code,
@@ -225,9 +230,13 @@ async def create_game(
         trading_duration_sec=req.trading_duration_sec,
         settlement_duration_sec=req.settlement_duration_sec,
         scheduled_start_at=req.scheduled_start_at,
-        scenario_id=selected_scenario.id,
-        scenario_version=selected_scenario.version,
-        scenario_seed=req.scenario_seed if req.scenario_seed is not None else selected_scenario.default_seed,
+        scenario_id=selected_scenario.id if selected_scenario is not None else None,
+        scenario_version=selected_scenario.version if selected_scenario is not None else None,
+        scenario_seed=(
+            req.scenario_seed
+            if req.scenario_seed is not None
+            else (selected_scenario.default_seed if selected_scenario is not None else None)
+        ),
         initial_cash=init_cash,
         default_opening_price=open_px,
         default_shares_per_stock=req.default_shares_per_stock,

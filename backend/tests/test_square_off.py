@@ -100,8 +100,10 @@ async def _make_game(session, *, pool_shares: int = 500, n_players: int = 2, pri
         ref.fundamental_ref_price = base
         ref.last_traded_price = base
         ref.official_mtm_price = base
-        ref.best_bid = base - Decimal("0.05")
-        ref.best_ask = base + Decimal("0.05")
+        # No pinned best_bid/best_ask any more: a dataset-mapped instrument is
+        # quoted off its tape when an order is priced, so a literal here is stale
+        # before the first order arrives. The quote is published explicitly by
+        # ``_publish_quotes`` (or derived from the tape) instead.
         ref.spread = Decimal("0.10")
         ref.day_high = base
         ref.day_low = base
@@ -115,6 +117,11 @@ async def _make_game(session, *, pool_shares: int = 500, n_players: int = 2, pri
     game.trading_started_at = now
     if game.trajectory_generated_at is None:
         game.trajectory_generated_at = now
+    await session.flush()
+    # Publish the opening quote. Production does this in ``start_main_trading``;
+    # this fixture sets MAIN_TRADING directly, so it must do the same or every
+    # instrument opens with no bid and no ask.
+    await _publish_quotes(session, game)
     await session.flush()
     return game, admin, seats
 
@@ -504,7 +511,14 @@ async def test_square_off_quote_and_side_assertion(db_session):
         )
         assert quote.side == "LONG"
         assert quote.quantity == 100
-        assert quote.estimated_price == Decimal("999.9500")
+        # The quote is the dealer's BID for a long close, derived from the tape --
+        # not a literal. Assert the relationship, which is the actual contract.
+        assert quote.liquidity is not None
+        assert quote.estimated_price == quote.liquidity.price
+        assert quote.best_bid is not None and quote.best_ask is not None
+        assert quote.best_bid < quote.best_ask, "the dealer must publish a two-sided quote"
+        assert quote.estimated_price == quote.best_bid, "a long closes on the bid"
+        assert quote.liquidity.reasons == ("OK",)
         assert quote.execution == "MARKET (IMMEDIATE)"
         assert quote.as_payload()["price_is_indicative"] is True
 

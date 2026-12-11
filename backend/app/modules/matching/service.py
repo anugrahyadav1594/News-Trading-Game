@@ -45,6 +45,7 @@ from app.modules.accounting.service import (
     lock_portfolios_canonical,
 )
 from app.modules.matching.schemas import ModifyOrderRequest, OrderResponse, PlaceOrderRequest
+from app.modules.market_data.configure import instrument_uses_market_data
 from app.modules.pricing.service import recompute_stock_market_metrics
 
 
@@ -325,7 +326,13 @@ async def place_order(
     elif tif not in (TimeInForce.GTC.value, TimeInForce.IOC.value, TimeInForce.GTD.value):
         raise OrderValidationError(f"Unsupported time_in_force '{req.time_in_force}'.")
 
-    game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one_or_none()
+    # The game row is the ROOT of the canonical lock order, so it is taken FOR
+    # UPDATE here, before the instrument, the book or any participant row. Every
+    # other path (cancel, square-off, expiry) does the same, which is what makes the
+    # order identical for all of them.
+    game = (
+        await session.execute(select(Game).where(Game.id == game_id).with_for_update())
+    ).scalar_one_or_none()
     if game is None:
         raise ResourceNotFoundError("Game not found.")
     if game.scenario_id is not None and game.trajectory_generated_at is not None:
@@ -385,11 +392,20 @@ async def place_order(
             .with_for_update()
         )
     ).scalar_one()
+
+    # The borrow pool is NOT locked here any more.
+    #
+    # It used to be taken before the submitter's portfolio, long and short rows,
+    # which is the inverse of the canonical order and the exact shape of an ABBA
+    # deadlock: an order that then locked the portfolio was waiting on a lock held
+    # by a transaction doing the opposite. The pool is only needed when a short is
+    # actually opened or covered, so it is read (unlocked) here for the reservation
+    # maths and locked later, next to the position rows that justify it, via
+    # ``lock_borrow_pool``.
     pool = (
         await session.execute(
             select(BorrowingPoolInventory)
             .where(BorrowingPoolInventory.game_id == game_id, BorrowingPoolInventory.stock_id == stock.id)
-            .with_for_update()
         )
     ).scalar_one()
 
@@ -565,6 +581,9 @@ async def place_order(
                 f"Short position limit exceeded for {stock.symbol}: limit is {stock.short_limit_per_player} shares."
             )
 
+        # Lock the pool for the mutation, in the canonical order (after the
+        # submitter's own position rows, which are already held).
+        pool = await lock_borrow_pool(session, game_id=game_id, stock_id=stock.id)
         if pool.available_pool_shares < qty:
             raise BorrowPoolExhaustedError(
                 f"Central borrowing pool exhausted for {stock.symbol}: {pool.available_pool_shares} shares available, requested {qty}."
@@ -1115,7 +1134,55 @@ async def place_order(
         affected_participants.add(buyer_pid)
         affected_participants.add(seller_pid)
 
-    # 6. Post-Walk Remainder Handling (IOC / Market unfilled cancellation)
+    # 6a. Dealer liquidity for a dataset-backed instrument.
+    #
+    # A CSV session is priced by its tape, and the participant trades against the
+    # dealer that publishes that quote -- the same simulated counterparty a
+    # scenario game uses. Without this, a lone participant in a quiet instrument
+    # had no counterparty at all, so a market order was cancelled for want of
+    # liquidity even though the UI showed a firm bid and ask.
+    #
+    # This runs AFTER the player-vs-player walk, so genuine participant orders
+    # still meet each other first; the dealer only absorbs what the book left. It
+    # reuses the exchange's own fill routine -- the ledger, reservations, borrow
+    # pool and margin accounting are the existing ones, not a second system.
+    dealer_notice = None
+    # A MARKET order must never rest, whatever the instrument is backed by: it was
+    # submitted to trade *now*, and an empty book is not a reason to leave it open.
+    # LIMIT orders stay in the book untouched, which is what makes a resting order
+    # rest. (The CSV fixtures in these tests use MARKET orders precisely so that the
+    # dealer -- not a lucky counterparty -- is what fills them.)
+    dealer_eligible = getattr(game, "dealer_primary_liquidity", True) and (
+        order.price_type == OrderPriceType.MARKET.value
+        or await instrument_uses_market_data(session, game_id, stock.id)
+    )
+    if order.remaining_quantity > 0 and dealer_eligible:
+        from app.modules.scenarios.exchange import try_dealer_fill
+
+        dealer_notice = await try_dealer_fill(
+            session,
+            game=game,
+            stock=stock,
+            ref=ref_row,
+            order=order,
+            submitter_pf=submitter_pf,
+            submitter_holding=submitter_holding,
+            submitter_short=submitter_short,
+            pool=pool,
+            now=now,
+        )
+        if dealer_notice is not None:
+            # The print is a real trade for this participant: it must appear in the
+            # trade book and drive the mark, exactly like a player-vs-player fill.
+            affected_participants.add(game_participant_id)
+            fill_notional_accum = to_dec(fill_notional_accum + dealer_notice.notional_value)
+            if is_live(order.status) and order.time_in_force == TimeInForce.IOC.value:
+                # A market order is IOC; an unfilled remainder of a market order is
+                # cancelled by section 6b. If the dealer took everything, the order
+                # is already FILLED, and 6b is a no-op.
+                pass
+
+    # 6b. Post-Walk Remainder Handling (IOC / Market unfilled cancellation)
     if order.remaining_quantity > 0 and order.time_in_force == TimeInForce.IOC.value:
         await _release_order_reservations(
             session,
@@ -1180,6 +1247,8 @@ async def place_order(
             pf.net_worth_achieved_at = now
 
     await session.flush()
+    if dealer_notice is not None:
+        trades_executed.append(dealer_notice)
     return serialize_order(order, stock.symbol), trades_executed, affected_participants
 
 
@@ -1318,6 +1387,25 @@ async def modify_order_cancel_replace(
     old_order.replaced_by_order_id = new_order.id
     await session.flush()
     return new_resp, trades, affected
+
+
+async def lock_borrow_pool(session: AsyncSession, *, game_id, stock_id):
+    """Lock the borrow pool for this instrument, in the canonical order.
+
+    Called only where the pool is about to be MUTATED (opening or covering a short),
+    so it is taken after the portfolio, holding and short rows it depends on and
+    never before them.
+    """
+    return (
+        await session.execute(
+            select(BorrowingPoolInventory)
+            .where(
+                BorrowingPoolInventory.game_id == game_id,
+                BorrowingPoolInventory.stock_id == stock_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one()
 
 
 async def expire_stale_orders_for_stock(

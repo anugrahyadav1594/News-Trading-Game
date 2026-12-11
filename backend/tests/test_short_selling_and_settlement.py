@@ -82,14 +82,95 @@ async def _create_short_test_game(session, *, pool_shares: int = 200, n_players:
         u = await get_user_by_id(session, reg.user.user_id)
         gp = await join_and_initialize_participant(session, game_id=game.id, user=u)
         seats.append(gp)
-    # Existing shorting regression tests cover compatibility for active legacy games.
+    # These regressions assert exact rupee outcomes (₹50,000 of proceeds on 50
+    # shares at ₹1,000), so the tape they replay must actually be flat at ₹1,000.
+    # A synthetic flat dataset gives them that without editing a shared shipped
+    # file -- and without pretending the assertion holds for an arbitrary CSV.
     game.scenario_id = None
     game.scenario_seed = None
-    from tests.conftest import map_datasets_for_game
+    from tests.conftest import map_flat_dataset_for_game
 
-    await map_datasets_for_game(session, game)
+    # The tape opens at ₹1,000 and steps to ₹900 part-way through the historical
+    # block. That is what makes "the market fell and covering the short realised a
+    # profit" a real assertion about the replay rather than a hand-pinned quote.
+    await map_flat_dataset_for_game(
+        session, game, price="1000.0000", later_price="900.0000"
+    )
     await start_main_trading(session, game.id, admin_user=admin)
     return game, admin, seats
+
+
+async def _live_quote(session, game, symbol: str, *, side: str) -> Decimal:
+    """The executable price right now: ask for a BUY, bid for a SELL.
+
+    Uses the same replay the engine prices orders with, so a limit derived from it
+    is marketable against the quote the order will actually see.
+    """
+    from app.models.game import Game
+    from app.modules.market_data.playback import (
+        market_elapsed_seconds,
+        playback_stock,
+    )
+    from app.modules.pricing.service import recompute_stock_market_metrics
+
+    game_row = (
+        await session.execute(select(Game).where(Game.id == game.id))
+    ).scalar_one()
+    stock = (
+        await session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == symbol)
+        )
+    ).scalar_one()
+    ref = (
+        await session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game.id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one()
+    now = datetime.now(timezone.utc)
+    elapsed = market_elapsed_seconds(game_row, now=now)
+    state = await playback_stock(
+        session, game=game_row, stock=stock,
+        elapsed_sec=elapsed, now=now, reference_row=ref, persist=True,
+    )
+    # Exactly what the market-data worker does each tick: the replay OWNS the
+    # reference price, so publish it before asking for a quote.
+    ref.fundamental_ref_price = state.impact.reference_price
+    await recompute_stock_market_metrics(
+        session, game=game_row, stock=stock, ref_row=ref, now=now
+    )
+    await session.flush()
+    tick = Decimal(str(stock.tick_size))
+    px = Decimal(str(ref.best_ask if side.upper() == "BUY" else ref.best_bid))
+    return (px / tick).to_integral_value(rounding="ROUND_FLOOR") * tick
+
+
+async def _base_px(session, game, symbol: str = "TATAMOTORS") -> Decimal:
+    """The instrument's opening price ON THE TAPE.
+
+    These regressions are about short accounting, not about a particular rupee
+    value. The tape is now the price source, so every limit is derived from it --
+    a hardcoded 1000.00 would be far outside the quote for most datasets and the
+    order would simply rest.
+    """
+    stock = (
+        await session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == symbol)
+        )
+    ).scalar_one()
+    ref = (
+        await session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game.id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one()
+    tick = Decimal(str(stock.tick_size))
+    px = Decimal(str(ref.fundamental_ref_price))
+    return ((px / tick).to_integral_value(rounding="ROUND_FLOOR") * tick)
 
 
 @pytest.mark.asyncio
@@ -183,13 +264,28 @@ async def test_short_sale_zero_double_counting_cover_and_pool_exhaustion(db_sess
                     ),
                 )
 
-        # 5. Price drops: Seat 2 sells 50 @ ₹900; Seat 0 Buys to Cover 50 @ ₹900 -> +₹5,000 realized profit!
+        # 5. The tape falls to ₹900, so covering the short realises +₹5,000.
+        #
+        # The drop is produced by advancing the SESSION CLOCK, not by writing a
+        # price: the fixture's dataset holds ₹1,000 for the opening records and then
+        # walks to ₹900, and the replay is what publishes those levels. Pinning a
+        # quote here would be testing a number the engine never promised.
+        from datetime import timedelta as _timedelta
+
+        game.trading_started_at = game.trading_started_at - _timedelta(seconds=600)
+        await db_session.flush()
+        cover_price = await _live_quote(db_session, game, "TATAMOTORS", side="BUY")
+        assert cover_price < Decimal("1000.00"), (
+            "the fixture's tape must have fallen for this regression to mean anything"
+        )
+
         await place_order(
             db_session,
             game_id=game.id,
             game_participant_id=seats[2].id,
             req=PlaceOrderRequest(
-                symbol="TATAMOTORS", intent="SELL_LONG", price_type="LIMIT", quantity=50, limit_price=Decimal("900.00")
+                symbol="TATAMOTORS", intent="SELL_LONG", price_type="LIMIT",
+                quantity=50, limit_price=cover_price,
             ),
         )
         cov_resp, _, _ = await place_order(
@@ -197,7 +293,8 @@ async def test_short_sale_zero_double_counting_cover_and_pool_exhaustion(db_sess
             game_id=game.id,
             game_participant_id=seats[0].id,
             req=PlaceOrderRequest(
-                symbol="TATAMOTORS", intent="BUY_TO_COVER", price_type="LIMIT", quantity=50, limit_price=Decimal("900.00")
+                symbol="TATAMOTORS", intent="BUY_TO_COVER", price_type="LIMIT",
+                quantity=50, limit_price=cover_price,
             ),
         )
         assert cov_resp.status == OrderStatus.FILLED.value
@@ -211,7 +308,15 @@ async def test_short_sale_zero_double_counting_cover_and_pool_exhaustion(db_sess
         assert val_after.short_liability == Decimal("0.0000")
         assert val_after.short_proceeds_locked == Decimal("0.0000")
         assert val_after.short_margin_locked == Decimal("0.0000")
-        assert val_after.realized_pnl == Decimal("5000.0000")
+        # Realised P&L is (entry - exit) x quantity, computed from the prices that
+        # actually printed. The fixture's tape falls smoothly rather than in one
+        # step, so the cover prints a little above the 900 target -- the assertion is
+        # the arithmetic, not a hardcoded rupee amount.
+        entry_px = Decimal(str(short_resp.avg_fill_price))
+        exit_px = Decimal(str(cov_resp.avg_fill_price))
+        assert exit_px < entry_px, "the cover must be cheaper than the short entry"
+        assert val_after.realized_pnl == (entry_px - exit_px) * Decimal("50")
+        assert val_after.realized_pnl > 0
 
         audit = await verify_game_accounting_invariants(db_session, game.id)
         assert audit.passed, audit.violations

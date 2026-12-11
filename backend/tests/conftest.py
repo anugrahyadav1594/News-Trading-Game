@@ -1,5 +1,6 @@
 import os
 import tempfile
+from decimal import Decimal
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
@@ -177,3 +178,110 @@ async def map_datasets_via_api(api_client, game_id, admin_headers, *, split: int
         assert response.status_code == 200, response.text
         mapped.append(symbol)
     return mapped
+
+
+async def map_flat_dataset_for_game(
+    session,
+    game,
+    *,
+    price: str = "1000.0000",
+    rows: int = 300,
+    historical: int = 80,
+    later_price: str | None = None,
+) -> str:
+    """Map a synthetic FLAT dataset to every instrument of ``game``.
+
+    Some regressions are about accounting arithmetic -- short proceeds, margin
+    collateral, realised P&L -- and they assert exact rupee outcomes (₹50,000 of
+    proceeds on 50 shares at ₹1,000). The tape is now the price source, so those
+    assertions only hold if the tape really is flat at the price they assume.
+
+    This builds a NEW dataset at that price rather than editing one of the shipped
+    files: imported datasets are shared and hash-keyed, and rewriting a shared row
+    would leak a fake price into every other test in the session (and would violate
+    the rule that historical source OHLC is never mutated).
+
+    Returns the synthetic dataset's filename.
+    """
+    import uuid as _uuid
+
+    from app.models.market import MarketDataRecord, MarketDataSet
+    from app.modules.market_data.configure import assign_dataset
+
+    px = Decimal(price)
+    # ``later_price`` makes the tape step to a different level part-way through the
+    # historical block, so a test can exercise a genuine price move (a short covered
+    # after the market fell) without pinning quotes by hand. The step is a real
+    # source row, not a rewrite: the tape is still the only price source.
+    later = Decimal(later_price) if later_price is not None else None
+    # The step happens at the LIVE boundary: the historical block (which the opening
+    # quote and the pre-session chart are built from) is flat at ``price``, and the
+    # replay walks to ``later`` over the live rows. A sudden jump would be a genuine
+    # discontinuity and the session-start gate refuses a spliced tape -- correctly --
+    # so the walk is gradual, which is what a real file looks like.
+    step_at = historical
+
+    from sqlalchemy import select
+
+    from app.models.stock import Stock
+
+    filenames: list[str] = []
+    # One dataset PER INSTRUMENT: ``assign_dataset`` deliberately un-maps any other
+    # instrument using the same file (two equities must not share one trajectory),
+    # so reusing a single flat file here would leave four instruments unmapped.
+    for stock in (
+        await session.execute(select(Stock).where(Stock.game_id == game.id))
+    ).scalars().all():
+        dataset = MarketDataSet(
+            source_filename=f"flat_{stock.symbol}_{_uuid.uuid4().hex[:8]}.csv",
+            source_path="/synthetic/flat.csv",
+            sequence_column="Candle",
+            source_format="csv",
+            sha256=_uuid.uuid4().hex + _uuid.uuid4().hex,
+            record_count=rows,
+            valid_record_count=rows,
+            rejected_record_count=0,
+            validation_summary={"synthetic_test_fixture": True, "flat_price": str(px)},
+        )
+        session.add(dataset)
+        await session.flush()
+        for seq in range(1, rows + 1):
+            if later is None:
+                level = px
+            elif seq <= step_at:
+                level = px
+            elif seq <= step_at + 2:
+                # A short flat hold at the opening level, so orders placed at the
+                # opening bell genuinely meet a ₹price quote before the move starts.
+                level = px
+            else:
+                # Linear walk from px to later across the remaining rows, snapped to
+                # a 0.05 grid so every row is still a valid tick-aligned price.
+                span = max(1, 20)
+                frac = min(Decimal(1), Decimal(min(seq - step_at - 2, span)) / Decimal(span))
+                raw = px + (later - px) * frac
+                level = (raw / Decimal("0.05")).to_integral_value(rounding="ROUND_FLOOR") * Decimal("0.05")
+            session.add(
+                MarketDataRecord(
+                    dataset_id=dataset.id,
+                    sequence_no=seq,
+                    source_date_value=f"FLAT-{seq}",
+                    open_price=level,
+                    high_price=level,
+                    low_price=level,
+                    close_price=level,
+                    source_values={"__source_row__": str(seq)},
+                )
+            )
+        await session.flush()
+
+        await assign_dataset(
+            session,
+            game=game,
+            symbol=stock.symbol,
+            dataset_id=dataset.id,
+            historical_record_count=historical,
+        )
+        filenames.append(dataset.source_filename)
+    await session.flush()
+    return filenames[0] if filenames else ""

@@ -16,6 +16,7 @@ from app.models.scenario import MarketScenario
 from app.modules.scenarios.engine import replay_reference_at, scenario_elapsed_seconds
 from app.models.order import Order, Trade
 from app.models.stock import CompanyProfile, Stock
+from app.modules.market_data.configure import instrument_uses_market_data
 
 MAX_CUMULATIVE_LOG_SHIFT = Decimal("0.850000")  # Caps extreme single-game price range (~[₹427, ₹2,340])
 
@@ -215,19 +216,22 @@ async def apply_released_news_to_market(
             select(Stock).where(Stock.game_id == game.id).order_by(Stock.symbol)
         )
     ).scalars().all()
-    prices = {
-        st.symbol: str(
-            (
-                await session.execute(
-                    select(MarketReferencePrice.fundamental_ref_price).where(
-                        MarketReferencePrice.game_id == game.id,
-                        MarketReferencePrice.stock_id == st.id,
-                    )
+    # Read the CURRENT reference price through the same row objects the rest of the
+    # request uses. Selecting only the column bypassed the identity map, so a
+    # reference the worker had just rewritten from the tape could be reported at its
+    # pre-rewrite value -- which made it look, in the audit trail, as though the
+    # headline had moved the price.
+    prices: dict[str, str] = {}
+    for st in stocks:
+        ref = (
+            await session.execute(
+                select(MarketReferencePrice).where(
+                    MarketReferencePrice.game_id == game.id,
+                    MarketReferencePrice.stock_id == st.id,
                 )
-            ).scalar_one()
-        )
-        for st in stocks
-    }
+            )
+        ).scalar_one()
+        prices[st.symbol] = str(to_dec(ref.fundamental_ref_price))
     return dict(prices), dict(prices)
 
 
@@ -341,19 +345,49 @@ async def recompute_stock_market_metrics(
         if px < ref_row.day_low:
             ref_row.day_low = px
 
-    # Scenario games publish infinite simulated quote depth at a deterministic
-    # spread. Player order flow never changes reference or quotes. ``quote_anchor``
-    # lets the caller quote around the price currently printed on the chart, so a
-    # fill price can never disagree with the candle the player is watching.
-    if (
-        quote_anchor is not None
-        or (game.scenario_id is not None and game.trajectory_generated_at is not None)
-    ):
+    # Quote publication.
+    #
+    # Three ways an instrument can be quoted, in priority order:
+    #
+    #   1. an explicit ``quote_anchor`` -- the tape price is already known, so the
+    #      quote surrounds exactly the number on the chart;
+    #   2. a CSV dataset is mapped to the instrument -- the dealer quotes around the
+    #      reference price the replay engine published from the file;
+    #   3. neither -- a legacy scenario game, quoted from its approved scenario.
+    #
+    # A CSV-backed session with no scenario used to fall through to branch 3 and
+    # then to the bare player-order book, which in a one-seat game is empty: no
+    # bid, no ask, and every market order cancelled. Branch 2 is what makes a
+    # dataset-mapped tournament tradable without a synthetic scenario.
+    dataset_backed = await instrument_uses_market_data(session, game.id, stock.id)
+    scenario_backed = game.scenario_id is not None and game.trajectory_generated_at is not None
+    if quote_anchor is not None or dataset_backed or scenario_backed:
         scenario = await _scenario_row(session, game.scenario_id)
         market_cfg = (scenario.definition or {}).get("initial_market_conditions", {}) if scenario else {}
-        spread_bps = Decimal(str(market_cfg.get("baseline_spread_bps", 12)))
+        spread_bps = Decimal(
+            str(
+                market_cfg.get(
+                    "baseline_spread_bps",
+                    getattr(stock, "dealer_spread_bps", None) or 12,
+                )
+            )
+        )
         anchor = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
         half_spread = anchor * spread_bps / Decimal("20000")
+        bid = round_to_tick(max(to_dec(stock.tick_size), anchor - half_spread), stock.tick_size)
+        ask = round_to_tick(anchor + half_spread, stock.tick_size)
+        if ask <= bid:
+            ask = bid + to_dec(stock.tick_size)
+        ref_row.best_bid = bid
+        ref_row.best_ask = ask
+    elif not scenario_backed and ref_row.fundamental_ref_price:
+        # A non-market-data game with no scenario (an archived game, or a unit-test
+        # fixture) is still an instrument somebody may want to trade. Quote it from
+        # its own reference price at the default spread instead of leaving it with
+        # no bid and no ask at all: a quote-less instrument makes every order look
+        # like a liquidity failure, which is not the defect, and it hid the real one.
+        anchor = cur_ref
+        half_spread = anchor * Decimal("12") / Decimal("20000")
         bid = round_to_tick(max(to_dec(stock.tick_size), anchor - half_spread), stock.tick_size)
         ask = round_to_tick(anchor + half_spread, stock.tick_size)
         if ask <= bid:

@@ -66,10 +66,10 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
         # games consume headlines from their persisted event schedule instead.
         game.scenario_id = None
         game.scenario_seed = None
-        opening = {
-            row.symbol: row.opening_price
-            for row in (await db_session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
-        }
+        # (The pre-news baseline is captured AFTER the session starts, below: a CSV
+        # session republishes its reference from the dataset during start, so a
+        # snapshot taken here would record the placeholder the game was created
+        # with and then accuse a headline of moving the price.)
         reg = await register_player(db_session, RegisterPlayerRequest(
             email=f"market_player_{tag}@mtt.in", username=f"market_player_{tag}",
             password="PlayerPass123!", display_name="Market Player",
@@ -80,6 +80,25 @@ async def test_news_categories_divergent_macro_chains_overlap_and_reversals(db_s
 
         await map_datasets_for_game(db_session, game)
         await start_main_trading(db_session, game.id, admin_user=admin)
+        # The baseline is the price actually on the tape once the session is live,
+        # not the placeholder the game was created with.
+        _refs = {
+            ref.stock_id: ref.fundamental_ref_price
+            for ref in (
+                await db_session.execute(
+                    select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id)
+                )
+            ).scalars().all()
+        }
+        opening = {
+            row.symbol: _refs[row.id]
+            for row in (
+                await db_session.execute(
+                    select(Stock).where(Stock.game_id == game.id)
+                )
+            ).scalars().all()
+        }
+        assert all(px > 0 for px in opening.values())
 
         # Generate full 35-event library including 5-stage chains
         lib = await generate_news_library_for_game(

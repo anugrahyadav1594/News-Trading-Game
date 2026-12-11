@@ -30,6 +30,40 @@ from app.modules.tournament.service import create_game, join_and_initialize_part
 from sqlalchemy import select
 
 
+async def _tape_limit(session, game_id, symbol: str, *, side: str, offset_ticks: int = 0) -> Decimal:
+    """A tick-aligned limit derived from the instrument's CURRENT tape quote.
+
+    The load simulation used to hardcode ₹1005/₹1002. That only worked while every
+    instrument was seeded at 1000.00; now each one replays its own CSV dataset, so a
+    literal limit is either far outside the quote (and rests forever) or crosses it
+    by accident. Deriving the limit keeps the simulation's *intent* -- a marketable
+    order that trades against the dealer -- while making it independent of which
+    dataset the fixture mapped.
+    """
+    stock = (
+        await session.execute(
+            select(Stock).where(Stock.game_id == game_id, Stock.symbol == symbol)
+        )
+    ).scalar_one()
+    ref = (
+        await session.execute(
+            select(MarketReferencePrice).where(
+                MarketReferencePrice.game_id == game_id,
+                MarketReferencePrice.stock_id == stock.id,
+            )
+        )
+    ).scalar_one()
+    tick = Decimal(str(stock.tick_size))
+    # Marketable against the published touch, a few ticks through it for safety.
+    if side == "BUY":
+        base = Decimal(str(ref.best_ask))
+        value = base + tick * offset_ticks
+    else:
+        base = Decimal(str(ref.best_bid))
+        value = base - tick * offset_ticks
+    return (value / tick).to_integral_value(rounding="ROUND_FLOOR") * tick
+
+
 async def _fast_bulk_seed_players(session, game, count: int, tag: str) -> list[uuid.UUID]:
     """
     Create and atomically initialize `count` distinct tournament players
@@ -183,18 +217,22 @@ async def test_tournament_scale_cohorts_trading_settlement_and_invariants(test_a
                     game_participant_id=gp_ids[idx],
                     req=PlaceOrderRequest(symbol=sym, intent="SELL_LONG", price_type="LIMIT", quantity=100, limit_price=Decimal("1000.00")),
                 )
-                # Open short position of 25 shares against buyer idx+20
+                # Open short position of 25 shares against buyer idx+20. The limit
+                # is derived from the tape quote, not a literal, because every
+                # instrument now replays its own CSV dataset.
+                buy_limit = await _tape_limit(session, game.id, sym, side="BUY")
                 await place_order(
                     session,
                     game_id=game.id,
                     game_participant_id=gp_ids[idx + 20],
-                    req=PlaceOrderRequest(symbol=sym, intent="BUY_LONG", price_type="LIMIT", quantity=25, limit_price=Decimal("1005.00")),
+                    req=PlaceOrderRequest(symbol=sym, intent="BUY_LONG", price_type="LIMIT", quantity=25, limit_price=buy_limit),
                 )
+                sell_limit = await _tape_limit(session, game.id, sym, side="SELL")
                 await place_order(
                     session,
                     game_id=game.id,
                     game_participant_id=gp_ids[idx],
-                    req=PlaceOrderRequest(symbol=sym, intent="SHORT_SELL", price_type="LIMIT", quantity=25, limit_price=Decimal("1005.00")),
+                    req=PlaceOrderRequest(symbol=sym, intent="SHORT_SELL", price_type="LIMIT", quantity=25, limit_price=sell_limit),
                 )
 
             # Run 40 randomized peer-to-peer limit orders across the cohort
@@ -202,7 +240,14 @@ async def test_tournament_scale_cohorts_trading_settlement_and_invariants(test_a
                 pid = gp_ids[(30 + step) % cohort_size]
                 sym = symbols[step % 5]
                 intent = "SELL_LONG" if step % 2 == 0 else "BUY_LONG"
-                px = Decimal(str(990 + (rng.randint(0, 40) * 0.5)))
+                # A randomized limit around the CURRENT tape quote, so some orders
+                # cross and some rest -- which is the mixture the invariants need.
+                tape = await _tape_limit(session, game.id, sym, side="BUY" if intent == "BUY_LONG" else "SELL")
+                px = tape + (Decimal(rng.randint(0, 8)) - Decimal("4")) * Decimal(str(
+                    (await session.execute(
+                        select(Stock).where(Stock.game_id == game.id, Stock.symbol == sym)
+                    )).scalar_one().tick_size
+                ))
                 await place_order(
                     session,
                     game_id=game.id,
@@ -219,17 +264,19 @@ async def test_tournament_scale_cohorts_trading_settlement_and_invariants(test_a
             await enter_short_settlement_phase(session, game.id, admin_user=admin)
             for idx in range(2):
                 sym = symbols[idx % 5]
+                close_sell = await _tape_limit(session, game.id, sym, side="SELL")
                 await place_order(
                     session,
                     game_id=game.id,
                     game_participant_id=gp_ids[idx + 20],
-                    req=PlaceOrderRequest(symbol=sym, intent="SELL_LONG", price_type="LIMIT", quantity=25, limit_price=Decimal("1002.00")),
+                    req=PlaceOrderRequest(symbol=sym, intent="SELL_LONG", price_type="LIMIT", quantity=25, limit_price=close_sell),
                 )
+                close_buy = await _tape_limit(session, game.id, sym, side="BUY")
                 await place_order(
                     session,
                     game_id=game.id,
                     game_participant_id=gp_ids[idx],
-                    req=PlaceOrderRequest(symbol=sym, intent="BUY_TO_COVER", price_type="LIMIT", quantity=25, limit_price=Decimal("1002.00")),
+                    req=PlaceOrderRequest(symbol=sym, intent="BUY_TO_COVER", price_type="LIMIT", quantity=25, limit_price=close_buy),
                 )
 
             # Complete 5-minute Settlement Phase -> Auto-liquidates remaining 2 shorts & locks final rankings!
