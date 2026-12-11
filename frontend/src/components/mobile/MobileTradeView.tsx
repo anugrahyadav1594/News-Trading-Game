@@ -95,7 +95,7 @@ export function MobileTradeView() {
   };
 
   return (
-    <div className="md:hidden flex flex-col min-h-0">
+    <div className="lg:hidden flex flex-col min-h-0">
       {/* ---- A. horizontal stock selector ---------------------------------- */}
       <div
         className="flex gap-1.5 overflow-x-auto px-2 py-1.5 border-b border-terminal-border bg-[#080B12]"

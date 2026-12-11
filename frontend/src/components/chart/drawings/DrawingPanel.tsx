@@ -4,8 +4,9 @@
  * The drawing panel.
  *
  * DESKTOP  a right-hand sheet inside the chart card, 320 px, with a search field, the
- *          tool grid, and the list of drawings on this instrument.
- * MOBILE   a bottom sheet over the lower part of the screen, capped at 70 vh, with the
+ *          tool grid, and the list of drawings on this instrument. `lg` and up, because
+ *          that is where the chart card is sharing a 12-column grid with a sidebar.
+ * NARROW   a bottom sheet over the lower part of the screen, capped at 70 vh, with the
  *          same content in one column and 44 px touch targets.
  *
  * WHY IT CANNOT DISTURB THE CHART
@@ -161,7 +162,7 @@ export function DrawingPanel({
     <>
       {/* Desktop sheet */}
       <div
-        className={`hidden md:flex absolute top-0 right-0 bottom-0 w-[320px] z-20 flex-col border-l border-terminal-border bg-[#0B0F17]/97 backdrop-blur-sm transition-transform duration-200 ${
+        className={`hidden lg:flex absolute top-0 right-0 bottom-0 w-[320px] z-20 flex-col border-l border-terminal-border bg-[#0B0F17]/97 backdrop-blur-sm transition-transform duration-200 ${
           closing ? "translate-x-full" : "translate-x-0"
         }`}
         role="dialog"
@@ -193,7 +194,7 @@ export function DrawingPanel({
 
       {/* Mobile bottom sheet */}
       <div
-        className={`md:hidden absolute left-0 right-0 bottom-0 z-30 max-h-[70vh] flex flex-col rounded-t-xl border-t border-terminal-border bg-[#0B0F17] shadow-2xl transition-transform duration-200 ${
+        className={`lg:hidden absolute left-0 right-0 bottom-0 z-30 max-h-[70vh] flex flex-col rounded-t-xl border-t border-terminal-border bg-[#0B0F17] shadow-2xl transition-transform duration-200 ${
           closing ? "translate-y-full" : "translate-y-0"
         }`}
         role="dialog"

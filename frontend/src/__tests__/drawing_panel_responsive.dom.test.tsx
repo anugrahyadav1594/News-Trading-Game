@@ -4,7 +4,7 @@
  * "Responsive" is verified structurally rather than visually, because there is no
  * browser here to lay out a 390 px viewport. What is asserted:
  *
- *   • both surfaces exist and only one is visible at a given breakpoint (via the `md:`
+ *   • both surfaces exist and only one is visible at a given breakpoint (via the `lg:`
  *     classes Tailwind applies), so a phone never gets a 320 px column bolted on;
  *   • every tool tile is a real button with an accessible name and a >= 44 px box;
  *   • the category strip scrolls horizontally instead of wrapping;
@@ -90,14 +90,14 @@ function click(el: Element | null) {
 }
 
 describe("two responsive surfaces", () => {
-  it("renders a desktop sheet that is hidden below md and a mobile sheet hidden from md up", () => {
+  it("renders a desktop sheet that is hidden below lg and a mobile sheet hidden from lg up", () => {
     render();
     const desktop = container.querySelector('[data-testid="drawing-panel"]')!;
     const mobile = container.querySelector('[data-testid="drawing-panel-mobile"]')!;
     expect(desktop.className).toContain("hidden");
-    expect(desktop.className).toContain("md:flex");
+    expect(desktop.className).toContain("lg:flex");
     expect(desktop.className).toContain("w-[320px]");
-    expect(mobile.className).toContain("md:hidden");
+    expect(mobile.className).toContain("lg:hidden");
     // The bottom sheet is capped so it cannot swallow the chart.
     expect(mobile.className).toContain("max-h-[70vh]");
     expect(mobile.className).toContain("rounded-t-xl");

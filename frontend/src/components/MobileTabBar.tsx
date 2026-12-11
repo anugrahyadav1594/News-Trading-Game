@@ -4,7 +4,8 @@
  * `MobileTabBar` — the fixed bottom navigation for the phone layout.
  *
  * Four destinations, matching the desktop header exactly: Lobby, Trade, Account, Orders.
- * It renders below `md` only, so the two navigations are never on screen together.
+ * It renders below `lg` only — the same breakpoint at which the desktop grid appears —
+ * so the two navigations are never on screen together and the page never shows neither.
  *
  * The details that make it usable rather than merely present:
  *
@@ -37,7 +38,7 @@ export function MobileTabBar() {
 
   return (
     <nav
-      className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-terminal-panel/98 backdrop-blur border-t border-terminal-border"
+      className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-terminal-panel/98 backdrop-blur border-t border-terminal-border"
       style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
       aria-label="Primary"
       data-testid="mobile-tab-bar"

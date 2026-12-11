@@ -84,19 +84,26 @@ export default function TradingTerminalPage() {
       <KeyboardShortcutHost enabled={activeTab === "TERMINAL"} />
 
       {/*
-        `pb-[calc(56px+safe-area)]` below `md` reserves the height of the fixed bottom
+        `pb-[calc(56px+safe-area)]` below `lg` reserves the height of the fixed bottom
         navigation, so no content — the BUY/SELL rail, the last position card, the last
         order in the history list — can hide behind it.
       */}
-      <main className="flex-1 pb-[calc(56px+env(safe-area-inset-bottom))] md:pb-0">
+      <main className="flex-1 pb-[calc(56px+env(safe-area-inset-bottom))] lg:pb-0">
         {activeTab === "LOBBY" && <LobbyView />}
 
         {/*
           TRADING FLOOR.
-          Two layouts, one screen: the desktop grid from `lg` up, and a dedicated mobile
+          Two layouts, one screen: the desktop grid from `lg` up, and a dedicated narrow
           column below it. They are separate components rather than one responsive
-          component because a trading floor cannot be "compressed" — the phone layout has
+          component because a trading floor cannot be "compressed" — the narrow layout has
           a different order of information, not a narrower version of the same one.
+
+          THE BREAKPOINT IS `lg` ON BOTH SIDES, AND IT MUST STAY THAT WAY. The narrow
+          screens hide themselves at `lg`, so this grid has to appear at exactly `lg`;
+          when the two sides disagreed (`md` for the phone, `lg` for the grid) a 768-1023
+          px window — an iPad in portrait, a half-screen desktop window — rendered the
+          navigation and the status bar over nothing at all. There is therefore never a
+          window where neither layout is on screen.
         */}
         {activeTab === "TERMINAL" && (
           <>

@@ -115,7 +115,7 @@ export function TopCommandBar() {
               <span className="hidden sm:inline">Control Room</span>
             </Link>
           )}
-          <div className="text-right hidden md:block">
+          <div className="text-right hidden lg:block">
             <div className="text-xs font-semibold text-white leading-tight">
               {user?.display_name || user?.username}
             </div>
@@ -141,12 +141,13 @@ export function TopCommandBar() {
       {/*
         Desktop navigation.
 
-        Hidden below `md`, where `MobileTabBar` (a fixed bottom rail) is the navigation
+        Hidden below `lg`, where `MobileTabBar` (a fixed bottom rail) is the navigation
         instead. Two navigations are never on screen at once, and neither one is a
-        compressed copy of the other.
+        compressed copy of the other. The switch is at the same breakpoint as the
+        terminal's two layouts, so navigation and content change shape together.
       */}
       <nav
-        className="hidden md:flex items-center gap-1 px-3 bg-[#080B12] overflow-x-auto"
+        className="hidden lg:flex items-center gap-1 px-3 bg-[#080B12] overflow-x-auto"
         aria-label="Primary"
       >
         {NAV_ITEMS.map((item) => {

@@ -52,7 +52,7 @@ export function MobileHistoryView() {
   };
 
   return (
-    <div className="md:hidden p-2 space-y-2" data-testid="mobile-history">
+    <div className="lg:hidden p-2 space-y-2" data-testid="mobile-history">
       <div className="grid grid-cols-2 gap-1 rounded border border-terminal-border bg-[#080B12] p-1">
         {(["ORDERS", "TRADES"] as const).map((value) => (
           <button

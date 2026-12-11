@@ -308,7 +308,7 @@ describe("nothing renders off-screen at 320 px", () => {
   it("reserves exactly the bottom bar's height so the last row is reachable", () => {
     render(<MobileTabBar />);
     const bar = byTestId("mobile-tab-bar")!;
-    expect(bar.className).toContain("md:hidden");
+    expect(bar.className).toContain("lg:hidden");
     expect(bar.className).toContain("fixed");
     // The page's bottom padding must match the bar (56 px) plus the safe area, or the
     // BUY/SELL rail and the final position card sit underneath it.
@@ -331,11 +331,26 @@ describe("the mobile screens exist as real, separate screens", () => {
 
   it("is hidden at desktop widths by each mobile screen, so nothing renders twice", () => {
     for (const file of MOBILE_FILES.slice(0, 3)) {
-      expect(read(file), file).toContain("md:hidden");
+      expect(read(file), file).toContain("lg:hidden");
     }
     // The desktop counterparts declare the complementary rule in the page.
     const page = read("app/terminal/page.tsx");
     expect(page).toContain("hidden lg:grid");
     expect(page).toContain("hidden lg:block");
+  });
+
+  it("has NO breakpoint at which neither layout is on screen", () => {
+    // The regression this pins: the mobile screens hid at `md` while the desktop grid
+    // only appeared at `lg`, so a 768-1023 px window (an iPad in portrait, a half-screen
+    // desktop window) rendered an empty Trading Floor — nav, status bar, and blank space.
+    // Both sides must switch at the SAME breakpoint, and it must be `lg`.
+    const page = read("app/terminal/page.tsx");
+    for (const file of MOBILE_FILES.slice(0, 3)) {
+      expect(read(file), file).not.toMatch(/\bmd:hidden\b/);
+    }
+    expect(page).not.toMatch(/\bmd:pb-0\b/);
+    expect(page).toMatch(/hidden lg:grid/);
+    // One breakpoint, stated once: the page's own comment explains why it is `lg`.
+    expect(page).toContain("THE BREAKPOINT IS `lg` ON BOTH SIDES");
   });
 });

@@ -37,7 +37,7 @@ export function MobileAccountView() {
 
   if (!portfolio) {
     return (
-      <div className="md:hidden p-6 text-center text-xs text-terminal-muted">
+      <div className="lg:hidden p-6 text-center text-xs text-terminal-muted">
         Join a tournament from the Lobby to see your account.
       </div>
     );
@@ -69,7 +69,7 @@ export function MobileAccountView() {
   );
 
   return (
-    <div className="md:hidden p-2 space-y-2" data-testid="mobile-account">
+    <div className="lg:hidden p-2 space-y-2" data-testid="mobile-account">
       <div className="flex items-center justify-between px-1">
         <h1 className="text-xs font-bold uppercase tracking-wider text-white">Account Summary</h1>
         <span

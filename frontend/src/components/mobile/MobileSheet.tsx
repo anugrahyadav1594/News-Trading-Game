@@ -90,7 +90,7 @@ export function MobileSheet({
   if (!open) return null;
 
   return (
-    <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end" data-testid={testId}>
+    <div className="lg:hidden fixed inset-0 z-50 flex flex-col justify-end" data-testid={testId}>
       <button
         type="button"
         aria-label="Close"
