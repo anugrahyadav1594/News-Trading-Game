@@ -108,6 +108,17 @@ class Order(Base):
     replaces_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     replaced_by_order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
     is_forced_liquidation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: The executable price this order was *promised* at submit time, and the
+    #: fingerprint of the quote it was promised against. A square-off sets both from
+    #: the same snapshot its confirmation dialog showed; the dealer then prints at
+    #: the promised price, provided the quote it re-reads under the matching lock
+    #: still hashes identically. If the quote moved, the order prints at the live
+    #: touch instead and the discrepancy is reported rather than hidden.
+    #:
+    #: NULL for ordinary orders: a plain market order was never promised a specific
+    #: price, so it simply takes the touch.
+    promised_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    promised_quote_fingerprint: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

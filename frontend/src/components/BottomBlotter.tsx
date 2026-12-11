@@ -13,6 +13,7 @@ import {
 } from "@/lib/format";
 import { useStableStocks } from "@/lib/selectors";
 import { SquareOffDialog, type SquareOffTarget } from "@/components/SquareOffDialog";
+import type { PositionRow } from "@/lib/accountSync";
 import { useTerminalStore } from "@/store/terminalStore";
 
 type BlotterTab = "ORDER_BOOK" | "POSITIONS" | "TRADE_BOOK";
@@ -141,10 +142,12 @@ export function BottomBlotter() {
     });
   };
 
-  const settleSquareOff = async (symbol: string) => {
-    setSquaringOff(symbol);
+  const settleSquareOff = async (row: PositionRow) => {
+    // Keyed by book, not by symbol: a long and a short in the same stock are two
+    // rows and the in-flight marker must only spin on the one being closed.
+    setSquaringOff(row.positionId ?? `${row.side}-${row.symbol}`);
     try {
-      await Promise.all([refreshPrivateData(), refreshSymbolData(symbol)]);
+      await Promise.all([refreshPrivateData(), refreshSymbolData(row.symbol)]);
     } finally {
       setSquaringOff(null);
     }
@@ -297,7 +300,7 @@ export function BottomBlotter() {
                     </td>
                     <td className="px-3 py-1.5 text-amber-300 text-[10px]">{position.note || "—"}</td>
                     <td className="px-3 py-1.5 text-right sticky right-0 bg-terminal-panel">
-                      {squaringOff === `${position.side}-${position.symbol}` ? (
+                      {squaringOff === (position.positionId ?? `${position.side}-${position.symbol}`) ? (
                         <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded border border-terminal-border bg-terminal-elevated text-[10px] font-bold text-terminal-muted">
                           <Loader2 className="w-3 h-3 animate-spin" /> PROCESSING
                         </span>

@@ -5,6 +5,8 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import hashlib
+
 from app.core.decimal_utils import HUNDRED, ZERO, to_dec
 from app.core.exceptions import InsufficientFundsError, InsufficientSharesError
 from app.models.ledger import CashLedgerEntry, ShareLedgerEntry
@@ -12,6 +14,42 @@ from app.models.market import MarketReferencePrice
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.shorting import ShortPosition
 from app.models.stock import Stock
+
+
+@dataclass
+class PositionValuation:
+    """One open position, priced from the same map as the totals.
+
+    The three P&L numbers are deliberately distinct and must never be presented as
+    substitutes for one another:
+
+    * ``unrealized_pnl``  -- mark-to-market at the official MTM mark. What the
+      position is "worth" on paper; it is not cash and it is not attainable.
+    * ``executable_pnl``  -- what closing the whole position right now would
+      realise before fees, at the executable touch (bid for a long, ask for a
+      short). This is the honest answer to "what if I square off?".
+    * ``estimated_net_close_pnl`` -- ``executable_pnl`` less the exit fee.
+
+    ``executable_price`` is ``None`` when the instrument has no usable quote; it is
+    never filled in with the mark, because a mark is not an executable price.
+    """
+
+    symbol: str
+    position_side: str
+    quantity: int
+    avg_entry_price: Decimal
+    mark_price: Decimal
+    best_bid: Decimal | None
+    best_ask: Decimal | None
+    executable_price: Decimal | None
+    unrealized_pnl: Decimal
+    executable_pnl: Decimal | None
+    estimated_close_fee: Decimal | None
+    estimated_net_close_pnl: Decimal | None
+    market_value: Decimal
+    quote_version: int
+    quote_timestamp: datetime | None
+    quote_status: str
 
 
 @dataclass
@@ -32,6 +70,17 @@ class ParticipantValuation:
     net_worth: Decimal
     net_pnl: Decimal
     return_pct: Decimal
+    #: Monotonic account revision. Rises whenever cash, a quantity, a cost basis,
+    #: collateral or realised P&L changes; the client rejects older snapshots.
+    portfolio_version: int = 0
+    #: Per-position rows, computed from the same price map as the totals above.
+    positions: list = None  # list[PositionValuation]
+    #: Sum of the executable P&L of every open position (before exit fees).
+    executable_pnl_total: Decimal = ZERO
+    #: A stable identifier of the price map this valuation used, so a client can
+    #: tell "same prices, newer account state" from a genuinely repriced snapshot.
+    price_map_fingerprint: str = ""
+    as_of: datetime | None = None
 
 
 async def lock_portfolios_canonical(
@@ -210,12 +259,27 @@ async def compute_participant_valuation(
     initial_net_worth: Decimal,
     use_final_settlement_price: bool = False,
     price_map_override: dict[uuid.UUID, Decimal] | None = None,
+    fee_bps: Decimal | None = None,
 ) -> ParticipantValuation:
-    """
-    Server-authoritative Net Worth & P&L calculator (Section 11):
+    """Server-authoritative Net Worth & P&L calculator (Section 11):
+
       Final Net Worth = Available Cash + Reserved Cash + Long Stock Market Value
                         - Outstanding Short Liabilities - Unfunded Settlement Debt
-    where Reserved Cash = order_reserved_cash + short_margin_locked + short_proceeds_locked.
+
+    where Reserved Cash = order_reserved_cash + short_margin_locked +
+    short_proceeds_locked. Short proceeds are locked, not double counted: they are
+    carried once, in that bucket, and the liability they offset is subtracted once.
+
+    Every mark-price read comes from ONE map, built here:
+
+      * ``price_map_override`` when a caller already has an authoritative map (the
+        worker tick, which has just published the marks);
+      * otherwise a single query of ``market_reference_prices`` for the game.
+
+    The same map produces the totals, every per-position mark, and the executable
+    P&L, so an account summary can never disagree with the rows underneath it.
+    Executable prices come from the same reference rows (bid for a long, ask for a
+    short) and are reported as ``None`` when absent -- never as the mark.
     """
     portfolio = (
         await session.execute(
@@ -223,20 +287,32 @@ async def compute_participant_valuation(
         )
     ).scalar_one()
 
+    refs = (
+        await session.execute(
+            select(MarketReferencePrice)
+            .join(Stock, Stock.id == MarketReferencePrice.stock_id)
+            .where(MarketReferencePrice.game_id == game_id)
+        )
+    ).scalars().all()
+    symbols = {
+        st.id: st.symbol
+        for st in (
+            await session.execute(select(Stock).where(Stock.game_id == game_id))
+        ).scalars().all()
+    }
+
     if price_map_override is not None:
         mark_prices = price_map_override
+        ref_by_stock = {r.stock_id: r for r in refs}
     else:
-        refs = (
-            await session.execute(
-                select(MarketReferencePrice).where(MarketReferencePrice.game_id == game_id)
-            )
-        ).scalars().all()
         mark_prices = {}
+        ref_by_stock = {}
         for r in refs:
             if use_final_settlement_price and r.final_settlement_price is not None:
                 mark_prices[r.stock_id] = to_dec(r.final_settlement_price)
             else:
                 mark_prices[r.stock_id] = to_dec(r.official_mtm_price)
+            ref_by_stock[r.stock_id] = r
 
     holdings = (
         await session.execute(
@@ -250,25 +326,171 @@ async def compute_participant_valuation(
         )
     ).scalars().all()
 
+    if price_map_override is not None and refs:
+        # The caller already has the authoritative price map (the worker tick has
+        # just published it), so its reference rows were fetched for nothing: the
+        # ``refs`` read above is a whole-game scan, and paying it once per changed
+        # account is how a sync becomes O(participants * instruments).
+        #
+        # Re-read only the instruments this participant actually holds -- a bounded
+        # set, normally zero to five rows -- and keep the caller's override as the
+        # source of the mark itself. The executable prices come from these rows, so
+        # no price is invented and the "one map" rule is intact: the map is the
+        # caller's, the bid/ask framing is the same rows every other caller uses.
+        wanted = {h.stock_id for h in holdings if (h.available_shares + h.reserved_shares) > 0}
+        wanted |= {sp.stock_id for sp in shorts if sp.borrowed_shares > 0}
+        if wanted:
+            refs = (
+                await session.execute(
+                    select(MarketReferencePrice).where(
+                        MarketReferencePrice.game_id == game_id,
+                        MarketReferencePrice.stock_id.in_(wanted),
+                    )
+                )
+            ).scalars().all()
+        else:
+            refs = []
+        symbols = {
+            st.id: st.symbol
+            for st in (
+                await session.execute(
+                    select(Stock).where(Stock.game_id == game_id, Stock.id.in_(wanted or {uuid.uuid4()}))
+                )
+            ).scalars().all()
+        }
+
+    fee_rate = (
+        to_dec(fee_bps) / Decimal("10000") if fee_bps is not None and to_dec(fee_bps) > ZERO else ZERO
+    )
+
+    positions: list[PositionValuation] = []
     long_val = ZERO
     unrealized_long = ZERO
+    executable_total = ZERO
+
     for h in holdings:
         total_long_qty = h.available_shares + h.reserved_shares
-        if total_long_qty > 0:
-            px = mark_prices.get(h.stock_id, ZERO)
-            val = to_dec(px * Decimal(total_long_qty))
-            cost = to_dec(h.avg_entry_price * Decimal(total_long_qty))
-            long_val = to_dec(long_val + val)
-            unrealized_long = to_dec(unrealized_long + (val - cost))
+        if total_long_qty <= 0:
+            continue
+        px = mark_prices.get(h.stock_id, ZERO)
+        val = to_dec(px * Decimal(total_long_qty))
+        cost = to_dec(h.avg_entry_price * Decimal(total_long_qty))
+        long_val = to_dec(long_val + val)
+        unrealized_long = to_dec(unrealized_long + (val - cost))
+
+        ref = ref_by_stock.get(h.stock_id)
+        bid = to_dec(ref.best_bid) if ref is not None and ref.best_bid is not None else None
+        ask = to_dec(ref.best_ask) if ref is not None and ref.best_ask is not None else None
+        # A long is closed by selling: the executable price is the bid.
+        exec_price = bid
+        if exec_price is not None:
+            gross = to_dec((exec_price - h.avg_entry_price) * Decimal(total_long_qty))
+            fee = to_dec(exec_price * Decimal(total_long_qty) * fee_rate)
+            executable_total = to_dec(executable_total + gross)
+            positions.append(
+                PositionValuation(
+                    symbol=symbols.get(h.stock_id, ""),
+                    position_side="LONG",
+                    quantity=total_long_qty,
+                    avg_entry_price=to_dec(h.avg_entry_price),
+                    mark_price=px,
+                    best_bid=bid,
+                    best_ask=ask,
+                    executable_price=exec_price,
+                    unrealized_pnl=to_dec((px - h.avg_entry_price) * Decimal(total_long_qty)),
+                    executable_pnl=gross,
+                    estimated_close_fee=fee,
+                    estimated_net_close_pnl=to_dec(gross - fee),
+                    market_value=val,
+                    quote_version=_quote_version(ref),
+                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_status="OK",
+                )
+            )
+        else:
+            positions.append(
+                PositionValuation(
+                    symbol=symbols.get(h.stock_id, ""),
+                    position_side="LONG",
+                    quantity=total_long_qty,
+                    avg_entry_price=to_dec(h.avg_entry_price),
+                    mark_price=px,
+                    best_bid=None,
+                    best_ask=ask,
+                    executable_price=None,
+                    unrealized_pnl=to_dec((px - h.avg_entry_price) * Decimal(total_long_qty)),
+                    executable_pnl=None,
+                    estimated_close_fee=None,
+                    estimated_net_close_pnl=None,
+                    market_value=val,
+                    quote_version=_quote_version(ref),
+                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_status="NO_EXECUTABLE_BID",
+                )
+            )
 
     short_liab = ZERO
     unrealized_short = ZERO
     for sp in shorts:
-        if sp.borrowed_shares > 0:
-            px = mark_prices.get(sp.stock_id, ZERO)
-            liab = to_dec(px * Decimal(sp.borrowed_shares))
-            short_liab = to_dec(short_liab + liab)
-            unrealized_short = to_dec(unrealized_short + (sp.sale_proceeds_locked - liab))
+        if sp.borrowed_shares <= 0:
+            continue
+        px = mark_prices.get(sp.stock_id, ZERO)
+        liab = to_dec(px * Decimal(sp.borrowed_shares))
+        short_liab = to_dec(short_liab + liab)
+        unrealized_short = to_dec(unrealized_short + (sp.sale_proceeds_locked - liab))
+
+        ref = ref_by_stock.get(sp.stock_id)
+        bid = to_dec(ref.best_bid) if ref is not None and ref.best_bid is not None else None
+        ask = to_dec(ref.best_ask) if ref is not None and ref.best_ask is not None else None
+        # A short is closed by buying back: the executable price is the ask.
+        exec_price = ask
+        if exec_price is not None:
+            gross = to_dec(
+                (to_dec(sp.weighted_avg_open_price) - exec_price) * Decimal(sp.borrowed_shares)
+            )
+            fee = to_dec(exec_price * Decimal(sp.borrowed_shares) * fee_rate)
+            executable_total = to_dec(executable_total + gross)
+            positions.append(
+                PositionValuation(
+                    symbol=symbols.get(sp.stock_id, ""),
+                    position_side="SHORT",
+                    quantity=sp.borrowed_shares,
+                    avg_entry_price=to_dec(sp.weighted_avg_open_price),
+                    mark_price=px,
+                    best_bid=bid,
+                    best_ask=ask,
+                    executable_price=exec_price,
+                    unrealized_pnl=to_dec(sp.sale_proceeds_locked - liab),
+                    executable_pnl=gross,
+                    estimated_close_fee=fee,
+                    estimated_net_close_pnl=to_dec(gross - fee),
+                    market_value=liab,
+                    quote_version=_quote_version(ref),
+                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_status="OK",
+                )
+            )
+        else:
+            positions.append(
+                PositionValuation(
+                    symbol=symbols.get(sp.stock_id, ""),
+                    position_side="SHORT",
+                    quantity=sp.borrowed_shares,
+                    avg_entry_price=to_dec(sp.weighted_avg_open_price),
+                    mark_price=px,
+                    best_bid=bid,
+                    best_ask=None,
+                    executable_price=None,
+                    unrealized_pnl=to_dec(sp.sale_proceeds_locked - liab),
+                    executable_pnl=None,
+                    estimated_close_fee=None,
+                    estimated_net_close_pnl=None,
+                    market_value=liab,
+                    quote_version=_quote_version(ref),
+                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_status="NO_EXECUTABLE_ASK",
+                )
+            )
 
     reserved_total = to_dec(
         portfolio.order_reserved_cash + portfolio.short_margin_locked + portfolio.short_proceeds_locked
@@ -283,6 +505,7 @@ async def compute_participant_valuation(
     net_pnl = to_dec(net_worth - initial_net_worth)
     return_pct = to_dec((net_pnl / initial_net_worth) * HUNDRED) if initial_net_worth > ZERO else ZERO
 
+    positions.sort(key=lambda p: (p.symbol, p.position_side))
     return ParticipantValuation(
         game_participant_id=game_participant_id,
         available_cash=to_dec(portfolio.available_cash),
@@ -300,4 +523,21 @@ async def compute_participant_valuation(
         net_worth=net_worth,
         net_pnl=net_pnl,
         return_pct=return_pct,
+        portfolio_version=int(portfolio.version or 0),
+        positions=positions,
+        executable_pnl_total=executable_total,
+        price_map_fingerprint=_price_map_fingerprint(mark_prices),
+        as_of=datetime.now(timezone.utc),
     )
+
+
+def _quote_version(ref: MarketReferencePrice | None) -> int:
+    """Revision of the quote a valuation used (one definition, in pricing.quote)."""
+    from app.modules.pricing.quote import quote_version_from_row
+
+    return quote_version_from_row(ref)
+
+
+def _price_map_fingerprint(mark_prices: dict[uuid.UUID, Decimal]) -> str:
+    material = "|".join(f"{k}={mark_prices[k]}" for k in sorted(mark_prices, key=str))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]

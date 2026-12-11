@@ -28,6 +28,7 @@ from app.modules.accounting.service import (apply_cash_mutation, apply_share_mut
     compute_participant_valuation)
 from app.modules.matching.schemas import OrderResponse, PlaceOrderRequest
 from app.modules.matching.service import serialize_order
+from app.modules.pricing.quote import quote_from_reference
 
 
 @dataclass
@@ -56,6 +57,21 @@ def _fill_price(order_side: str, price_type: str, limit: Decimal | None, quote: 
     if order_side == OrderSide.BUY.value:
         return min(quote, limit)
     return max(quote, limit)
+
+
+def fee_for(game: Game, gross: Decimal) -> Decimal:
+    """The exchange transaction fee for one print.
+
+    This is the same rate the player-vs-player path charges
+    (``game.transaction_fee_bps``), so a dealer fill and a matched fill of the same
+    size at the same price cost the participant the same. Zero-fee games stay
+    exactly zero: the default configuration is 0 bps, and this returns ZERO for it
+    rather than a rounded-down epsilon.
+    """
+    rate = to_dec(game.transaction_fee_bps) / Decimal("10000")
+    if rate <= ZERO:
+        return ZERO
+    return to_dec(to_dec(gross) * rate)
 
 
 def _is_triggered(intent: str, price_type: str, limit: Decimal | None, bid: Decimal, ask: Decimal) -> bool:
@@ -191,11 +207,17 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     # produce none. ``fill_seq`` gives each fill a stable identity.
     fill_seq = order.filled_quantity
     fill_tag = f"{order.id}:{fill_seq}"
+    fee = fee_for(game, gross)
     if order.intent == OrderIntent.BUY_LONG.value:
         reserved = to_dec(order.reserved_cash); order.reserved_cash = ZERO
+        # The reservation was sized as ``qty * price * (1 + fee_rate)`` at submit
+        # time, so the fee is paid out of it and the refund is what is left. The
+        # fee is never silently dropped: it appears in the ledger note and in the
+        # execution record below.
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.BUY_SETTLEMENT.value,
             reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:buy:{fill_tag}",
-            delta_available=reserved-gross, delta_order_reserved=-reserved, notes=f"Simulated buy {qty} {stock.symbol} @ {price}")
+            delta_available=to_dec(reserved-gross-fee), delta_order_reserved=-reserved,
+            notes=f"Simulated buy {qty} {stock.symbol} @ {price} (fee {fee})")
         old = holding.available_shares + holding.reserved_shares
         holding.avg_entry_price = price if old == 0 else to_dec((holding.avg_entry_price*old+gross)/(old+qty))
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
@@ -204,10 +226,13 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
             idempotency_key=f"sim:fill:buy:shares:{fill_tag}", delta_long_available=qty)
     elif order.intent == OrderIntent.SELL_LONG.value:
         order.reserved_long_shares = 0
-        realized = to_dec((price-holding.avg_entry_price)*qty); holding.realized_pnl = to_dec(holding.realized_pnl+realized)
+        # Realised P&L is net of the exit fee, exactly as the matched path computes
+        # it ((price - cost) * qty - fee). Cash receives proceeds - fee.
+        realized = to_dec(((price-holding.avg_entry_price)*qty) - fee); holding.realized_pnl = to_dec(holding.realized_pnl+realized)
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SELL_SETTLEMENT.value,
             reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:sell:{fill_tag}",
-            delta_available=gross, realized_pnl_delta=realized, notes=f"Simulated sell {qty} {stock.symbol} @ {price}")
+            delta_available=to_dec(gross-fee), realized_pnl_delta=realized,
+            notes=f"Simulated sell {qty} {stock.symbol} @ {price} (fee {fee})")
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
             stock_id=stock.id, holding=holding, short_pos=short,
             entry_type=ShareLedgerType.SELL_FILL_DEBIT.value, reference_type="ORDER", reference_id=order.id,
@@ -218,12 +243,14 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         refund = to_dec(margin_reserved-actual_margin); order.reserved_short_margin = ZERO; order.reserved_borrow_shares = 0
         old_qty = short.borrowed_shares; new_qty = old_qty+qty
         short.weighted_avg_open_price = price if old_qty == 0 else to_dec((short.weighted_avg_open_price*old_qty+gross)/new_qty)
-        short.sale_proceeds_locked = to_dec(short.sale_proceeds_locked+gross)
+        net_proceeds = to_dec(gross-fee)
+        short.sale_proceeds_locked = to_dec(short.sale_proceeds_locked+net_proceeds)
         short.margin_collateral_locked = to_dec(short.margin_collateral_locked+actual_margin)
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_PROCEEDS_LOCK.value,
             reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:short:{fill_tag}",
-            delta_available=refund, delta_short_margin=-refund, delta_short_proceeds=gross,
-            notes=f"Simulated short sale {qty} {stock.symbol} @ {price}")
+            delta_available=refund, delta_short_margin=-refund, delta_short_proceeds=net_proceeds,
+            realized_pnl_delta=to_dec(ZERO-fee),
+            notes=f"Simulated short sale {qty} {stock.symbol} @ {price} (fee {fee})")
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
             stock_id=stock.id, holding=holding, short_pos=short,
             entry_type=ShareLedgerType.SHORT_BORROW_OPEN.value, reference_type="ORDER", reference_id=order.id,
@@ -238,13 +265,13 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         short.sale_proceeds_locked = to_dec(short.sale_proceeds_locked-proceeds)
         short.margin_collateral_locked = to_dec(short.margin_collateral_locked-margin)
         short.pending_cover_shares = max(0, short.pending_cover_shares-qty); order.reserved_cover_shares = 0
-        realized = to_dec((short.weighted_avg_open_price-price)*qty)
+        realized = to_dec(((short.weighted_avg_open_price-price)*qty) - fee)
         short.realized_pnl = to_dec(short.realized_pnl+realized)
         await apply_cash_mutation(session, pf, entry_type=CashLedgerType.SHORT_COVER_SETTLEMENT.value,
             reference_type="ORDER", reference_id=order.id, idempotency_key=f"sim:fill:cover:{fill_tag}",
-            delta_available=to_dec(cover_collat+reserve-gross), delta_order_reserved=-reserve,
+            delta_available=to_dec(cover_collat+reserve-gross-fee), delta_order_reserved=-reserve,
             delta_short_margin=-margin, delta_short_proceeds=-proceeds, realized_pnl_delta=realized,
-            notes=f"Simulated short cover {qty} {stock.symbol} @ {price}")
+            notes=f"Simulated short cover {qty} {stock.symbol} @ {price} (fee {fee})")
         await apply_share_mutation(session, game_id=game.id, game_participant_id=order.game_participant_id,
             stock_id=stock.id, holding=holding, short_pos=short,
             entry_type=ShareLedgerType.SHORT_COVER_RETURN.value, reference_type="ORDER", reference_id=order.id,
@@ -281,7 +308,7 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         game_id=game.id, symbol=stock.symbol,
         participant_id=order.game_participant_id, order_id=order.id,
         trade_id=None, side=order.side, price=price, quantity=qty, gross=gross,
-        fee=ZERO, executed_at=now, filled_quantity=order.filled_quantity,
+        fee=fee, executed_at=now, filled_quantity=order.filled_quantity,
         remaining_quantity=order.remaining_quantity,
         counterparty_code="SIMULATED-LIQUIDITY",
     )
@@ -296,7 +323,7 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     )
     ex = OrderExecution(game_id=game.id, stock_id=stock.id, game_participant_id=order.game_participant_id,
         order_id=order.id, trade_id=None, execution_kind="SIMULATED_LIQUIDITY_TRADE", intent=order.intent,
-        side=order.side, price=price, quantity=qty, gross_amount=gross, fee_amount=ZERO,
+        side=order.side, price=price, quantity=qty, gross_amount=gross, fee_amount=fee,
         realized_pnl_delta=realized, counterparty_code="SIMULATED-LIQUIDITY", executed_at=now)
     session.add(ex); await session.flush()
     from app.modules.pricing.service import recompute_stock_market_metrics
@@ -304,6 +331,43 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         latest_trade_price=price, latest_trade_qty=qty)
     return SimulatedTradeNotice(ex.id, order.sequence_num, order.game_participant_id, order.id,
                                 price, qty, gross, order.side, now)
+
+
+def _promised_price_or_touch(
+    order: Order, ref: MarketReferencePrice, touch: Decimal, stock: Stock
+) -> Decimal:
+    """Print at the price this order was promised, when the promise still holds.
+
+    A closing order is submitted on the strength of a number the participant was
+    shown and confirmed. Honouring that number is what makes the receipt reconcile
+    with the dialog; the only condition is that the quote has not moved since,
+    verified by re-hashing the live row *inside* the matching lock that was taken
+    before this call.
+
+    If the quote did move, the promise is void by definition: the print takes the
+    current touch (never a stale one) and the caller reports the new price as the
+    actual fill. Nothing here invents a price, and nothing silently executes at a
+    price the participant never saw.
+    """
+    promised = to_dec(order.promised_price) if order.promised_price is not None else None
+    if promised is None or promised <= ZERO:
+        return touch
+    fingerprint = order.promised_quote_fingerprint
+    if fingerprint is not None:
+        live = quote_from_reference(
+            game_id=order.game_id,
+            stock_id=order.stock_id,
+            ref_row=ref,
+            tick_size=to_dec(stock.tick_size) if getattr(stock, "tick_size", None) else Decimal("0.05"),
+        )
+        if live.fingerprint != fingerprint:
+            logger.warning(
+                "promised quote for order %s moved (%s -> %s); printing the live touch %s "
+                "instead of the promised %s",
+                order.id, fingerprint, live.fingerprint, touch, promised,
+            )
+            return touch
+    return promised
 
 
 async def try_dealer_fill(
@@ -357,6 +421,7 @@ async def try_dealer_fill(
         if side == OrderSide.SELL.value and quote < limit:
             return None
     price = _fill_price(side, order.price_type, limit, quote)
+    price = _promised_price_or_touch(order, ref, price, stock)
     return await _execute(
         session, order, game, stock, ref, submitter_pf,
         submitter_holding, submitter_short, pool, price, now,

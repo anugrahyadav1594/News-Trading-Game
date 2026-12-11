@@ -25,6 +25,12 @@ from app.models.portfolio import PlayerStockHolding
 from app.models.shorting import BorrowingPoolInventory, ShortPosition
 from app.models.stock import Stock
 from app.modules.accounting.service import compute_participant_valuation
+from app.modules.accounting.sync import (
+    build_account_snapshot,
+    publish_pending_account_syncs,
+    quote_versions_for_game,
+    record_account_change,
+)
 from app.modules.matching.schemas import (
     ModifyOrderRequest,
     OrderResponse,
@@ -94,29 +100,25 @@ async def _notify_after_order_change(
             },
         )
 
+    # A fill changes cash, quantities, cost basis and realised P&L -- everything the
+    # positions table shows. Each affected account gets ONE complete, versioned
+    # snapshot rather than a handful of aggregates, so the client can apply it
+    # atomically and reject an older frame. The snapshot is published through the
+    # durable outbox below, after this transaction commits.
     for pid in affected_pids:
-        val = await compute_participant_valuation(
+        await record_account_change(
             session,
             game_id=game_id,
-            game_participant_id=pid,
-            initial_net_worth=game.initial_net_worth,
+            participant_id=pid,
+            reason="ORDER_FILL",
         )
-        await ws_hub.send_private_to_participant(
-            game_id=game_id,
-            game_participant_id=pid,
-            event="PORTFOLIO_SYNC",
-            phase=game.status,
-            game_elapsed_ms=clock.trading_elapsed_ms,
-            payload={
-                "available_cash": str(val.available_cash),
-                "reserved_cash_total": str(val.reserved_cash_total),
-                "long_market_value": str(val.long_market_value),
-                "short_liability": str(val.short_liability),
-                "net_worth": str(val.net_worth),
-                "net_pnl": str(val.net_pnl),
-                "return_pct": str(val.return_pct),
-            },
-        )
+    await publish_pending_account_syncs(
+        session,
+        game_id=game_id,
+        hub=ws_hub,
+        phase=game.status,
+        game_elapsed_ms=clock.trading_elapsed_ms,
+    )
 
 
 @router.get("/positions/{symbol}/sell-preview")
@@ -468,97 +470,28 @@ async def api_my_portfolio(
     seat: GameParticipant = Depends(get_active_participant_seat),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
+    """The participant's complete account, in the same shape the socket sends.
+
+    One builder -- ``build_account_snapshot`` -- serves both transports, so the REST
+    body and a ``PORTFOLIO_SNAPSHOT`` frame are byte-comparable. That is what makes
+    the client's version check meaningful: whichever arrives, it is the same kind of
+    object, carrying one ``portfolio_version``.
+
+    Every number comes from one price map: the totals, each row's mark, and each
+    row's *executable* close price (the bid for a long, the ask for a short). The
+    executable figure is what squaring off would actually realise; the mark is what
+    the position is worth on paper. They are different numbers and are reported
+    separately, never substituted for one another.
+    """
     game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one()
-    use_final = game.status == GameStatus.COMPLETED.value
-    val = await compute_participant_valuation(
-        session,
-        game_id=game_id,
-        game_participant_id=seat.id,
-        initial_net_worth=game.initial_net_worth,
-        use_final_settlement_price=use_final,
+    snapshot = await build_account_snapshot(
+        session, game=game, participant_id=seat.id, reason="REST_PORTFOLIO"
     )
-
-    rows = (
-        await session.execute(
-            select(Stock, MarketReferencePrice, PlayerStockHolding, ShortPosition)
-            .join(MarketReferencePrice, MarketReferencePrice.stock_id == Stock.id)
-            .join(
-                PlayerStockHolding,
-                (PlayerStockHolding.stock_id == Stock.id)
-                & (PlayerStockHolding.game_participant_id == seat.id),
-            )
-            .join(
-                ShortPosition,
-                (ShortPosition.stock_id == Stock.id)
-                & (ShortPosition.game_participant_id == seat.id),
-            )
-            .where(Stock.game_id == game_id)
-            .order_by(Stock.symbol)
-        )
-    ).all()
-
-    long_holdings = []
-    short_positions = []
-    for st, ref, h, sp in rows:
-        mark_px = (
-            to_dec(ref.final_settlement_price)
-            if (use_final and ref.final_settlement_price is not None)
-            else to_dec(ref.official_mtm_price)
-        )
-        total_l = h.available_shares + h.reserved_shares
-        mkt_val = to_dec(mark_px * Decimal(total_l))
-        unrl = to_dec((mark_px - h.avg_entry_price) * Decimal(total_l))
-        long_holdings.append(
-            {
-                "symbol": st.symbol,
-                # Identity of this book. A long and a short in the same stock are
-                # independent positions, so the UI (and the square-off request)
-                # keys on the position, never on the symbol alone.
-                "position_id": position_id_for(game.id, st.id, "LONG"),
-                "position_side": "LONG",
-                "company_name": st.company_name,
-                "available_shares": h.available_shares,
-                "reserved_shares": h.reserved_shares,
-                "total_shares": total_l,
-                "avg_entry_price": str(to_dec(h.avg_entry_price)),
-                "mark_price": str(mark_px),
-                "last_traded_price": str(to_dec(ref.last_traded_price)) if ref.has_trades else None,
-                "has_trades": ref.has_trades,
-                "market_value": str(mkt_val),
-                "unrealized_pnl": str(unrl),
-                "realized_pnl": str(to_dec(h.realized_pnl)),
-            }
-        )
-        short_info = compute_short_position_metrics(sp, mark_px, game.maintenance_margin_ratio)
-        short_info["symbol"] = st.symbol
-        short_info["company_name"] = st.company_name
-        short_info["position_id"] = position_id_for(game.id, st.id, "SHORT")
-        short_info["position_side"] = "SHORT"
-        short_info["last_traded_price"] = str(to_dec(ref.last_traded_price)) if ref.has_trades else None
-        short_info["has_trades"] = ref.has_trades
-        short_positions.append(short_info)
-
-    return {
-        "game_participant_id": str(seat.id),
-        "available_cash": str(val.available_cash),
-        "order_reserved_cash": str(val.order_reserved_cash),
-        "short_margin_locked": str(val.short_margin_locked),
-        "short_proceeds_locked": str(val.short_proceeds_locked),
-        "reserved_cash_total": str(val.reserved_cash_total),
-        "unfunded_settlement_debt": str(val.unfunded_settlement_debt),
-        "long_market_value": str(val.long_market_value),
-        "short_liability": str(val.short_liability),
-        "realized_pnl": str(val.realized_pnl),
-        "unrealized_long_pnl": str(val.unrealized_long_pnl),
-        "unrealized_short_pnl": str(val.unrealized_short_pnl),
-        "unrealized_pnl_total": str(val.unrealized_pnl_total),
-        "net_worth": str(val.net_worth),
-        "initial_net_worth": str(to_dec(game.initial_net_worth)),
-        "net_pnl": str(val.net_pnl),
-        "return_pct": str(val.return_pct),
-        "long_holdings": long_holdings,
-        "short_positions": short_positions,
-    }
+    # The REST body additionally carries what the positions screen needs to explain
+    # the prices: the game's fee rate and the quote freshness the rows were built on.
+    snapshot["transaction_fee_bps"] = str(to_dec(game.transaction_fee_bps))
+    snapshot["quotes"] = await quote_versions_for_game(session, game_id)
+    return snapshot
 
 
 @router.get("/trades")

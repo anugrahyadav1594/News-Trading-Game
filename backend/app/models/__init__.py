@@ -15,6 +15,7 @@ from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
 from app.models.scenario import MarketAdminOverride, MarketScenario, MarketTrajectoryPoint, ScenarioNewsSchedule
 from app.models.shorting import BorrowingPoolInventory, MarginRecord, ShortPosition
 from app.models.stock import CompanyProfile, Stock
+from app.models.sync import PortfolioSyncEvent
 from app.models.user import AdministratorAccount, Participant, User
 
 __all__ = [

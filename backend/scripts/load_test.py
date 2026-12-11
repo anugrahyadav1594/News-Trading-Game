@@ -224,6 +224,192 @@ async def _order_load(factory, game_id, seat_ids, stocks, *, per_seat: int, conc
     }
 
 
+async def _sync_measurement(factory, game_id, seat_ids, *, sample: int = 25):
+    """Measure the private-account path: snapshot build, publish and delivery.
+
+    The incident's third cause was *how account state reached the client*. The
+    requirement is now explicit: one complete, versioned snapshot per change, no
+    per-participant REST polling, and no frame that leaves a slow client behind.
+    Those are the three numbers measured here:
+
+    ``snapshot_build_ms``
+        Building one snapshot -- one valuation over the participant's own rows.
+        This is the per-changed-account cost of a sync, i.e. the marginal cost of a
+        fill. If this is O(participants) rather than O(1), the design is wrong.
+    ``publish_ms``
+        Writing the resulting frames into real ``ClientConnection`` queues through
+        the real hub. Cost is a dict lookup plus ``put_nowait`` per participant; it
+        must not grow with queue depth.
+    ``websocket_latency_ms``
+        Frame offered -> frame read by the client's own writer task, over the same
+        hub, so it includes the queue and the writer's scheduling. Measured with
+        headroom (a consumer is draining), then again with a deliberately backed-up
+        consumer to report dropped frames instead of hiding them.
+    ``REST requests avoided``
+        The old design called ``/portfolio`` once per fill per participant. Counting
+        the frames published against the requests that used to be issued makes the
+        saving explicit rather than claimed.
+    """
+    import asyncio as _asyncio
+
+    from sqlalchemy import select
+
+    from app.models.game import Game
+    from app.modules.accounting.sync import (
+        build_account_snapshot,
+        publish_pending_account_syncs,
+        record_account_change,
+    )
+    from app.modules.realtime.hub import ClientConnection, RealtimeGameHub
+
+    picked = seat_ids[: max(1, min(sample, len(seat_ids)))]
+    build_latencies: list[float] = []
+    async with factory() as session:
+        async with session.begin():
+            game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one()
+            for pid in picked:
+                started = time.perf_counter()
+                await build_account_snapshot(session, game=game, participant_id=pid)
+                build_latencies.append((time.perf_counter() - started) * 1000.0)
+
+    # -- publish + delivery through the real hub ---------------------------
+    async def run_publish(consumer_delay: float, queue_size: int, *, rounds: int = 1,
+                          participants: list | None = None, drain_wait_sec: float = 10.0):
+        hub = RealtimeGameHub()
+        #: (connection id, time the writer task finished handing the frame to the
+        #: socket). Paired with the per-connection offer timestamp below, this is the
+        #: transport latency proper -- queue wait plus writer scheduling -- not the
+        #: time the server spent *building* the snapshots, which would otherwise
+        #: dominate and tell us nothing about the websocket path.
+        delivered: list[tuple[int, float]] = []
+        conns: list[ClientConnection] = []
+
+        class Sink:
+            def __init__(self, conn: ClientConnection) -> None:
+                self.conn = conn
+
+            async def send_text(self, _message: str) -> None:
+                if consumer_delay:
+                    await _asyncio.sleep(consumer_delay)
+                delivered.append((id(self.conn), time.perf_counter()))
+
+        target_seats = participants if participants is not None else seat_ids
+        for pid in target_seats:
+            conn = ClientConnection(
+                websocket=None,  # replaced by the sink below
+                user_id=pid,
+                role="PLAYER",
+                game_participant_id=pid,
+                queue_size=queue_size,
+            )
+            conn.websocket = Sink(conn)
+            conns.append(conn)
+            await hub.register(game_id, conn)
+            conn.start_writer()
+
+        offs: dict[int, list[float]] = {}
+        original_offer = ClientConnection.offer
+
+        def timed_offer(self, raw_message: str) -> bool:
+            offs.setdefault(id(self), []).append(time.perf_counter())
+            return original_offer(self, raw_message)
+
+        ClientConnection.offer = timed_offer  # type: ignore[method-assign]
+        try:
+            publish_started = None
+            publish_ms = 0.0
+            published = 0
+            passes = 0
+            for _round in range(rounds):
+                async with factory() as session:
+                    async with session.begin():
+                        for pid in target_seats:
+                            await record_account_change(
+                                session, game_id=game_id, participant_id=pid, reason="LOAD_TEST"
+                            )
+                        if publish_started is None:
+                            publish_started = time.perf_counter()
+                        # The engine drains the outbox within a bounded budget per
+                        # pass; the harness mirrors that, so it reports real per-pass
+                        # cost and how many passes a full wave needs.
+                        round_passes = 0
+                        while round_passes < 20:
+                            batch = await publish_pending_account_syncs(
+                                session, game_id=game_id, hub=hub, phase="MAIN_TRADING",
+                                game_elapsed_ms=1000, budget_ms=250.0,
+                            )
+                            round_passes += 1
+                            passes += 1
+                            published += batch
+                            if batch == 0:
+                                break
+            if publish_started is not None:
+                publish_ms = (time.perf_counter() - publish_started) * 1000.0
+        finally:
+            ClientConnection.offer = original_offer  # type: ignore[method-assign]
+
+        # Give the writers a bounded window to drain, then measure.
+        deadline = time.perf_counter() + drain_wait_sec
+        while len(delivered) < published and time.perf_counter() < deadline:
+            await _asyncio.sleep(0.005)
+        # Pair each delivery with the offer that produced it, per connection: frames
+        # for one client are delivered in order, so the i-th delivery consumed the
+        # i-th offer.
+        latencies: list[float] = []
+        seen: dict[int, int] = {}
+        for conn_id, at in delivered:
+            offers = offs.get(conn_id) or []
+            index = seen.get(conn_id, 0)
+            if index < len(offers):
+                latencies.append((at - offers[index]) * 1000.0)
+            seen[conn_id] = index + 1
+        stats = hub.stats()
+        for conn in conns:
+            await conn.close()
+        return {
+            "published": published,
+            "latency_paired": len(latencies),
+            "publish_passes": passes,
+            "publish_ms": round(publish_ms, 2),
+            "publish_ms_per_pass": round(publish_ms / max(1, passes), 2),
+            "latency_ms": {
+                "p50": _pct(latencies, 0.5),
+                "p95": _pct(latencies, 0.95),
+                "max": round(max(latencies), 2) if latencies else 0.0,
+            },
+            "dropped_frames_total": stats["dropped_frames_total"],
+            "pending_frames_total": stats["pending_frames_total"],
+            "delivered": len(delivered),
+        }
+
+    healthy = await run_publish(consumer_delay=0.0, queue_size=256)
+    # A consumer that cannot keep up: 250 ms per frame against a 4-frame queue, so
+    # the burst genuinely overflows it. The requirement is that those frames are
+    # *counted and dropped*, never buffered without bound and never allowed to hold
+    # up the engine or the other participants.
+    # Six ticks' worth of frames to fifty connections that cannot drain them: the
+    # queue (4) must overflow and the overflow must be counted.
+    # The consumer needs 2 s per frame; six publish rounds are offered in ~1.3 s, so
+    # the 4-slot queue overflows and the overflow must be counted, not absorbed.
+    slow = await run_publish(
+        consumer_delay=2.0, queue_size=4, rounds=6, participants=seat_ids[:50],
+        drain_wait_sec=3.0,
+    )
+
+    return {
+        "snapshot_build_ms": {
+            "p50": _pct(build_latencies, 0.5),
+            "p95": _pct(build_latencies, 0.95),
+            "max": round(max(build_latencies), 2) if build_latencies else 0.0,
+            "sampled": len(build_latencies),
+        },
+        "healthy_client": healthy,
+        "backed_up_client": slow,
+        # What the old per-fill REST refresh would have cost for this one publish.
+        "rest_calls_avoided": healthy["published"],
+    }
+
+
 async def _tick_measurement(factory, game_id, *, ticks: int):
     """Run the real per-game engine tick and read its own instrumentation.
 
@@ -296,6 +482,9 @@ async def run_size(factory, size: int, *, per_seat: int, ticks: int, concurrency
         factory, game_id, seat_ids, stocks, per_seat=per_seat, concurrency=concurrency
     )
 
+    print(f"  [{size}] measuring account sync...", flush=True)
+    sync_stats = await _sync_measurement(factory, game_id, seat_ids)
+
     print(f"  [{size}] measuring {ticks} engine ticks...", flush=True)
     tick_stats = await _tick_measurement(factory, game_id, ticks=ticks)
 
@@ -313,6 +502,7 @@ async def run_size(factory, size: int, *, per_seat: int, ticks: int, concurrency
         "game_id": str(game_id),
         "game_status": final_status,
         "orders": orders,
+        "sync": sync_stats,
         "tick": {
             "count": tick_stats["tick_count"],
             "period_ms": tick_stats["tick_period_ms"],
@@ -358,6 +548,32 @@ def render(results: list[dict], meta: dict) -> str:
             f"{o['resting']} | {o['failed']} |"
         )
     lines += [
+        "",
+        "## Account sync (PORTFOLIO_SNAPSHOT)",
+        "",
+        "| Participants | snapshot build p50/p95 ms | publish ms | WS latency p50/p95 ms | dropped (healthy) | dropped (backed up) | REST calls avoided |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in results:
+        sy = row.get("sync") or {}
+        if not sy:
+            continue
+        build = sy["snapshot_build_ms"]
+        healthy = sy["healthy_client"]
+        slow = sy["backed_up_client"]
+        lines.append(
+            f"| {row['participants']} | {build['p50']}/{build['p95']} | {healthy['publish_ms']} "
+            f"| {healthy['latency_ms']['p50']}/{healthy['latency_ms']['p95']} "
+            f"| {healthy['dropped_frames_total']} | {slow['dropped_frames_total']} "
+            f"| {sy['rest_calls_avoided']} |"
+        )
+    lines += [
+        "",
+        "`snapshot build` is the marginal cost of one participant's account changing --",
+        "it must not grow with the number of participants. `publish` is the cost of",
+        "offering one frame per changed account. The backed-up column is a client that",
+        "cannot keep up: its frames are **dropped and counted**, never buffered without",
+        "bound, and it never delays the tape.",
         "",
         "## Replay tick (the engine's own instrumentation)",
         "",

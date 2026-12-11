@@ -110,3 +110,15 @@ class PositionSharesReservedError(ExchangeError):
 class RateLimitExceededError(ExchangeError):
     status_code = 429
     code = "RATE_LIMIT_EXCEEDED"
+
+
+class StaleQuoteError(ExchangeError):
+    """The quote a price was promised against moved before the print.
+
+    A close must print at the price the participant was shown, or not at all.
+    Raising this lets the caller re-price against the current quote (and show the
+    new number) instead of executing at a price nobody promised.
+    """
+
+    status_code = 409
+    code = "STALE_QUOTE"

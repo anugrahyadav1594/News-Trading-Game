@@ -54,6 +54,7 @@ from app.models.enums import (
     OrderStatus,
 )
 from app.models.game import Game, GameParticipant
+from app.modules.pricing.quote import quote_from_reference
 from app.modules.matching.liquidity import (
     CloseLiquidityDecision,
     decide_close_liquidity,
@@ -97,6 +98,13 @@ class SquareOffResult:
     #: receipt states WHY the fill was (or was not) complete.
     liquidity: CloseLiquidityDecision | None = None
     idempotent_replay: bool = False
+    #: The executable price the confirmation dialog quoted, and the quote snapshot
+    #: it came from. ``average_price`` is what actually printed. When the two differ
+    #: the quote moved between confirmation and execution, and ``warnings`` says so.
+    quoted_price: Decimal | None = None
+    quoted_quote_fingerprint: str | None = None
+    quote: dict = field(default_factory=dict)
+    estimated_exit_fee: Decimal | None = None
     warnings: list[str] = field(default_factory=list)
     portfolio: dict = field(default_factory=dict)
     trades: list = field(default_factory=list)
@@ -129,6 +137,20 @@ class SquareOffResult:
             "long_position_quantity_after": self.long_position_quantity_after,
             "short_position_quantity_after": self.short_position_quantity_after,
             "liquidity": self.liquidity.as_payload() if self.liquidity is not None else None,
+            # promise vs print: ``quoted_price`` was shown to the participant,
+            # ``average_price`` is what the exchange actually filled at.
+            "quoted_price": str(self.quoted_price) if self.quoted_price is not None else None,
+            "quoted_quote_fingerprint": self.quoted_quote_fingerprint,
+            "quote": dict(self.quote) if self.quote else None,
+            "price_promised_honoured": (
+                self.quoted_price is not None
+                and self.average_price is not None
+                and to_dec(self.quoted_price) == to_dec(self.average_price)
+            ),
+            "estimated_exit_fee": (
+                str(self.estimated_exit_fee) if self.estimated_exit_fee is not None else None
+            ),
+            "realized_pnl_net_of_fees": str(self.realized_pnl),
             "fully_closed": self.net_position_quantity == 0,
             "idempotent_replay": self.idempotent_replay,
             "warnings": list(self.warnings),
@@ -364,6 +386,22 @@ async def _portfolio_snapshot(session: AsyncSession, *, game: Game, participant_
         "net_pnl": str(value.net_pnl),
         "return_pct": str(value.return_pct),
     }
+
+
+def _exit_fee_for(game: Game, price: Decimal | None, quantity: int) -> Decimal | None:
+    """The exit fee the close actually charged, from the game's own fee rate.
+
+    One implementation for both sides: the matched path charges
+    ``gross * transaction_fee_bps / 10000`` and the dealer path now charges the same,
+    so this is a reporting helper rather than a second policy. Returns ``None``
+    when no price printed, because a fee on an unfilled close is a fiction.
+    """
+    if price is None or quantity <= 0:
+        return None
+    rate = to_dec(game.transaction_fee_bps) / Decimal("10000")
+    if rate <= ZERO:
+        return ZERO
+    return to_dec(to_dec(price * Decimal(quantity)) * rate)
 
 
 def _execution_price_for(notices: list, order: Order) -> Decimal | None:
@@ -806,6 +844,16 @@ async def square_off_position(
         )
     ).scalar_one_or_none()
 
+    # One published quote, read under the instrument lock. The policy, the promise
+    # recorded on the order and the receipt all come from this single snapshot, so
+    # the number the participant is shown is the number the order carries.
+    quote = quote_from_reference(
+        game_id=game.id,
+        stock_id=stock.id,
+        ref_row=ref_row,
+        tick_size=_tick_for(stock),
+    )
+
     # Apply the published close-liquidity policy. It is the same pure function the
     # preview used, so the confirmation dialog and this receipt cannot disagree.
     liquidity = decide_close_liquidity(
@@ -903,11 +951,17 @@ async def square_off_position(
     # No Idempotency-Key header: the deterministic client id already makes a retry
     # resolve to the same order inside the engine, and it is the id that must be
     # shown in the order history / trade book receipt.
+    # The promise is what the participant confirmed, and the quote it was computed
+    # from must survive the submission: publishing is held for this instrument so
+    # ``place_order`` cannot re-frame the very bid/ask the promise refers to.
     order_resp, notices, _affected = await place_order(
         session,
         game_id=game_id,
         game_participant_id=participant_id,
         req=req,
+        promised_price=liquidity.price,
+        promised_quote_fingerprint=quote.fingerprint if liquidity.price is not None else None,
+        hold_quote_publication=liquidity.price is not None,
     )
 
     # Re-read the order from the database *forcibly*. ``place_order`` has already
@@ -952,6 +1006,20 @@ async def square_off_position(
     closed_side_after = long_after if label == "LONG" else short_after_qty
 
     warnings: list[str] = []
+    promised_price = (
+        to_dec(order_row.promised_price) if order_row.promised_price is not None else None
+    )
+    if (
+        promised_price is not None
+        and exec_price is not None
+        and to_dec(exec_price) != promised_price
+    ):
+        # The quote moved between confirmation and the print. Say so plainly: the
+        # participant confirmed a price and got a different one.
+        warnings.append(
+            f"The quote changed before the close filled: you confirmed {promised_price} "
+            f"and the exchange printed {exec_price}."
+        )
     if order_row.remaining_quantity > 0:
         warnings.append(
             f"{order_row.remaining_quantity} of {order_row.quantity} shares could not be executed "
@@ -989,6 +1057,10 @@ async def square_off_position(
         position_side=label,
         long_position_quantity_after=long_after,
         short_position_quantity_after=short_after_qty,
+        quoted_price=promised_price,
+        quoted_quote_fingerprint=order_row.promised_quote_fingerprint,
+        quote=quote.as_payload(),
+        estimated_exit_fee=_exit_fee_for(game, exec_price, order_row.filled_quantity),
         warnings=warnings,
         portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
         trades=list(notices or []),
@@ -1010,8 +1082,18 @@ class SquareOffQuote:
     best_bid: Decimal | None
     best_ask: Decimal | None
     estimated_proceeds: Decimal | None
+    #: Mark-to-market P&L at the official mark: "worth on paper".
     unrealized_pnl: Decimal
-    net_position_quantity: int
+    #: What closing the whole position now would realise before fees, at the
+    #: executable touch. Distinct from ``unrealized_pnl`` by design.
+    executable_pnl: Decimal | None = None
+    estimated_close_fee: Decimal | None = None
+    estimated_net_close_pnl: Decimal | None = None
+    mark_price: Decimal | None = None
+    quote_version: int = 0
+    quote_timestamp: datetime | None = None
+    quote_fingerprint: str | None = None
+    net_position_quantity: int = 0
     position_id: str | None = None
     execution: str = "MARKET (IMMEDIATE)"
     remark: str = SQUARE_OFF_REMARK
@@ -1031,7 +1113,27 @@ class SquareOffQuote:
             "best_bid": str(self.best_bid) if self.best_bid is not None else None,
             "best_ask": str(self.best_ask) if self.best_ask is not None else None,
             "spread": str(self.spread) if self.spread is not None else None,
+            # Three different questions, three different numbers. The client must
+            # label them separately: only ``estimated_net_close_pnl`` answers
+            # "what would I get if I square off right now?".
             "unrealized_pnl": str(self.unrealized_pnl),
+            "executable_pnl": (
+                str(self.executable_pnl) if self.executable_pnl is not None else None
+            ),
+            "estimated_close_fee": (
+                str(self.estimated_close_fee) if self.estimated_close_fee is not None else None
+            ),
+            "estimated_net_close_pnl": (
+                str(self.estimated_net_close_pnl)
+                if self.estimated_net_close_pnl is not None
+                else None
+            ),
+            "mark_price": str(self.mark_price) if self.mark_price is not None else None,
+            "quote_version": self.quote_version,
+            "quote_timestamp": (
+                self.quote_timestamp.isoformat() if self.quote_timestamp else None
+            ),
+            "quote_fingerprint": self.quote_fingerprint,
             "net_position_quantity": self.net_position_quantity,
             "position_id": self.position_id,
             "position_side": self.side,
@@ -1089,17 +1191,18 @@ async def quote_square_off(
     best_bid = to_dec(ref_row.best_bid) if ref_row is not None and ref_row.best_bid is not None else None
     best_ask = to_dec(ref_row.best_ask) if ref_row is not None and ref_row.best_ask is not None else None
 
+    # The official mark defines the MTM number; the touch defines the executable
+    # one. They are reported side by side and never substituted for each other.
+    mark_price = to_dec(ref_row.official_mtm_price) if ref_row is not None else ZERO
     if label == "LONG":
         closing_side, intent, quantity = OrderSide.SELL.value, OrderIntent.SELL_LONG.value, long_qty
         estimated = best_bid
-        unrealized = to_dec((best_bid - to_dec(holding.avg_entry_price)) * Decimal(quantity)) if best_bid else ZERO
+        mtm = to_dec((mark_price - to_dec(holding.avg_entry_price)) * Decimal(quantity))
     else:
         closing_side, intent, quantity = OrderSide.BUY.value, OrderIntent.BUY_TO_COVER.value, short_qty
         estimated = best_ask
-        unrealized = (
-            to_dec((to_dec(short_pos.weighted_avg_open_price) - best_ask) * Decimal(quantity))
-            if best_ask
-            else ZERO
+        mtm = to_dec(
+            (to_dec(short_pos.sale_proceeds_locked) - to_dec(mark_price * Decimal(quantity)))
         )
 
     spread = to_dec(best_ask - best_bid) if best_bid is not None and best_ask is not None else None
@@ -1119,18 +1222,25 @@ async def quote_square_off(
         ),
         tick=_tick_for(stock),
     )
+    # The executable (pre-fee) P&L at the policy price -- the number the dialog
+    # should headline as "if you close now". ``liquidity.price`` is the policy price,
+    # not the raw touch, so preview and execution cannot disagree.
+    executable_pnl: Decimal | None = None
+    fee: Decimal | None = None
+    net_close: Decimal | None = None
     if liquidity.price is not None:
-        # Quote the policy price, not the raw touch: these must agree.
         estimated = liquidity.price
         if label == "LONG":
-            unrealized = to_dec((estimated - to_dec(holding.avg_entry_price)) * Decimal(quantity)) \
-                if holding is not None else ZERO
-        else:
-            unrealized = (
-                to_dec((to_dec(short_pos.weighted_avg_open_price) - estimated) * Decimal(quantity))
-                if short_pos is not None
-                else ZERO
+            executable_pnl = to_dec(
+                (estimated - to_dec(holding.avg_entry_price)) * Decimal(quantity)
             )
+        else:
+            executable_pnl = to_dec(
+                (to_dec(short_pos.weighted_avg_open_price) - estimated) * Decimal(quantity)
+            )
+        fee = _exit_fee_for(game, estimated, quantity)
+        if fee is not None and executable_pnl is not None:
+            net_close = to_dec(executable_pnl - fee)
 
     return SquareOffQuote(
         symbol=symbol_norm,
@@ -1143,7 +1253,17 @@ async def quote_square_off(
         best_bid=best_bid,
         best_ask=best_ask,
         estimated_proceeds=to_dec(estimated * Decimal(quantity)) if estimated is not None else None,
-        unrealized_pnl=unrealized,
+        unrealized_pnl=mtm,
+        executable_pnl=executable_pnl,
+        estimated_close_fee=fee,
+        estimated_net_close_pnl=net_close,
+        mark_price=mark_price,
+        quote_version=int(ref_row.updated_at.timestamp() * 1000) if ref_row is not None and ref_row.updated_at else 0,
+        quote_timestamp=ref_row.updated_at if ref_row is not None else None,
+        quote_fingerprint=quote_from_reference(
+            game_id=game_id, stock_id=stock.id, ref_row=ref_row,
+            tick_size=_tick_for(stock),
+        ).fingerprint,
         net_position_quantity=quantity,
         position_id=position_id_for(game_id, stock.id, label),
         liquidity=liquidity,

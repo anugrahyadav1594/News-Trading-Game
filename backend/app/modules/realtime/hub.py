@@ -48,6 +48,10 @@ class ClientConnection:
         self.game_participant_id = game_participant_id
         self.queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=queue_size)
         self.dropped_frames = 0
+        #: Cumulative count of frames this client could not accept. ``dropped_frames``
+        #: above is the *consecutive* streak used to detect a dead socket; this one
+        #: never resets, so telemetry and load tests can report a true drop count.
+        self.dropped_total = 0
         self.closed = False
         self._writer: asyncio.Task | None = None
         self._sent = 0
@@ -79,6 +83,7 @@ class ClientConnection:
             return True
         except asyncio.QueueFull:
             self.dropped_frames += 1
+            self.dropped_total += 1
             if self.dropped_frames >= SLOW_CLIENT_DROP_AFTER:
                 # A client that cannot accept its own frames for several ticks is
                 # broken (backgrounded tab, dead network). Closing it is what keeps
@@ -115,6 +120,7 @@ class ClientConnection:
         return {
             "queued_frames": self.queue.qsize(),
             "sent_frames": self._sent,
+            "dropped_frames": self.dropped_total,
             "role": self.role,
             "game_participant_id": str(self.game_participant_id) if self.game_participant_id else None,
         }
@@ -279,10 +285,13 @@ class RealtimeGameHub:
                 "connections": len(conns),
                 "pending_frames": pending,
                 "max_pending_frames": max((c.queue.qsize() for c in conns), default=0),
+                "dropped_frames": sum(c.dropped_total for c in conns),
+                "sent_frames": sum(c._sent for c in conns),
             }
         return {
             "connections_total": sum(g["connections"] for g in games.values()),
             "pending_frames_total": sum(g["pending_frames"] for g in games.values()),
+            "dropped_frames_total": sum(g["dropped_frames"] for g in games.values()),
             "games": games,
         }
 

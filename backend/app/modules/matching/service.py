@@ -46,6 +46,11 @@ from app.modules.accounting.service import (
 )
 from app.modules.matching.schemas import ModifyOrderRequest, OrderResponse, PlaceOrderRequest
 from app.modules.market_data.configure import instrument_uses_market_data
+from app.modules.matching.promised_book import (
+    quote_publication_suspended,
+    resume_quote_publication,
+    suspend_quote_publication,
+)
 from app.modules.pricing.service import recompute_stock_market_metrics
 
 
@@ -275,6 +280,13 @@ async def place_order(
     req: PlaceOrderRequest,
     idempotency_key: str | None = None,
     is_forced_liquidation: bool = False,
+    #: The executable price this order was promised (a square-off quoting its
+    #: confirmation dialog), plus the fingerprint of the quote it came from. The
+    #: promise is stored on the order so the dealer can print it, and publication is
+    #: held so this call cannot re-frame the quote the promise refers to.
+    promised_price: Decimal | None = None,
+    promised_quote_fingerprint: str | None = None,
+    hold_quote_publication: bool = False,
 ) -> tuple[OrderResponse, list[Trade], set[uuid.UUID]]:
     """
     Submit an order into the Central Continuous Double Auction (CDA) order book,
@@ -434,7 +446,14 @@ async def place_order(
     now = datetime.now(timezone.utc)
     # Expire any stale GTD orders on this stock before matching
     await expire_stale_orders_for_stock(session, game=game, stock=stock, pool=pool, now=now)
-    await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref_row, now=now)
+    # An order that already carries a promised price must be filled against the
+    # quote that promise was computed from, so publishing is held for its duration
+    # (see ``matching/promised_book.py``). Every other order re-prices off the tape
+    # exactly as before.
+    if hold_quote_publication or quote_publication_suspended(game_id, stock.id):
+        suspend_quote_publication(game_id, stock.id)
+    else:
+        await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref_row, now=now)
 
     limit_px: Decimal | None = None
     collar_px: Decimal | None = None
@@ -522,6 +541,8 @@ async def place_order(
         time_in_force=tif,
         limit_price=limit_px,
         collar_price=collar_px,
+        promised_price=to_dec(promised_price) if promised_price is not None else None,
+        promised_quote_fingerprint=promised_quote_fingerprint,
         quantity=req.quantity,
         filled_quantity=0,
         remaining_quantity=req.quantity,
@@ -1203,6 +1224,11 @@ async def place_order(
                 # cancelled by section 6b. If the dealer took everything, the order
                 # is already FILLED, and 6b is a no-op.
                 pass
+
+    # The promise has been consumed (or the order was refused) by this point; the
+    # instrument may publish quotes again.
+    if hold_quote_publication:
+        resume_quote_publication(game_id, stock.id)
 
     # 6b. Post-Walk Remainder Handling (IOC / Market unfilled cancellation)
     if order.remaining_quantity > 0 and order.time_in_force == TimeInForce.IOC.value:

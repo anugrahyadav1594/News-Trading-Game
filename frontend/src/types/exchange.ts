@@ -50,16 +50,33 @@ export interface SquareOffPreview {
   quantity: number;
   closing_side: "BUY" | "SELL";
   intent: OrderIntent;
+  /**
+   * The price a close would print at right now: the bid for a long, the ask for a
+   * short. Not the mark.
+   */
   estimated_price: string | null;
   estimated_proceeds: string | null;
   best_bid: string | null;
   best_ask: string | null;
   spread: string | null;
+  /** MTM P&L at the official mark. "Worth on paper". */
   unrealized_pnl: string;
+  /** Pre-fee P&L at `estimated_price`. "If I close now". */
+  executable_pnl?: string | null;
+  estimated_close_fee?: string | null;
+  estimated_net_close_pnl?: string | null;
+  /** The official mark the MTM figure was computed from. */
+  mark_price?: string | null;
+  quote_version?: number | null;
+  quote_timestamp?: string | null;
+  quote_fingerprint?: string | null;
   net_position_quantity: number;
+  position_id?: string | null;
+  position_side?: "LONG" | "SHORT";
   execution: string;
   remark: string;
   price_is_indicative: boolean;
+  liquidity?: Record<string, unknown> | null;
 }
 
 export interface SquareOffResult {
@@ -72,13 +89,32 @@ export interface SquareOffResult {
   requested_quantity: number;
   filled_quantity: number;
   remaining_quantity: number;
+  /** The price the dealer actually printed. */
   average_price: string | null;
   filled_notional: string;
+  /** Realised P&L from the actual fill, net of fees. */
   realized_pnl: string;
   net_position_quantity: number;
+  position_id?: string | null;
+  position_side?: "LONG" | "SHORT";
+  /** Quantity still open after the fill: > 0 means this was a partial close. */
+  long_position_quantity_after?: number;
+  short_position_quantity_after?: number;
   fully_closed: boolean;
   idempotent_replay: boolean;
   warnings: string[];
+  /** The price the quote promised; compare with `average_price` to audit the fill. */
+  quoted_price?: string | null;
+  quoted_quote_fingerprint?: string | null;
+  quote?: QuoteVersionInfo & {
+    price_basis?: string;
+    tick_size?: string;
+    last_traded_price?: string | null;
+    semantics?: Record<string, string>;
+  };
+  price_promised_honoured?: boolean;
+  estimated_exit_fee?: string | null;
+  realized_pnl_net_of_fees?: string | null;
   order_id: string;
   client_order_id: string;
   sequence_num: number;
@@ -142,6 +178,11 @@ export interface GameSummary {
   participant_count?: number;
   joined?: boolean;
   tournament_code?: string | null;
+  /**
+   * Game fee rate in basis points. Present on the account snapshot; declared here
+   * too so the positions table can explain a close estimate before one arrives.
+   */
+  transaction_fee_bps?: string;
   clock: ClockInfo;
 }
 
@@ -214,6 +255,9 @@ export interface StockMarketItem {
   official_mtm_price: string;
   best_bid: string | null;
   best_ask: string | null;
+  /** Monotonic quote version and the instant the quote was published. */
+  quote_version?: number | null;
+  quote_timestamp?: string | null;
   change_pct_from_open?: string;
   borrow_pool?: {
     total_pool_shares: number;
@@ -289,11 +333,32 @@ export interface LongHoldingItem {
   reserved_sell_quantity: number;
   total_quantity: number;
   avg_entry_price: string;
-  mtm_price: string;
+  /** Official MTM mark (the server's valuation price). */
+  mtm_price: string | null;
+  /** Same mark, named as the contract calls it. */
+  mark_price?: string | null;
   last_traded_price?: string | null;
   has_trades?: boolean;
   market_value: string;
+  /** MTM P&L: (mark - basis) * qty. "Worth on paper". */
   unrealized_pnl: string;
+  /**
+   * Executable close price for this book: the best bid for a long. This is the
+   * price a square-off actually prints at, and it is NOT the mark.
+   */
+  executable_price?: string | null;
+  /** Pre-fee P&L at the executable price. */
+  executable_pnl?: string | null;
+  estimated_close_fee?: string | null;
+  estimated_net_close_pnl?: string | null;
+  best_bid?: string | null;
+  best_ask?: string | null;
+  /** Monotonic quote version the row was priced from. */
+  quote_version?: number | null;
+  quote_timestamp?: string | null;
+  quote_status?: "OK" | "STALE" | "NO_POSITION" | string | null;
+  realized_pnl?: string;
+  position_side?: "LONG";
 }
 
 export interface ShortPositionItem {
@@ -305,7 +370,8 @@ export interface ShortPositionItem {
   borrowed_quantity: number;
   reserved_cover_quantity: number;
   avg_short_price: string;
-  mtm_price: string;
+  mtm_price: string | null;
+  mark_price?: string | null;
   last_traded_price?: string | null;
   has_trades?: boolean;
   short_liability: string;
@@ -316,10 +382,34 @@ export interface ShortPositionItem {
   margin_ratio: string | null;
   margin_status: "HEALTHY" | "WARNING" | "MARGIN_CALL" | "LIQUIDATING";
   margin_call_deadline_at: string | null;
+  /** Executable cover price: the best ask. A short is bought back at the ask. */
+  executable_price?: string | null;
+  executable_pnl?: string | null;
+  estimated_close_fee?: string | null;
+  estimated_net_close_pnl?: string | null;
+  best_bid?: string | null;
+  best_ask?: string | null;
+  quote_version?: number | null;
+  quote_timestamp?: string | null;
+  quote_status?: "OK" | "STALE" | "NO_POSITION" | string | null;
+  realized_pnl?: string;
+  position_side?: "SHORT";
 }
 
 export interface PortfolioValuation {
   game_participant_id: string;
+  /**
+   * Monotonic account version, bumped by the server on every financial mutation.
+   * The client applies only a strictly newer value, so a late REST response can
+   * never resurrect a position that a newer socket snapshot already closed.
+   */
+  portfolio_version?: number;
+  /** Server wall-clock when the snapshot was computed. */
+  server_timestamp?: string | null;
+  /** Version of the price map every row in this snapshot was priced from. */
+  price_map_fingerprint?: string | null;
+  /** Game's transaction fee rate, so the UI can explain a close estimate. */
+  transaction_fee_bps?: string;
   available_cash: string;
   order_reserved_cash: string;
   short_proceeds_locked: string;
@@ -331,11 +421,27 @@ export interface PortfolioValuation {
   long_market_value: string;
   short_buyback_liability: string;
   short_liability?: string;
+  /** Every reserved-cash bucket, so the client never has to add them up itself. */
+  reserved_cash_total?: string;
+  unrealized_pnl_total?: string;
   net_worth: string;
   starting_net_worth: string;
+  initial_net_worth?: string;
   total_return_pct: string;
+  net_pnl?: string;
   long_holdings: LongHoldingItem[];
   short_positions: ShortPositionItem[];
+  /** Per-instrument quote versions, for freshness display. */
+  quotes?: Record<string, QuoteVersionInfo>;
+}
+
+export interface QuoteVersionInfo {
+  quote_version: number;
+  quote_timestamp: string | null;
+  best_bid: string | null;
+  best_ask: string | null;
+  mark_price: string | null;
+  status?: string;
 }
 
 export interface OrderRecord {

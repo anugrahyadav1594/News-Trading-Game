@@ -1,6 +1,12 @@
 import { create } from "zustand";
 import { bufferCandle, clockOffset, mergeCandles } from "@/lib/candles";
-import { exchangeApi, normalizeClock, normalizeStock } from "@/lib/api";
+import { exchangeApi, normalizeClock, normalizePortfolio, normalizeStock } from "@/lib/api";
+import {
+  isCurrentGeneration,
+  nextGeneration,
+  shouldApplyPortfolio,
+  type QuoteFreshness,
+} from "@/lib/accountSync";
 import type {
   CandleWindow,
   CandleBar,
@@ -28,6 +34,27 @@ export interface ToastNotice {
   detail?: string;
 }
 
+export interface AccountFreshness {
+  /** `portfolio_version` of the snapshot currently on screen. */
+  portfolioVersion: number;
+  /** When the server computed it. */
+  serverTimestamp: string | null;
+  /** When this browser applied it. */
+  appliedAt: number | null;
+  /** Which transport delivered it. */
+  source: "REST" | "SOCKET" | null;
+  /** Freshness of the newest market frame relative to the applied snapshot. */
+  quotes: QuoteFreshness;
+}
+
+const INITIAL_FRESHNESS: AccountFreshness = {
+  portfolioVersion: 0,
+  serverTimestamp: null,
+  appliedAt: null,
+  source: null,
+  quotes: { status: "NO_QUOTE", ageMs: null },
+};
+
 interface TicketDraft {
   intent: OrderIntent;
   limitPrice: string;
@@ -51,6 +78,12 @@ interface TerminalState {
   /** Server wall-clock offset so the countdown never drifts on the client. */
   serverOffsetMs: number;
   portfolio: PortfolioValuation | null;
+  /**
+   * How fresh the account snapshot is, in wall-clock terms. `snapshotAt` is when
+   * this browser applied the server's snapshot; `quoteFreshness` describes the
+   * newest market frame. Display-only: neither is ever sent back to the server.
+   */
+  accountFreshness: AccountFreshness;
   orders: OrderRecord[];
   trades: TradeRecord[];
 
@@ -84,6 +117,10 @@ interface TerminalState {
   joinActiveGame: () => Promise<void>;
   refreshAllData: () => Promise<void>;
   refreshPrivateData: () => Promise<void>;
+  /** Apply one complete account snapshot (REST or socket) behind a version check. */
+  applyPortfolioSnapshot: (snapshot: PortfolioValuation, source: "REST" | "SOCKET") => boolean;
+  /** Re-stamp quote freshness after a market frame (no state is mutated). */
+  markQuotesFresh: (atIso: string | null) => void;
   refreshSymbolData: (symbol?: string) => Promise<void>;
 
   connectStream: (gameId: string) => void;
@@ -144,6 +181,22 @@ let pendingStream: PendingStream = emptyPendingStream();
 let flushHandle: number | null = null;
 let privateRefreshHandle: ReturnType<typeof setTimeout> | null = null;
 let privateRefreshAt = 0;
+
+/**
+ * In-flight refresh identity.
+ *
+ * Every private read is tagged with a generation number and the game it was issued
+ * for. A response is applied only if both still match, so:
+ *
+ * * an older `refreshPrivateData` finishing after a newer one cannot install its
+ *   stale account;
+ * * a response issued before a game switch cannot land in the new game's store.
+ *
+ * The version check inside ``applyPortfolioSnapshot`` is the second line of
+ * defence: even with matching tokens, an older `portfolio_version` is refused.
+ */
+let refreshGeneration = 0;
+let refreshGameId: string | null = null;
 
 const QUOTE_FIELDS = [
   "market_price",
@@ -357,6 +410,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   candleMeta: { intervalSec: 10, updateSec: 2, marketElapsedSec: 0 },
   serverOffsetMs: 0,
   portfolio: null,
+  accountFreshness: INITIAL_FRESHNESS,
   orders: [],
   trades: [],
 
@@ -486,11 +540,21 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       defaultTab = "TERMINAL";
     }
 
+    // Switching games discards everything the previous game's account asserted.
+    // The generation bump makes every in-flight private read for the old game a
+    // no-op when it lands, and clearing the snapshot means the new game cannot
+    // inherit a version number (and therefore cannot refuse its own first frame).
+    refreshGeneration = nextGeneration(refreshGeneration);
+    refreshGameId = gameId;
     set({
       activeGameId: gameId,
       activeGame: gameDetail,
       clock: gameDetail.clock,
       activeTab: defaultTab,
+      portfolio: null,
+      orders: [],
+      trades: [],
+      accountFreshness: INITIAL_FRESHNESS,
     });
 
     const rawToken = typeof window !== "undefined" ? window.localStorage.getItem("mtt_access_token") : null;
@@ -516,8 +580,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     set({
       activeGame: updatedGame,
       clock: updatedGame.clock,
-      portfolio: res.portfolio,
     });
+    // A fresh seat is version 1 of its account; go through the same gate as every
+    // other snapshot so there is exactly one way portfolio state is written.
+    get().applyPortfolioSnapshot(res.portfolio, "REST");
     get().pushToast({
       tone: "success",
       title: `Simulated exchange account ready (${updatedGame.tournament_code || "MTT"})`,
@@ -552,16 +618,65 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     }
   },
 
+  applyPortfolioSnapshot: (snapshot, source) => {
+    const state = get();
+    if (!shouldApplyPortfolio(snapshot, state.portfolio)) {
+      // An older version than what is on screen. This is the late-response case
+      // that used to resurrect a closed position: refuse it and say nothing.
+      return false;
+    }
+    const version = Number(snapshot.portfolio_version ?? 0);
+    set({
+      portfolio: snapshot,
+      accountFreshness: {
+        portfolioVersion: version,
+        serverTimestamp: snapshot.server_timestamp ?? null,
+        appliedAt: Date.now(),
+        source,
+        // The snapshot itself is priced from a server-side quote map; the client's
+        // market-frame freshness is unaffected by applying it.
+        quotes: state.accountFreshness.quotes,
+      },
+    });
+    return true;
+  },
+
+  markQuotesFresh: (atIso) => {
+    const at = atIso ? Date.parse(atIso) : NaN;
+    const ageMs = Number.isFinite(at) ? Math.max(0, Date.now() - at) : null;
+    set((s) => ({
+      accountFreshness: {
+        ...s.accountFreshness,
+        quotes:
+          ageMs == null
+            ? { status: "NO_QUOTE", ageMs: null }
+            : { status: ageMs > 5000 ? "STALE" : "LIVE", ageMs },
+      },
+    }));
+  },
+
   refreshPrivateData: async () => {
     const { activeGameId, activeGame } = get();
     if (!activeGameId || !activeGame?.joined) return;
+    // Tag this read. `refreshGameId` is updated at the same time so a switch
+    // invalidates every read already in flight.
+    const generation = nextGeneration(refreshGeneration);
+    refreshGeneration = generation;
+    refreshGameId = activeGameId;
     try {
       const [pf, ordRes, trdRes] = await Promise.all([
         exchangeApi.getPortfolio(activeGameId),
         exchangeApi.listOrders(activeGameId),
         exchangeApi.listMyTrades(activeGameId),
       ]);
-      set({ portfolio: pf, orders: ordRes.orders, trades: trdRes.trades });
+      // Both checks matter: the generation rejects a superseded read, the game id
+      // rejects a read issued for the game the participant has since left.
+      if (!isCurrentGeneration(generation, refreshGeneration, activeGameId, refreshGameId)) return;
+      if (get().activeGameId !== activeGameId) return;
+      get().applyPortfolioSnapshot(pf, "REST");
+      // Orders and trades are not versioned; they are applied only by the newest
+      // in-flight read, which is what the generation check above guarantees.
+      set({ orders: ordRes.orders, trades: trdRes.trades });
     } catch {
       // ignore
     }
@@ -634,6 +749,19 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
               stocks: payload.stocks as Array<Record<string, unknown>>,
               meta: payload,
             };
+            // Freshness is a property of the frame, not of the account: record it
+            // as soon as the newest tick arrives so the UI can distinguish "the
+            // quote moved" from "the stream stopped".
+            const stamped = (payload.stocks as Array<Record<string, unknown>>).find(
+              (row) => row.quote_timestamp != null
+            );
+            get().markQuotesFresh(
+              stamped?.quote_timestamp != null
+                ? String(stamped.quote_timestamp)
+                : typeof payload.server_time === "string"
+                  ? String(payload.server_time)
+                  : null
+            );
             scheduleFlush(flushPendingStream);
           } else if (eventName === "CANDLE_UPDATE" || eventName === "CANDLE_COMPLETED") {
             const symbol = String(payload.symbol ?? "");
@@ -702,12 +830,26 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
                   : `Game entered ${newSt}`,
             });
             get().refreshAllData();
+          } else if (eventName === "PORTFOLIO_SNAPSHOT") {
+            // The complete, versioned account -- rows included. Applying it is a
+            // single atomic write behind a version check, so the browser no longer
+            // has to issue a REST read per fill (which in a 500-seat game is a
+            // request storm, and which used to let a late response overwrite a
+            // newer frame). This is the authoritative path for private state.
+            const snapshot = normalizePortfolio(payload as Record<string, unknown>);
+            const applied = get().applyPortfolioSnapshot(snapshot, "SOCKET");
+            if (applied) {
+              // The order book of this participant may have changed too, but the
+              // snapshot does not carry it; a coalesced read keeps the blotter in
+              // step without racing the snapshot (orders are not versioned).
+              schedulePrivateRefresh(() => get().refreshPrivateData());
+            }
           } else if (eventName === "TRADE_EXECUTED") {
-            // The trade book and the private portfolio move only on real fills.
-            // A single fill emits TRADE_EXECUTED + ORDER_UPDATED + PORTFOLIO_SYNC,
-            // so the refresh is coalesced into one request.
+            // The trade book moves only on real fills. The portfolio arrives as its
+            // own PORTFOLIO_SNAPSHOT frame, so this refreshes orders/trades only.
             schedulePrivateRefresh(() => get().refreshPrivateData());
           } else if (eventName === "ORDER_UPDATED" || eventName === "PORTFOLIO_SYNC") {
+            // Legacy aggregate frame: ask for the complete snapshot once.
             schedulePrivateRefresh(() => get().refreshPrivateData());
           } else if (eventName === "MARGIN_ALERT") {
             get().pushToast({

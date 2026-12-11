@@ -1,11 +1,18 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, X } from "lucide-react";
+import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, TriangleAlert, X } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
-import { formatINR, formatPrice, formatQty, formatSignedINR, toNum } from "@/lib/format";
+import {
+  formatINR,
+  formatPrice,
+  formatQty,
+  formatSignedINR,
+  toNum,
+} from "@/lib/format";
 import { useTerminalStore } from "@/store/terminalStore";
-import type { SquareOffPreview } from "@/types/exchange";
+import type { PositionRow } from "@/lib/accountSync";
+import type { SquareOffPreview, SquareOffResult } from "@/types/exchange";
 
 export interface SquareOffTarget {
   symbol: string;
@@ -26,7 +33,7 @@ interface Props {
   target: SquareOffTarget;
   gameId: string;
   onClose: () => void;
-  onSettled: (symbol: string) => Promise<void> | void;
+  onSettled: (row: PositionRow) => Promise<void> | void;
 }
 
 /**
@@ -43,6 +50,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
   const [preview, setPreview] = useState<SquareOffPreview | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [receipt, setReceipt] = useState<SquareOffResult | null>(null);
   const isLong = target.side === "LONG";
 
   // While this modal is up it owns the keyboard: global F1/F2 shortcuts stand down
@@ -111,22 +119,12 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
         positionId: target.positionId ?? undefined,
         expectedSide: target.side,
       });
-      const filled = result.filled_quantity;
-      const price = result.average_price ? formatPrice(result.average_price) : "—";
-      pushToast({
-        tone: result.fully_closed ? "success" : "warning",
-        title: result.fully_closed
-          ? "Position squared off successfully."
-          : `Square off incomplete — ${result.remaining_quantity} sh still open`,
-        detail: [
-          `${target.side} ${target.symbol}`,
-          `Executed ${formatQty(filled)} sh @ avg ${price}`,
-          `Realized P&L ${formatSignedINR(toNum(result.realized_pnl))}`,
-          ...result.warnings,
-        ].join(" · "),
-      });
-      await onSettled(target.symbol);
-      onClose();
+      // Show the actual receipt *in the dialog* before it closes: the participant
+      // must see the price that printed next to the price that was estimated, and
+      // the realised P&L next to the MTM they were looking at. A toast alone is
+      // too easy to miss, and it was how a disappointing fill went unexplained.
+      setReceipt(result);
+      await onSettled(rowForSettled);
     } catch (err) {
       pushToast({
         tone: "error",
@@ -138,6 +136,32 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
     }
   };
 
+  const rowForSettled: PositionRow = {
+    side: target.side,
+    symbol: target.symbol,
+    positionId: target.positionId ?? null,
+    quantity: target.quantity,
+    average: target.average,
+    markPrice: preview?.mark_price ?? null,
+    executablePrice: preview?.estimated_price ?? target.indicativePrice,
+    marketValue: null,
+    mtmPnl: preview?.unrealized_pnl ?? null,
+    executablePnl: preview?.executable_pnl ?? null,
+    estimatedNetClosePnl: preview?.estimated_net_close_pnl ?? null,
+    estimatedCloseFee: preview?.estimated_close_fee ?? null,
+    freshness: { status: "NO_QUOTE", ageMs: null },
+    marginStatus: "",
+    realizedPnl: "0",
+  };
+
+  const executable = preview ? toNum(preview.executable_pnl ?? "0", NaN) : null;
+  const executablePnl = executable != null && Number.isFinite(executable) ? executable : null;
+  const mtm = preview ? toNum(preview.unrealized_pnl, NaN) : null;
+  const mtmPnl = mtm != null && Number.isFinite(mtm) ? mtm : null;
+  const estFee = preview?.estimated_close_fee != null ? toNum(preview.estimated_close_fee) : null;
+  const estNet =
+    preview?.estimated_net_close_pnl != null ? toNum(preview.estimated_net_close_pnl) : null;
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
@@ -145,7 +169,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
       aria-modal="true"
       aria-labelledby="square-off-title"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !submitting) onClose();
+        if (e.target === e.currentTarget && !submitting && !receipt) onClose();
       }}
     >
       <div className="w-full max-w-md bg-terminal-panel border border-terminal-border rounded-lg shadow-2xl overflow-hidden">
@@ -158,16 +182,27 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
             )}
             <div>
               <h3 id="square-off-title" className="text-sm font-bold text-white">
-                Square Off Position?
+                {receipt ? "Square Off Executed" : "Square Off Position?"}
               </h3>
               <p className="text-[11px] text-terminal-muted mt-0.5">
-                {isLong
-                  ? "You are about to close your entire"
-                  : "You are about to buy back the borrowed shares and close your entire"}{" "}
-                <strong className={isLong ? "text-emerald-300" : "text-rose-300"}>
-                  {target.symbol} {target.side}
-                </strong>{" "}
-                position.
+                {receipt ? (
+                  <>
+                    <strong className={isLong ? "text-emerald-300" : "text-rose-300"}>
+                      {target.symbol} {target.side}
+                    </strong>{" "}
+                    {receipt.fully_closed ? "is closed." : "is partially closed."}
+                  </>
+                ) : (
+                  <>
+                    {isLong
+                      ? "You are about to close your entire"
+                      : "You are about to buy back the borrowed shares and close your entire"}{" "}
+                    <strong className={isLong ? "text-emerald-300" : "text-rose-300"}>
+                      {target.symbol} {target.side}
+                    </strong>{" "}
+                    position.
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -176,95 +211,192 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
             onClick={onClose}
             disabled={submitting}
             className="p-1 text-terminal-muted hover:text-white disabled:opacity-40"
-            aria-label="Cancel"
+            aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-4 space-y-2 font-mono text-xs">
-          <Row label="Side" value={isLong ? "LONG → SELL" : "SHORT → BUY TO COVER"} />
-          <Row label="Quantity" value={`${formatQty(target.quantity)} shares (entire position)`} />
-          <Row label="Execution" value="Market order — immediate" />
-          <Row
-            label="Estimated price"
-            value={estimated != null ? `₹${Number(estimated).toFixed(2)}` : "reading live quote…"}
-          />
-          <Row
-            label="Estimated value"
-            value={estimatedProceeds != null ? formatINR(estimatedProceeds) : "—"}
-          />
-          <Row label="Avg. entry" value={formatPrice(target.average)} />
-          {unrealized != null && (
+        {receipt ? (
+          <div className="p-4 space-y-2 font-mono text-xs">
+            <SectionLabel>Actual receipt</SectionLabel>
+            <Row label="Filled" value={`${formatQty(receipt.filled_quantity)} of ${formatQty(receipt.requested_quantity)} shares`} />
             <Row
-              label="Unrealized P&L"
-              value={formatSignedINR(unrealized)}
-              tone={unrealized >= 0 ? "text-emerald-300" : "text-rose-300"}
+              label={isLong ? "Sold at (bid)" : "Bought back at (ask)"}
+              value={receipt.average_price ? formatPrice(receipt.average_price) : "—"}
             />
-          )}
-          {preview && (
+            <Row label="Notional" value={formatINR(receipt.filled_notional)} />
+            {receipt.estimated_exit_fee != null && (
+              <Row label="Exit fee" value={formatINR(receipt.estimated_exit_fee)} />
+            )}
             <Row
-              label="Bid / Ask"
-              value={`${preview.best_bid ? formatPrice(preview.best_bid) : "—"} / ${
-                preview.best_ask ? formatPrice(preview.best_ask) : "—"
-              }`}
+              label="Realized P&L (net)"
+              value={formatSignedINR(toNum(receipt.realized_pnl))}
+              tone={toNum(receipt.realized_pnl) >= 0 ? "text-emerald-300" : "text-rose-300"}
             />
-          )}
 
-          <div className="flex items-start gap-2 mt-2 p-2 rounded bg-[#070A10] border border-terminal-border text-[10px] text-terminal-muted">
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-            <span>
-              The estimated price is indicative. The final execution price is set by the exchange
-              at execution time and may differ slightly from the quote shown here.
-              {isLong
-                ? " The entire quantity is sold at the executable bid."
-                : " The system buys the borrowed shares back at the executable ask and returns them to the borrowing pool."}
-            </span>
+            <div className="h-px bg-terminal-border my-1" />
+            <SectionLabel>Reconciliation</SectionLabel>
+            <Row
+              label="MTM P&L (was)"
+              value={mtmPnl != null ? formatSignedINR(mtmPnl) : "—"}
+              tone="text-slate-300"
+            />
+            <Row
+              label="Estimated at confirm"
+              value={estNet != null ? formatSignedINR(estNet) : "—"}
+              tone="text-slate-300"
+            />
+            <Row
+              label="Actually realised"
+              value={formatSignedINR(toNum(receipt.realized_pnl))}
+              tone={toNum(receipt.realized_pnl) >= 0 ? "text-emerald-300" : "text-rose-300"}
+            />
+            <p className="text-[10px] text-terminal-muted pt-1">
+              {receipt.price_promised_honoured === false
+                ? "The quote moved after you confirmed, so the fill printed at the new price. "
+                : "The quote in force at submission was honoured exactly. "}
+              MTM measures the position at the official mark; the realised figure is the actual
+              print after fees.
+            </p>
+
+            {!receipt.fully_closed && (
+              <div className="text-[10px] text-amber-300 flex items-start gap-1.5">
+                <TriangleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  Partial close: {formatQty(receipt.remaining_quantity)} shares are still open at the
+                  original cost basis.
+                </span>
+              </div>
+            )}
+            {receipt.warnings.length > 0 && (
+              <ul className="text-[10px] text-amber-300 list-disc pl-4 space-y-0.5">
+                {receipt.warnings.map((w) => (
+                  <li key={w}>{w}</li>
+                ))}
+              </ul>
+            )}
           </div>
-          {sideMismatch && (
-            <div className="text-[10px] text-rose-300" role="alert">
-              The exchange now reports this as a {previewSide} position, but this dialog
-              was opened from your {target.side} row. Close and reopen it so the correct
-              position is selected — nothing has been sent.
+        ) : (
+          <div className="p-4 space-y-2 font-mono text-xs">
+            <Row label="Side" value={isLong ? "LONG → SELL" : "SHORT → BUY TO COVER"} />
+            <Row label="Quantity" value={`${formatQty(target.quantity)} shares (entire position)`} />
+            <Row label="Execution" value="Market order — immediate" />
+            <Row label="Avg. entry" value={formatPrice(target.average)} />
+
+            <div className="h-px bg-terminal-border my-1" />
+            <SectionLabel>What it is worth vs what you would get</SectionLabel>
+            {mtmPnl != null && (
+              <Row
+                label={`MTM P&L @ ${preview?.mark_price ? formatPrice(preview.mark_price) : "mark"}`}
+                value={formatSignedINR(mtmPnl)}
+                tone={mtmPnl >= 0 ? "text-emerald-300" : "text-rose-300"}
+              />
+            )}
+            <Row
+              label={`${isLong ? "Executable bid" : "Executable ask"}`}
+              value={estimated != null ? formatPrice(estimated) : "reading live quote…"}
+            />
+            <Row
+              label="Estimated proceeds"
+              value={estimatedProceeds != null ? formatINR(estimatedProceeds) : "—"}
+            />
+            {estFee != null && <Row label="Estimated fee" value={formatINR(estFee)} />}
+            {executablePnl != null && (
+              <Row
+                label="Est. P&L before fees"
+                value={formatSignedINR(executablePnl)}
+                tone="text-slate-300"
+              />
+            )}
+            {estNet != null && (
+              <Row
+                label="Est. P&L if closed now"
+                value={formatSignedINR(estNet)}
+                tone={estNet >= 0 ? "text-emerald-300" : "text-rose-300"}
+              />
+            )}
+            {preview && (
+              <Row
+                label="Bid / Ask"
+                value={`${preview.best_bid ? formatPrice(preview.best_bid) : "—"} / ${
+                  preview.best_ask ? formatPrice(preview.best_ask) : "—"
+                }`}
+              />
+            )}
+
+            <div className="flex items-start gap-2 mt-2 p-2 rounded bg-[#070A10] border border-terminal-border text-[10px] text-terminal-muted">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                {isLong
+                  ? "The entire quantity is sold at the executable bid, not at the mark: the mark is what the position is worth, the bid is what a buyer pays. "
+                  : "The system buys the borrowed shares back at the executable ask, not at the mark. "}
+                The final price is whatever the exchange prints at execution time; the receipt will
+                show both.
+              </span>
             </div>
-          )}
-          {previewError && (
-            <div className="text-[10px] text-amber-300">
-              Live preview unavailable ({previewError}). You can still confirm the square off.
-            </div>
-          )}
-        </div>
+            {sideMismatch && (
+              <div className="text-[10px] text-rose-300" role="alert">
+                The exchange now reports this as a {previewSide} position, but this dialog was opened
+                from your {target.side} row. Close and reopen it so the correct position is selected —
+                nothing has been sent.
+              </div>
+            )}
+            {previewError && (
+              <div className="text-[10px] text-amber-300">
+                Live preview unavailable ({previewError}). You can still confirm the square off, but
+                you will not see an estimate until it fills.
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="px-4 py-3 border-t border-terminal-border bg-[#090D15] flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            className="flex-1 py-2 rounded border border-terminal-border bg-terminal-elevated text-slate-200 font-bold text-xs uppercase tracking-wider hover:border-slate-500 disabled:opacity-40"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={() => void confirm()}
-            disabled={submitting || sideMismatch || target.quantity <= 0}
-            className={`flex-1 py-2 rounded font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 disabled:opacity-50 ${
-              isLong
-                ? "bg-rose-500 hover:bg-rose-400 text-white"
-                : "bg-sky-400 hover:bg-sky-300 text-black"
-            }`}
-          >
-            {submitting ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" /> Executing…
-              </>
-            ) : (
-              "Confirm Square Off"
-            )}
-          </button>
+          {receipt ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex-1 py-2 rounded bg-terminal-elevated border border-terminal-border text-slate-200 font-bold text-xs uppercase tracking-wider hover:border-slate-500"
+            >
+              Done
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={submitting}
+                className="flex-1 py-2 rounded border border-terminal-border bg-terminal-elevated text-slate-200 font-bold text-xs uppercase tracking-wider hover:border-slate-500 disabled:opacity-40"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirm()}
+                disabled={submitting || sideMismatch || target.quantity <= 0}
+                className={`flex-1 py-2 rounded font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 disabled:opacity-50 ${
+                  isLong ? "bg-rose-500 hover:bg-rose-400 text-white" : "bg-sky-400 hover:bg-sky-300 text-black"
+                }`}
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Executing…
+                  </>
+                ) : (
+                  "Confirm Square Off"
+                )}
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>
+  );
+}
+
+function SectionLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="text-[9px] uppercase tracking-wider text-terminal-muted pt-0.5">{children}</div>
   );
 }
 

@@ -132,6 +132,7 @@ export function normalizeGame(g: Record<string, unknown>, tournamentCode?: strin
     simulation_volatility_scale: String(g.simulation_volatility_scale ?? "1.0000"),
     simulation_sentiment_scale: String(g.simulation_sentiment_scale ?? "1.0000"),
     participant_count: Number(g.participant_count ?? 0),
+    transaction_fee_bps: g.transaction_fee_bps != null ? String(g.transaction_fee_bps) : undefined,
     joined: Boolean(g.joined ?? false),
     tournament_code: tournamentCode ?? null,
     clock: normalizeClock((g.clock as Record<string, unknown>) || { status: g.status }, tSec, sSec),
@@ -186,6 +187,10 @@ export function normalizeStock(
     official_mtm_price: String(st.official_mtm_price ?? "1000.0000"),
     best_bid: st.best_bid != null ? String(st.best_bid) : null,
     best_ask: st.best_ask != null ? String(st.best_ask) : null,
+    // Freshness of the published quote. The stream carries it on every row, so the
+    // UI can say "stale" instead of extrapolating a price that stopped arriving.
+    quote_version: st.quote_version != null ? Number(st.quote_version) : null,
+    quote_timestamp: st.quote_timestamp != null ? String(st.quote_timestamp) : null,
     change_pct_from_open: String(st.change_pct ?? "0.00"),
     borrow_pool: {
       total_pool_shares: Number(pool.total_pool_shares ?? 15000),
@@ -259,6 +264,129 @@ function normalizeCandles(raw: unknown): CandleBar[] {
     });
   }
   return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Normalise an account snapshot, whichever transport delivered it.
+ *
+ * ``GET /portfolio`` and the ``PORTFOLIO_SNAPSHOT`` socket frame are built by one
+ * server function, so they are the same object. Parsing them with one function
+ * means the client cannot end up with two subtly different accounts.
+ *
+ * Two rules govern the fields here:
+ *
+ * * authoritative values (cash, quantities, cost basis, collateral, realised P&L)
+ *   are read as-is -- this function never computes them;
+ * * display values (mark, executable close price, MTM and executable P&L) are
+ *   carried through when the server sent them. The old parser *replaced* a missing
+ *   ``mark_price`` with ``"1000"``, which invented a price. A missing value is now
+ *   ``null`` and the UI shows "—".
+ */
+export function normalizePortfolio(raw: Record<string, unknown>): PortfolioValuation {
+  const longs = Array.isArray(raw.long_holdings) ? (raw.long_holdings as Record<string, unknown>[]) : [];
+  const shorts = Array.isArray(raw.short_positions) ? (raw.short_positions as Record<string, unknown>[]) : [];
+  const strOrNull = (v: unknown): string | null => (v == null ? null : String(v));
+
+  return {
+    game_participant_id: String(raw.game_participant_id ?? ""),
+    portfolio_version: raw.portfolio_version != null ? Number(raw.portfolio_version) : undefined,
+    server_timestamp: strOrNull(raw.server_timestamp),
+    price_map_fingerprint: strOrNull(raw.price_map_fingerprint),
+    transaction_fee_bps: raw.transaction_fee_bps != null ? String(raw.transaction_fee_bps) : undefined,
+    available_cash: String(raw.available_cash ?? "0"),
+    order_reserved_cash: String(raw.order_reserved_cash ?? "0"),
+    short_proceeds_locked: String(raw.short_proceeds_locked ?? "0"),
+    short_margin_locked: String(raw.short_margin_locked ?? "0"),
+    reserved_cash_total:
+      raw.reserved_cash_total != null
+        ? String(raw.reserved_cash_total)
+        : String(
+            Number(raw.order_reserved_cash ?? 0) +
+              Number(raw.short_proceeds_locked ?? 0) +
+              Number(raw.short_margin_locked ?? 0)
+          ),
+    unfunded_settlement_debt: String(raw.unfunded_settlement_debt ?? "0"),
+    realized_pnl: String(raw.realized_pnl ?? "0"),
+    unrealized_long_pnl: String(raw.unrealized_long_pnl ?? "0"),
+    unrealized_short_pnl: String(raw.unrealized_short_pnl ?? "0"),
+    unrealized_pnl_total:
+      raw.unrealized_pnl_total != null
+        ? String(raw.unrealized_pnl_total)
+        : String(Number(raw.unrealized_long_pnl ?? 0) + Number(raw.unrealized_short_pnl ?? 0)),
+    long_market_value: String(raw.long_market_value ?? "0"),
+    short_buyback_liability: String(raw.short_liability ?? "0"),
+    short_liability: strOrNull(raw.short_liability) ?? undefined,
+    net_worth: String(raw.net_worth ?? "500000"),
+    starting_net_worth: String(raw.initial_net_worth ?? "500000"),
+    initial_net_worth: strOrNull(raw.initial_net_worth) ?? undefined,
+    total_return_pct: String(raw.return_pct ?? "0"),
+    net_pnl: strOrNull(raw.net_pnl) ?? undefined,
+    quotes: (raw.quotes as PortfolioValuation["quotes"]) ?? undefined,
+    long_holdings: longs.map((h) => ({
+      stock_id: String(h.stock_id ?? h.symbol ?? ""),
+      symbol: String(h.symbol ?? ""),
+      position_id: strOrNull(h.position_id),
+      company_name: h.company_name == null ? undefined : String(h.company_name),
+      position_side: "LONG" as const,
+      available_quantity: Number(h.available_quantity ?? h.available_shares ?? 0),
+      reserved_sell_quantity: Number(h.reserved_sell_quantity ?? h.reserved_shares ?? 0),
+      total_quantity: Number(h.total_quantity ?? h.total_shares ?? 0),
+      avg_entry_price: String(h.avg_entry_price ?? "0"),
+      mtm_price: strOrNull(h.mark_price ?? h.mtm_price),
+      mark_price: strOrNull(h.mark_price ?? h.mtm_price),
+      last_traded_price: strOrNull(h.last_traded_price),
+      has_trades: Boolean(h.has_trades),
+      market_value: String(h.market_value ?? "0"),
+      unrealized_pnl: String(h.unrealized_pnl ?? "0"),
+      // The executable close figures. Absent, not invented: null means "the server
+      // did not quote this book", which the table renders as "—".
+      executable_price: strOrNull(h.estimated_close_price ?? h.executable_price),
+      executable_pnl: strOrNull(h.executable_pnl),
+      estimated_close_fee: strOrNull(h.estimated_close_fee),
+      estimated_net_close_pnl: strOrNull(h.estimated_net_close_pnl),
+      best_bid: strOrNull(h.best_bid),
+      best_ask: strOrNull(h.best_ask),
+      quote_version: h.quote_version != null ? Number(h.quote_version) : null,
+      quote_timestamp: strOrNull(h.quote_timestamp),
+      quote_status: strOrNull(h.quote_status),
+      realized_pnl: String(h.realized_pnl ?? "0"),
+    })),
+    short_positions: shorts.map((sp) => ({
+      stock_id: String(sp.stock_id ?? sp.symbol ?? ""),
+      symbol: String(sp.symbol ?? ""),
+      position_id: strOrNull(sp.position_id),
+      company_name: sp.company_name == null ? undefined : String(sp.company_name),
+      position_side: "SHORT" as const,
+      borrowed_quantity: Number(sp.borrowed_quantity ?? sp.borrowed_shares ?? 0),
+      reserved_cover_quantity: Number(sp.reserved_cover_quantity ?? sp.pending_cover_shares ?? 0),
+      avg_short_price: String(sp.avg_short_price ?? sp.opening_price ?? "0"),
+      mtm_price: strOrNull(sp.mark_price ?? sp.mtm_price ?? sp.current_market_price),
+      mark_price: strOrNull(sp.mark_price ?? sp.mtm_price ?? sp.current_market_price),
+      last_traded_price: strOrNull(sp.last_traded_price),
+      has_trades: Boolean(sp.has_trades),
+      short_liability: String(sp.short_liability ?? sp.current_liability ?? "0"),
+      sale_proceeds_locked: String(sp.sale_proceeds_locked ?? sp.sale_proceeds ?? "0"),
+      margin_collateral_locked: String(sp.margin_collateral_locked ?? sp.margin_collateral ?? "0"),
+      required_maintenance_margin: String(
+        sp.required_maintenance_margin ?? sp.required_maintenance_collateral ?? "0"
+      ),
+      unrealized_pnl: String(sp.unrealized_pnl ?? "0"),
+      margin_ratio: sp.margin_ratio != null ? String(sp.margin_ratio) : null,
+      margin_status:
+        (sp.margin_status as "HEALTHY" | "WARNING" | "MARGIN_CALL" | "LIQUIDATING") || "HEALTHY",
+      margin_call_deadline_at: strOrNull(sp.margin_call_deadline_at),
+      executable_price: strOrNull(sp.estimated_close_price ?? sp.executable_price),
+      executable_pnl: strOrNull(sp.executable_pnl),
+      estimated_close_fee: strOrNull(sp.estimated_close_fee),
+      estimated_net_close_pnl: strOrNull(sp.estimated_net_close_pnl),
+      best_bid: strOrNull(sp.best_bid),
+      best_ask: strOrNull(sp.best_ask),
+      quote_version: sp.quote_version != null ? Number(sp.quote_version) : null,
+      quote_timestamp: strOrNull(sp.quote_timestamp),
+      quote_status: strOrNull(sp.quote_status),
+      realized_pnl: String(sp.realized_pnl ?? "0"),
+    })),
+  };
 }
 
 export const exchangeApi = {
@@ -446,59 +574,7 @@ export const exchangeApi = {
 
   getPortfolio: async (gameId: string): Promise<PortfolioValuation> => {
     const raw = await request<Record<string, unknown>>(`/api/v1/games/${gameId}/portfolio`);
-    const longs = Array.isArray(raw.long_holdings) ? raw.long_holdings : [];
-    const shorts = Array.isArray(raw.short_positions) ? raw.short_positions : [];
-
-    return {
-      game_participant_id: String(raw.game_participant_id ?? ""),
-      available_cash: String(raw.available_cash ?? "0"),
-      order_reserved_cash: String(raw.order_reserved_cash ?? "0"),
-      short_proceeds_locked: String(raw.short_proceeds_locked ?? "0"),
-      short_margin_locked: String(raw.short_margin_locked ?? "0"),
-      unfunded_settlement_debt: String(raw.unfunded_settlement_debt ?? "0"),
-      realized_pnl: String(raw.realized_pnl ?? "0"),
-      unrealized_long_pnl: String(raw.unrealized_long_pnl ?? "0"),
-      unrealized_short_pnl: String(raw.unrealized_short_pnl ?? "0"),
-      long_market_value: String(raw.long_market_value ?? "0"),
-      short_buyback_liability: String(raw.short_liability ?? "0"),
-      net_worth: String(raw.net_worth ?? "500000"),
-      starting_net_worth: String(raw.initial_net_worth ?? "500000"),
-      total_return_pct: String(raw.return_pct ?? "0"),
-      long_holdings: longs.map((h: Record<string, unknown>) => ({
-        stock_id: String(h.symbol ?? ""),
-        symbol: String(h.symbol ?? ""),
-        position_id: h.position_id == null ? null : String(h.position_id),
-        available_quantity: Number(h.available_shares ?? 0),
-        reserved_sell_quantity: Number(h.reserved_shares ?? 0),
-        total_quantity: Number(h.total_shares ?? 0),
-        avg_entry_price: String(h.avg_entry_price ?? "1000"),
-        mtm_price: String(h.mark_price ?? "1000"),
-        last_traded_price: h.last_traded_price == null ? null : String(h.last_traded_price),
-        has_trades: Boolean(h.has_trades),
-        market_value: String(h.market_value ?? "0"),
-        unrealized_pnl: String(h.unrealized_pnl ?? "0"),
-      })),
-      short_positions: shorts.map((sp: Record<string, unknown>) => ({
-        stock_id: String(sp.symbol ?? ""),
-        symbol: String(sp.symbol ?? ""),
-        position_id: sp.position_id == null ? null : String(sp.position_id),
-        borrowed_quantity: Number(sp.borrowed_shares ?? 0),
-        reserved_cover_quantity: Number(sp.pending_cover_shares ?? 0),
-        avg_short_price: String(sp.opening_price ?? "0"),
-        mtm_price: String(sp.current_market_price ?? "1000"),
-        last_traded_price: sp.last_traded_price == null ? null : String(sp.last_traded_price),
-        has_trades: Boolean(sp.has_trades),
-        short_liability: String(sp.current_liability ?? "0"),
-        sale_proceeds_locked: String(sp.sale_proceeds ?? "0"),
-        margin_collateral_locked: String(sp.margin_collateral ?? "0"),
-        required_maintenance_margin: String(sp.required_maintenance_collateral ?? "0"),
-        unrealized_pnl: String(sp.unrealized_pnl ?? "0"),
-        margin_ratio: sp.margin_ratio != null ? String(sp.margin_ratio) : null,
-        margin_status:
-          (sp.margin_status as "HEALTHY" | "WARNING" | "MARGIN_CALL" | "LIQUIDATING") || "HEALTHY",
-        margin_call_deadline_at: null,
-      })),
-    };
+    return normalizePortfolio(raw);
   },
 
   // Orders & Executions

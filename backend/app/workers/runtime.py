@@ -424,6 +424,9 @@ class BackgroundEngineLoops:
         market_snapshot: list[dict] = []
         margin_events: list[dict] = []
         triggered: list[dict] = []
+        #: The marks this tick published, keyed by stock id. Passed to the account
+        #: sync so building a snapshot does not re-read prices the tick already has.
+        published_prices: dict = {}
 
         async with factory() as session:
             async with session.begin():
@@ -526,6 +529,12 @@ class BackgroundEngineLoops:
                         ).scalars().all()
                     }
                     t = mark("lock_refs", t)
+                    # The tick is the publisher; hand its marks to the account sync
+                    # instead of making every snapshot re-read them.
+                    published_prices = {
+                        stock_id: to_dec(ref.official_mtm_price)
+                        for stock_id, ref in refs.items()
+                    }
 
                     market_sec = market_elapsed_seconds(game, now)
                     # One pass over the recent trade tape for every instrument,
@@ -560,6 +569,17 @@ class BackgroundEngineLoops:
                             if fills:
                                 scenario_fills.extend((st.symbol, fill) for fill in fills)
                                 changed_market_symbols.append(st.symbol)
+                                # Record the account change in the SAME transaction
+                                # as the fill, so a snapshot can only ever be
+                                # published for money that actually moved. The
+                                # publish happens after the commit.
+                                for fill in fills:
+                                    await record_account_change(
+                                        session,
+                                        game_id=gid,
+                                        participant_id=fill.game_participant_id,
+                                        reason="WORKER_FILL",
+                                    )
 
                         # Authoritative 10 s candle playback. The workbook row (or the
                         # seeded scenario bar) is the source OHLC; the provisional
@@ -659,7 +679,9 @@ class BackgroundEngineLoops:
 
         await self._broadcast(gid, game, clock, now, market_sec_now, market_snapshot,
                               candle_updates, completed_candles, scenario_fills,
-                              triggered, margin_events, phases, mark)
+                              triggered, margin_events, phases, mark,
+                              sync_participants=bool(scenario_fills),
+                              published_prices=published_prices)
 
     async def _audit_tick(self, session, *, game, stock, ref, state, market_sec, now) -> None:
         """Classify and persist this tick's replay diagnostics."""
@@ -748,7 +770,9 @@ class BackgroundEngineLoops:
     # -- one conflated broadcast per tick --------------------------------
     async def _broadcast(self, gid, game, clock, now, market_sec_now, market_snapshot,
                          candle_updates, completed_candles, scenario_fills,
-                         triggered, margin_events, phases, mark) -> None:
+                         triggered, margin_events, phases, mark,
+                         sync_participants: bool = False,
+                         published_prices: dict | None = None) -> None:
         t = time.monotonic()
         frames = 0
         elapsed_ms = clock.trading_elapsed_ms + clock.settlement_elapsed_ms
@@ -774,12 +798,29 @@ class BackgroundEngineLoops:
                 game_elapsed_ms=clock.trading_elapsed_ms,
                 payload={"order_id": str(fill.order_id), "status": "FILLED"},
             )
-            await ws_hub.send_private_to_participant(
-                game_id=gid, game_participant_id=fill.game_participant_id,
-                event="PORTFOLIO_SYNC", phase=game.status,
-                game_elapsed_ms=clock.trading_elapsed_ms,
-                payload={"execution_id": str(fill.id)},
-            )
+            # ``PORTFOLIO_SYNC`` used to carry nothing but an execution id, so the
+            # browser had to call ``/portfolio`` again for every fill -- a REST
+            # storm in a large game, and a race in which an older response could
+            # overwrite a newer snapshot. The complete, versioned snapshot is
+            # published below from the outbox instead.
+
+
+        # Publish the complete, versioned account snapshot for every participant
+        # whose ledger changed this tick -- one snapshot per changed account, never
+        # a scan of the participant table. This runs after the tick's transaction
+        # committed, so a client that reacts to the frame always reads committed
+        # state.
+        if sync_participants:
+            async with factory() as sync_session:
+                async with sync_session.begin():
+                    await publish_pending_account_syncs(
+                        sync_session,
+                        game_id=gid,
+                        hub=ws_hub,
+                        phase=game.status,
+                        game_elapsed_ms=clock.trading_elapsed_ms,
+                        price_map_override=published_prices or None,
+                    )
 
         # One clock frame. ``CLOCK_SYNC`` used to duplicate this byte-for-byte and
         # ``PHASE_CHANGED`` duplicated ``GAME_PHASE_CHANGED``; both aliases are gone

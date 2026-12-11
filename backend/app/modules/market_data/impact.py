@@ -191,7 +191,15 @@ def compute_live_price(
     if live < 0:
         live = Decimal("0")
     if tick_size is not None and tick_size > 0:
-        live = round_to_tick(live, to_dec(tick_size))
+        # 4-decimal fixed point; NOT snapped to the instrument tick.
+        #
+        # The live price is a *reference* quantity -- the tape close plus bounded flow
+        # impact -- audited against that close (``impact_tolerance``). Snapping it to a
+        # coarse tick moved it off the chart's own close (980.42 -> 980.40) while the
+        # chart still drew 980.42, so the same instant had two prices. Tick alignment
+        # belongs to *quote framing*, which ``pricing/quote.derive_quote`` applies to
+        # the bid/ask it publishes, on top of this reference.
+        live = to_dec(live)
 
     return ImpactQuote(
         reference_price=ref,
