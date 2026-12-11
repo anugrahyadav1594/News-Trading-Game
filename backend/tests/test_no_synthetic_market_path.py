@@ -429,3 +429,29 @@ def test_ingestion_still_refuses_a_workbook_with_no_price_columns(tmp_path):
     with pytest.raises(MarketDataFileError) as exc:
         read_ohlc_file(path)
     assert "required columns missing" in str(exc.value)
+
+
+def test_the_scenario_authoring_api_is_removed():
+    """Scenario execution is retired, so its authoring endpoints must be gone.
+
+    A session is quoted from the CSV datasets an administrator maps to it. There is
+    no synthetic trajectory to list, preview, vary, approve or attach, and leaving
+    those routes live would let an administrator configure a market that no longer
+    has an execution path behind it.
+    """
+    from app.api.v1 import admin as admin_module
+
+    routes = {
+        (route.path, method)
+        for route in admin_module.router.routes
+        for method in getattr(route, "methods", set())
+    }
+    for path in (
+        "/scenarios",
+        "/scenarios/{scenario_id}/preview",
+        "/scenarios/{scenario_id}/variations",
+        "/scenarios/{scenario_id}/approve",
+        "/games/{game_id}/scenario",
+    ):
+        matching = {m for (p, m) in routes if p == path}
+        assert not matching, f"{path} still accepts {sorted(matching)}"

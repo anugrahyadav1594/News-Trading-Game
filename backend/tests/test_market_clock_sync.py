@@ -255,13 +255,13 @@ async def test_reconnection_state_snapshot_has_history_completed_and_provisional
         "/api/v1/auth/login", json={"identifier": admin_email, "password": "Password123!"}
     )
     admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
-    scenarios = await api_client.get("/api/v1/admin/scenarios", headers=admin_headers)
-    scenario = next(s for s in scenarios.json() if s["scenario_key"] == "MIXED")
+    # No scenario: a session is quoted from the CSV datasets mapped to it below,
+    # which is the only market path that still exists.
     created = await api_client.post(
         "/api/v1/admin/games",
         headers=admin_headers,
         json={"name": "Resync Game", "code": "RESYNC-1", "trading_duration_sec": 600,
-              "settlement_duration_sec": 60, "scenario_id": scenario["id"], "scenario_seed": 77},
+              "settlement_duration_sec": 60},
     )
     game_id = created.json().get("id") or created.json()["game_id"]
 

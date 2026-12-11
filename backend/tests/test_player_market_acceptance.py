@@ -40,23 +40,17 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
     admin_token = admin_login.json()["access_token"]
     assert admin_login.json()["user"]["role"] == "ADMIN"
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
-    listed_scenarios = await api_client.get("/api/v1/admin/scenarios", headers=admin_headers)
-    assert listed_scenarios.status_code == 200, listed_scenarios.text
-    scenario = next(item for item in listed_scenarios.json()
-                    if item["scenario_key"] == "MIXED" and item["status"] == "APPROVED")
-    preview = await api_client.get(
-        f"/api/v1/admin/scenarios/{scenario['id']}/preview?seed=99127", headers=admin_headers
-    )
-    assert preview.status_code == 200, preview.text
-    assert preview.json()["seed"] == 99127
-    assert set(preview.json()["trajectories"]) == {
-        "RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"
-    }
-    selected = await api_client.put(f"/api/v1/admin/games/{game_id}/scenario", headers=admin_headers,
-        json={"scenario_id": scenario["id"], "seed": 99127,
-              "reason": "Acceptance test scenario replay configuration"})
-    assert selected.status_code == 200, selected.text
-    assert selected.json()["scenario_seed"] == 99127
+    # Scenario configuration is retired with scenario execution: a session is
+    # quoted only from the CSV datasets mapped to it. The endpoints that used to
+    # author and attach a synthetic trajectory must be gone, not merely unused.
+    for retired in (
+        "/api/v1/admin/scenarios",
+        f"/api/v1/admin/games/{game_id}/scenario",
+    ):
+        gone = await api_client.get(retired, headers=admin_headers)
+        assert gone.status_code in (404, 405), (
+            f"{retired} must be retired, got {gone.status_code}"
+        )
 
     player_tokens = []
     for idx in range(2):

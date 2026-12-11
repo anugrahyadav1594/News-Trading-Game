@@ -24,7 +24,6 @@ from app.models.audit import AuditLog
 from app.models.enums import OrderStatus, UserRole
 from app.models.game import Game, GameParticipant
 from app.models.market import GameStockMarketData, MarketDataRecord, MarketDataSet, MarketReferencePrice
-from app.models.scenario import MarketScenario
 from app.models.order import Order, Trade
 from app.models.shorting import ShortPosition
 from app.models.stock import Stock
@@ -69,7 +68,6 @@ from app.modules.tournament.schemas import (
     CreateGameRequest,
     UpdateGameConfigRequest,
 )
-from app.modules.scenarios.engine import generate_price_trajectory
 from app.modules.tournament.service import (
     compute_clock_state,
     create_game,
@@ -84,13 +82,6 @@ class LifecycleActionRequest(BaseModel):
     reason: str = Field(default="Administrator control room action", max_length=300)
 
 
-class ScenarioVariationRequest(BaseModel):
-    name: str | None = Field(default=None, max_length=160)
-    seed: int = Field(ge=0, le=9223372036854775807)
-    market_sentiment: float | None = Field(default=None, ge=-2.0, le=2.0)
-    volatility_scale: float | None = Field(default=None, ge=0.1, le=5.0)
-
-
 class MarketDataMappingRequest(BaseModel):
     symbol: str = Field(min_length=1, max_length=20)
     dataset_id: uuid.UUID
@@ -102,12 +93,6 @@ class MarketDataMappingRequest(BaseModel):
 class MarketDataResetRequest(BaseModel):
     symbol: str | None = Field(default=None, max_length=20)
     reason: str = Field(min_length=3, max_length=300)
-
-
-class ScenarioSelectionRequest(BaseModel):
-    scenario_id: uuid.UUID
-    seed: int | None = Field(default=None, ge=0, le=9223372036854775807)
-    reason: str = Field(default="Administrator selected a market scenario", min_length=3, max_length=300)
 
 
 class ToggleStockTradingRequest(BaseModel):
@@ -374,139 +359,6 @@ async def api_admin_game_continuity(
         "blocking": blocking,
         "instruments": instruments,
     }
-
-
-@router.get("/scenarios")
-async def api_admin_list_scenarios(
-    admin: User = Depends(require_admin),
-    session: AsyncSession = Depends(get_db_session),
-) -> list[dict[str, Any]]:
-    scenarios = (await session.execute(
-        select(MarketScenario).order_by(MarketScenario.scenario_key, desc(MarketScenario.version))
-    )).scalars().all()
-    return [{
-        "id": str(s.id), "scenario_key": s.scenario_key, "version": s.version,
-        "name": s.name, "description": s.description, "status": s.status,
-        "duration_sec": s.duration_sec, "history_minutes": s.history_minutes,
-        "default_seed": s.default_seed, "definition": s.definition,
-    } for s in scenarios]
-
-
-@router.get("/scenarios/{scenario_id}/preview")
-async def api_admin_preview_scenario(
-    scenario_id: uuid.UUID,
-    seed: int | None = Query(default=None, ge=0, le=9223372036854775807),
-    admin: User = Depends(require_admin),
-    session: AsyncSession = Depends(get_db_session),
-) -> dict[str, Any]:
-    scenario = (await session.execute(select(MarketScenario).where(MarketScenario.id == scenario_id))).scalar_one_or_none()
-    if scenario is None:
-        raise ResourceNotFoundError("Scenario not found.")
-    opening = Decimal("1000.0000")
-    trajectories = {}
-    for symbol in ("RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"):
-        points = generate_price_trajectory(
-            symbol=symbol, opening_price=opening, tick_size=Decimal("0.0500"),
-            duration_sec=scenario.duration_sec, seed=int(seed if seed is not None else scenario.default_seed),
-            definition=scenario.definition,
-        )
-        trajectories[symbol] = [{"elapsed_sec": p["elapsed_sec"], "price": str(p["price"]), "regime": p["regime"]} for p in points[::max(1, len(points)//100)]]
-    return {
-        "scenario_id": str(scenario.id), "version": scenario.version,
-        "name": scenario.name, "seed": int(seed if seed is not None else scenario.default_seed),
-        "market_conditions": scenario.definition,
-        "trajectories": trajectories,
-        "news_schedule": scenario.definition.get("events", []),
-    }
-
-
-@router.post("/scenarios/{scenario_id}/variations")
-async def api_admin_create_scenario_variation(
-    scenario_id: uuid.UUID,
-    req: ScenarioVariationRequest,
-    admin: User = Depends(require_admin),
-    session: AsyncSession = Depends(get_db_session),
-) -> dict[str, Any]:
-    async with atomic_tx(session):
-        source = (await session.execute(select(MarketScenario).where(MarketScenario.id == scenario_id))).scalar_one_or_none()
-        if source is None:
-            raise ResourceNotFoundError("Source scenario not found.")
-        definition = dict(source.definition or {})
-        if req.market_sentiment is not None:
-            definition["market_sentiment"] = req.market_sentiment
-            macro = dict(definition.get("macroeconomic_conditions", {}))
-            macro["market_sentiment"] = req.market_sentiment
-            definition["macroeconomic_conditions"] = macro
-        if req.volatility_scale is not None:
-            for stock_cfg in definition.get("stocks", {}).values():
-                stock_cfg["volatility_pct_per_hour"] = float(stock_cfg.get("volatility_pct_per_hour", 1.0)) * req.volatility_scale
-        new_version = int((await session.execute(select(func.max(MarketScenario.version)).where(
-            MarketScenario.scenario_key == source.scenario_key
-        ))).scalar_one() or source.version) + 1
-        variation = MarketScenario(
-            scenario_key=source.scenario_key, version=new_version,
-            name=req.name or f"{source.name} Variation {new_version}",
-            description=source.description, status="DRAFT", duration_sec=source.duration_sec,
-            history_minutes=source.history_minutes, default_seed=req.seed,
-            definition=definition, created_by_admin_id=admin.id,
-        )
-        session.add(variation)
-        await session.flush()
-        return {"id": str(variation.id), "scenario_key": variation.scenario_key,
-                "version": variation.version, "name": variation.name, "status": variation.status,
-                "seed": variation.default_seed}
-
-
-@router.post("/scenarios/{scenario_id}/approve")
-async def api_admin_approve_scenario(
-    scenario_id: uuid.UUID,
-    admin: User = Depends(require_admin),
-    session: AsyncSession = Depends(get_db_session),
-) -> dict[str, Any]:
-    async with atomic_tx(session):
-        scenario = (await session.execute(select(MarketScenario).where(
-            MarketScenario.id == scenario_id
-        ).with_for_update())).scalar_one_or_none()
-        if scenario is None:
-            raise ResourceNotFoundError("Scenario not found.")
-        if set((scenario.definition or {}).get("stocks", {})) != {"RELIANCE", "ICICIBANK", "TATAMOTORS", "SUNPHARMA", "INFY"}:
-            raise InvalidGamePhaseError("Scenario must define trajectories for all five configured equities.")
-        scenario.status = "APPROVED"
-        scenario.approved_by_admin_id = admin.id
-        scenario.approved_at = datetime.now(timezone.utc)
-        return {"id": str(scenario.id), "status": scenario.status, "approved_at": scenario.approved_at.isoformat()}
-
-
-@router.put("/games/{game_id}/scenario")
-async def api_admin_select_scenario(
-    game_id: uuid.UUID,
-    req: ScenarioSelectionRequest,
-    admin: User = Depends(require_admin),
-    session: AsyncSession = Depends(get_db_session),
-) -> dict[str, Any]:
-    async with atomic_tx(session):
-        game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
-        scenario = (await session.execute(select(MarketScenario).where(
-            MarketScenario.id == req.scenario_id, MarketScenario.status == "APPROVED"
-        ))).scalar_one_or_none()
-        if game is None:
-            raise ResourceNotFoundError("Game not found.")
-        if scenario is None:
-            raise InvalidGamePhaseError("Only an approved scenario can be selected.")
-        if game.status not in ("DRAFT", "LOBBY") or game.trajectory_generated_at is not None:
-            raise InvalidGamePhaseError("Scenario selection is locked after market initialization.")
-        before = {"scenario_id": str(game.scenario_id) if game.scenario_id else None,
-                  "scenario_version": game.scenario_version, "seed": game.scenario_seed}
-        game.scenario_id = scenario.id
-        game.scenario_version = scenario.version
-        game.scenario_seed = int(req.seed if req.seed is not None else scenario.default_seed)
-        await record_audit_event(session, actor_user_id=admin.id, actor_role=admin.role,
-            action_type="MARKET_SCENARIO_SELECTED", target_type="GAME", target_id=str(game.id),
-            game_id=game.id, before_state=before,
-            after_state={"scenario_id": str(scenario.id), "scenario_version": scenario.version,
-                         "seed": game.scenario_seed}, reason=req.reason)
-        return {"game_id": str(game.id), "scenario_id": str(scenario.id),
-                "scenario_version": scenario.version, "scenario_seed": game.scenario_seed}
 
 
 @router.post("/games")
