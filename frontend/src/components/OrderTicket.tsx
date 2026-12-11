@@ -31,7 +31,21 @@ const ACTIONS: ActionSpec[] = [
   { id: "SELL", label: "SELL", activeClass: "bg-terminal-orange text-black font-black border-amber-300" },
 ];
 
-export function OrderTicket() {
+export interface OrderTicketProps {
+  /**
+   * Side to preselect when the ticket opens.
+   *
+   * On the desktop the ticket is always mounted and SELL/BUY is chosen inside it. On a
+   * phone it opens in a bottom sheet from a BUY or a SELL button, so the button that was
+   * tapped must seed the side. It is an initial value only — the participant can still
+   * switch sides in the ticket, and the submit path is identical.
+   */
+  initialAction?: OrderAction;
+  /** Renders without the outer panel chrome, for a sheet that supplies its own. */
+  bare?: boolean;
+}
+
+export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = {}) {
   const user = useAuthStore((s) => s.user);
   const activeGame = useTerminalStore((s) => s.activeGame);
   const clock = useTerminalStore((s) => s.clock);
@@ -44,7 +58,8 @@ export function OrderTicket() {
   const refreshSymbolData = useTerminalStore((s) => s.refreshSymbolData);
 
   const [action, setAction] = useState<OrderAction>(
-    ticketDraft.intent === "SHORT_SELL" || ticketDraft.intent === "SELL_LONG" ? "SELL" : "BUY",
+    initialAction ??
+      (ticketDraft.intent === "SHORT_SELL" || ticketDraft.intent === "SELL_LONG" ? "SELL" : "BUY"),
   );
   const [priceType, setPriceType] = useState<OrderPriceType>("LIMIT");
   const [limitPrice, setLimitPrice] = useState<string>(ticketDraft.limitPrice);
@@ -55,11 +70,15 @@ export function OrderTicket() {
   const [sellPreview, setSellPreview] = useState<SellPreview | null>(null);
 
   useEffect(() => {
-    // The order book ladder can seed a ticket; it maps onto the two actions.
-    setAction(ticketDraft.intent === "SHORT_SELL" || ticketDraft.intent === "SELL_LONG" ? "SELL" : "BUY");
+    // The order book ladder can seed a ticket; it maps onto the two actions. When the
+    // sheet says which side it was opened for, that wins over a stale ladder click.
+    setAction(
+      initialAction ??
+        (ticketDraft.intent === "SHORT_SELL" || ticketDraft.intent === "SELL_LONG" ? "SELL" : "BUY"),
+    );
     setLimitPrice(ticketDraft.limitPrice);
     setQuantity(ticketDraft.quantity);
-  }, [ticketDraft]);
+  }, [ticketDraft, initialAction]);
 
   const status = clock?.status || activeGame?.status || "LOBBY";
   const closeOnly = status === "SHORT_SETTLEMENT";
@@ -201,7 +220,7 @@ export function OrderTicket() {
   return (
     <form
       onSubmit={handleSubmit}
-      className="bg-terminal-panel border border-terminal-border rounded flex flex-col overflow-hidden"
+      className={`${bare ? "" : "bg-terminal-panel border border-terminal-border rounded"} flex flex-col overflow-hidden`}
     >
       <div className="px-3 py-2 border-b border-terminal-border flex items-center justify-between bg-[#090D15]">
         <span className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
@@ -276,6 +295,8 @@ export function OrderTicket() {
               type="number"
               min={1}
               step={1}
+              inputMode="numeric"
+              enterKeyHint="done"
               value={quantity}
               onChange={(e) => setQuantity(e.target.value)}
               className="w-full bg-[#070A10] border border-terminal-borderBright rounded px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-terminal-orange"
@@ -291,6 +312,8 @@ export function OrderTicket() {
                 type="number"
                 min={0.05}
                 step={0.05}
+                inputMode="decimal"
+                enterKeyHint="done"
                 value={limitPrice}
                 onChange={(e) => setLimitPrice(e.target.value)}
                 className="w-full bg-[#070A10] border border-terminal-borderBright rounded px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-terminal-orange"

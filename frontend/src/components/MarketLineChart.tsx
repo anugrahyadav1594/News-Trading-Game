@@ -554,6 +554,7 @@ export function MarketLineChart({ height = 320 }: Props) {
   return (
     <div className="relative bg-terminal-panel border border-terminal-border rounded flex flex-col overflow-hidden">
       {drawingSurface.toolbar}
+      {drawingSurface.selectionBar}
       <div className="px-3 py-2 border-b border-terminal-border flex flex-wrap items-center justify-between gap-3 bg-[#090D15]">
         <div className="flex items-center gap-3 flex-wrap">
           <div>

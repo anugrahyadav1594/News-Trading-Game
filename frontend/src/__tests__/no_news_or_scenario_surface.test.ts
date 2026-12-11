@@ -49,9 +49,13 @@ describe("removed news surface", () => {
     expect(store).not.toContain("NEWS_RELEASED");
   });
 
-  it("does not render a news wire in the terminal or stock detail views", () => {
+  it("does not render a news wire in the terminal shell", () => {
+    // The Stock Profile view is gone (see `terminal_layout_contract.dom.test.tsx`),
+    // so the terminal shell is the only place a news surface could reappear.
     expect(read("app/terminal/page.tsx")).not.toMatch(/News/i);
-    expect(read("components/views/StockDetailView.tsx")).not.toMatch(/News/i);
+    for (const view of readdirSync(join(SRC, "components/views"))) {
+      expect(read(`components/views/${view}`)).not.toMatch(/NewsWire/);
+    }
   });
 
   it("offers no news desk tab in the admin control room", () => {

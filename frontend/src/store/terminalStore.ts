@@ -32,12 +32,18 @@ import type {
   TradeRecord,
 } from "@/types/exchange";
 
-export type PlayerTab =
-  | "LOBBY"
-  | "TERMINAL"
-  | "STOCK_DETAIL"
-  | "PORTFOLIO"
-  | "HISTORY";
+/**
+ * The participant application has exactly FOUR screens.
+ *
+ * `STOCK_DETAIL` used to be a fifth nav destination: a page that re-rendered the
+ * chart, the order book, the ticket and the borrow pool for whichever instrument was
+ * selected, plus a factor-sensitivity matrix whose frontend keys did not match the
+ * backend's, so it always showed zeros. Every one of those panels already existed on
+ * the Trading Floor, and the instrument itself is switched from Market Watch. It is
+ * gone from navigation and from rendering; the backend `CompanyProfile` model and the
+ * `factor_exposures` it feeds pricing with are untouched.
+ */
+export type PlayerTab = "LOBBY" | "TERMINAL" | "PORTFOLIO" | "HISTORY";
 
 export interface ToastNotice {
   id: string;

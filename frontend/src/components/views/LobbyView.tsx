@@ -176,7 +176,10 @@ export function LobbyView() {
       {/* 5 Simulated Equities Table */}
       <div className="bg-terminal-panel border border-terminal-border rounded overflow-hidden">
         <div className="px-4 py-2.5 border-b border-terminal-border bg-[#090D15] text-xs font-bold uppercase tracking-wider text-white">
-          Simulated Tournament Universe (5 Indian Companies • Synthetic data)
+          Simulated Tournament Universe · 5 companies · setup facts only
+          <span className="block text-[10px] font-normal normal-case tracking-normal text-terminal-muted">
+            Live prices, bid/ask and borrow availability are on the Trading Floor, where they update.
+          </span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left font-mono text-xs">
@@ -187,8 +190,6 @@ export function LobbyView() {
                 <th className="px-4 py-2 font-sans">Sector</th>
                 <th className="px-4 py-2 text-right">Opening Px</th>
                 <th className="px-4 py-2 text-right">Initial Shares</th>
-                <th className="px-4 py-2 text-right">Live Ref Px</th>
-                <th className="px-4 py-2 text-right">Borrow Pool Rem</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-terminal-border/50">
@@ -199,13 +200,6 @@ export function LobbyView() {
                   <td className="px-4 py-2 font-sans text-terminal-muted">{st.sector}</td>
                   <td className="px-4 py-2 text-right">{formatINR(st.opening_price)}</td>
                   <td className="px-4 py-2 text-right">{formatQty(st.initial_allocation_shares ?? 0)} sh</td>
-                  <td className="px-4 py-2 text-right text-emerald-300">
-                    ₹{Number(st.fundamental_ref_price).toFixed(2)}
-                  </td>
-                  <td className="px-4 py-2 text-right">
-                    {formatQty(st.borrow_pool?.remaining_shares ?? 0)} /{" "}
-                    {formatQty(st.borrow_pool?.total_pool_shares ?? 0)} sh
-                  </td>
                 </tr>
               ))}
             </tbody>

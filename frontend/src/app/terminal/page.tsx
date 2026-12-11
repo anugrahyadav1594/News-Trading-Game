@@ -3,6 +3,11 @@
 import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
+import { MobileTabBar } from "@/components/MobileTabBar";
+import { TerminalStatusBar } from "@/components/TerminalStatusBar";
+import { MobileAccountView } from "@/components/mobile/MobileAccountView";
+import { MobileHistoryView } from "@/components/mobile/MobileHistoryView";
+import { MobileTradeView } from "@/components/mobile/MobileTradeView";
 import { MarketLineChart } from "@/components/MarketLineChart";
 import { DrawingsSidebar } from "@/components/chart/drawings/DrawingsSidebar";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
@@ -14,7 +19,6 @@ import { WatchlistPanel } from "@/components/WatchlistPanel";
 import { HistoryView } from "@/components/views/HistoryView";
 import { LobbyView } from "@/components/views/LobbyView";
 import { PortfolioView } from "@/components/views/PortfolioView";
-import { StockDetailView } from "@/components/views/StockDetailView";
 import { useAuthStore } from "@/store/authStore";
 import { useTerminalStore } from "@/store/terminalStore";
 
@@ -61,6 +65,13 @@ export default function TradingTerminalPage() {
     <div id="terminal-root" className="min-h-screen bg-terminal-bg flex flex-col">
       <SimulationBanner />
       <TopCommandBar />
+      {/*
+        ONE status rail for the whole shell: phase, countdown, the Phase-B and
+        read-only notices, and the WebSocket state. It replaces a header badge, a
+        WebSocket pill in the top strip and two full-width banners that each said the
+        same thing in a different type size.
+      */}
+      <TerminalStatusBar />
 
       {/*
         The keyboard shortcuts' host, not a panel.
@@ -72,11 +83,25 @@ export default function TradingTerminalPage() {
       */}
       <KeyboardShortcutHost enabled={activeTab === "TERMINAL"} />
 
-      <main className="flex-1">
+      {/*
+        `pb-[calc(56px+safe-area)]` below `md` reserves the height of the fixed bottom
+        navigation, so no content — the BUY/SELL rail, the last position card, the last
+        order in the history list — can hide behind it.
+      */}
+      <main className="flex-1 pb-[calc(56px+env(safe-area-inset-bottom))] md:pb-0">
         {activeTab === "LOBBY" && <LobbyView />}
 
+        {/*
+          TRADING FLOOR.
+          Two layouts, one screen: the desktop grid from `lg` up, and a dedicated mobile
+          column below it. They are separate components rather than one responsive
+          component because a trading floor cannot be "compressed" — the phone layout has
+          a different order of information, not a narrower version of the same one.
+        */}
         {activeTab === "TERMINAL" && (
-          <div className="p-2.5 grid grid-cols-1 lg:grid-cols-12 gap-2.5">
+          <>
+          <MobileTradeView />
+          <div className="hidden lg:grid p-2.5 grid-cols-12 gap-2.5">
             {/* Left Column (3 cols): 5-Stock Market Watch, then the drawing tools.
                 The drawing panel lives HERE, not beside the candles: opening it used
                 to take 320 px off the chart, which is exactly the width a participant
@@ -116,12 +141,28 @@ export default function TradingTerminalPage() {
               </div>
             </div>
           </div>
+          </>
         )}
 
-        {activeTab === "STOCK_DETAIL" && <StockDetailView />}
-        {activeTab === "PORTFOLIO" && <PortfolioView />}
-        {activeTab === "HISTORY" && <HistoryView />}
+        {activeTab === "PORTFOLIO" && (
+          <>
+            <MobileAccountView />
+            <div className="hidden lg:block">
+              <PortfolioView />
+            </div>
+          </>
+        )}
+        {activeTab === "HISTORY" && (
+          <>
+            <MobileHistoryView />
+            <div className="hidden lg:block">
+              <HistoryView />
+            </div>
+          </>
+        )}
       </main>
+
+      <MobileTabBar />
     </div>
   );
 }

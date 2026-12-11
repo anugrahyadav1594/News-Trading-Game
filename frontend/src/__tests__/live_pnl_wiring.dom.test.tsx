@@ -29,7 +29,7 @@ vi.mock("next/navigation", () => ({
 
 import { TopCommandBar } from "../components/TopCommandBar";
 import { PortfolioView } from "../components/views/PortfolioView";
-import { BottomBlotter } from "../components/BottomBlotter";
+import { MobileAccountView } from "../components/mobile/MobileAccountView";
 import { formatINR, formatPrice, formatSignedINR } from "../lib/format";
 import { useTerminalStore } from "../store/terminalStore";
 import { normalizePortfolio } from "../lib/api";
@@ -152,44 +152,35 @@ function tick(mark: string) {
 
 const text = (selector: string) => container.querySelector(selector)?.textContent ?? "";
 
-describe("the command bar, the summary and the positions table move together", () => {
-  it("shows +1000 of MTM P&L after the mark moves 950 -> 960, in every display", () => {
+describe("Account Summary owns the numbers, and they move together", () => {
+  /*
+   * The financial telemetry moved OUT of the global header and INTO Account Summary, so
+   * the assertions moved with it. What has to remain true is the property the original
+   * bug violated: one market frame moves the summary band, the position row and the
+   * mobile view at the same instant, from one derivation.
+   */
+  it("shows +1000 of MTM P&L after the mark moves 950 -> 960, everywhere it is shown", () => {
     render(
-      <>
-        <TopCommandBar />
-        <div data-testid="portfolio">
-          <PortfolioView />
-        </div>
-        <div data-testid="blotter">
-          <BottomBlotter />
-        </div>
-      </>,
+      <div data-testid="portfolio">
+        <PortfolioView />
+        <MobileAccountView />
+      </div>,
     );
-
-    // Before the tick the snapshot's own numbers hold: no P&L yet.
-    expect(text('[data-testid="topbar-unrealized-pnl"]').replace(/[^\d.,-]/g, "")).toBe("0.00");
 
     tick("960.0000");
 
-    // 1. The command bar's dedicated MTM cell.
-    const bar = text('[data-testid="topbar-unrealized-pnl"]');
-    expect(bar.replace(/[^\d.,-]/g, "")).toBe("1,000.00");
-
-    // 2. The account summary band: holdings value and MTM P&L re-derived from the mark.
+    // 1. The desktop summary band: holdings value and MTM P&L re-derived from the mark.
     const summary = container.querySelector('[data-testid="portfolio"]')!;
     expect(summary.textContent).toContain(formatINR(96000));
     expect(summary.textContent).toContain(formatSignedINR(1000));
 
-    // 3. The positions table: the statement is on the Positions tab, and the row shows
-    //    the live mark and its own MTM P&L.
-    const blotter = container.querySelector('[data-testid="blotter"]')!;
-    act(() => {
-      (Array.from(blotter.querySelectorAll("button")).find((b) =>
-        /Positions/.test(b.textContent ?? ""),
-      ) as HTMLButtonElement).click();
-    });
-    expect(blotter.textContent).toContain(formatPrice(960));
-    expect(blotter.textContent).toContain(formatSignedINR(1000));
+    // 2. The desktop positions row shows the live mark and the row's own MTM P&L.
+    expect(summary.textContent).toContain(formatPrice(960));
+    expect(summary.textContent).toContain(formatSignedINR(1000));
+
+    // 3. The mobile account view agrees, because it reads the same derivation.
+    const mobile = container.querySelector('[data-testid="mobile-account"]')!;
+    expect(mobile.textContent).toContain(formatSignedINR(1000));
 
     // 4. And the ledger did not move with the price.
     expect(useTerminalStore.getState().portfolio?.available_cash).toBe("404000.0000");
@@ -197,25 +188,29 @@ describe("the command bar, the summary and the positions table move together", (
   });
 
   it("subtracts for a long when the mark falls", () => {
-    render(<TopCommandBar />);
+    render(<PortfolioView />);
     tick("940.0000");
     // (940 - 950) * 100 = -1000
-    expect(text('[data-testid="topbar-unrealized-pnl"]').replace(/[^\d.,-]/g, "")).toBe("-1,000.00");
+    expect(container.textContent).toContain(formatSignedINR(-1000));
   });
 
   it("does not re-derive cash or realized P&L from a price move", () => {
-    render(
-      <>
-        <TopCommandBar />
-        <PortfolioView />
-      </>,
-    );
+    render(<PortfolioView />);
     tick("975.0000");
     const portfolio = useTerminalStore.getState().portfolio!;
     expect(portfolio.available_cash).toBe("404000.0000");
     expect(portfolio.realized_pnl).toBe("0");
-    // Net worth is cash + live long value: 404,000 + 97,500 = 501,500. The summary
-    // band must show it, and the command bar's net worth must agree.
+    // Net worth is cash + live long value: 404,000 + 97,500 = 501,500.
     expect(container.textContent).toContain(formatINR(501500));
+  });
+
+  it("keeps live financial telemetry OUT of the global header", () => {
+    // The header states who you are and where you are, not what you are worth: that is
+    // Account Summary's job, and a second copy here is how two numbers end up differing.
+    render(<TopCommandBar />);
+    expect(text('[data-testid="topbar-unrealized-pnl"]')).toBe("");
+    expect(container.textContent).not.toContain("Net Worth");
+    expect(container.textContent).not.toContain("Avail Cash");
+    expect(container.textContent).not.toContain("Total P&amp;L");
   });
 });

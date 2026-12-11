@@ -36,6 +36,15 @@ export interface DrawingHandle {
   toolbar: React.ReactNode;
   overlay: React.ReactNode;
   /**
+   * The mobile context bar for the selected object: name, hide, lock, delete, done.
+   *
+   * It is a separate slot because on a phone the drawing toolbar is a single compact row
+   * and there is no room for five object actions inside it. Rendering it here — from the
+   * same `selectedId` in the same store — keeps selection state in ONE place rather than
+   * giving the mobile layout its own copy to drift from.
+   */
+  selectionBar: React.ReactNode;
+  /**
    * The panel node. Always `null` now: the drawing panel is docked in the terminal's
    * left column (`DrawingsSidebar`) rather than beside the candles.
    *
@@ -49,6 +58,28 @@ export interface DrawingHandle {
   panelOpen: boolean;
   /** True while a drawing tool owns the pointer, so the host can stop its own handlers. */
   drawingMode: boolean;
+}
+
+/**
+ * The next object in the cycle, or `undefined` when there is nothing to cycle to.
+ *
+ * Visible drawings only: cycling onto something the participant cannot see would look
+ * like the selection vanishing. Selection order is creation order, so Tab walks the
+ * chart in the order things were drawn, which is the order the "On this chart" list
+ * shows (reversed there, reversed back here).
+ */
+export function cycleSelection(
+  drawings: readonly Drawing[],
+  selectedId: string | null,
+  forward: boolean,
+): string | null | undefined {
+  const order = drawings.filter((drawing) => drawing.visible).map((drawing) => drawing.id);
+  if (order.length === 0) return undefined;
+  const current = selectedId === null ? -1 : order.indexOf(selectedId);
+  if (current === -1) return forward ? order[0] : order[order.length - 1];
+  const next = forward ? current + 1 : current - 1;
+  // Wrap, and never return the current id: Tab must always move somewhere.
+  return order[(next + order.length) % order.length];
 }
 
 /**
@@ -129,31 +160,79 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
     setConfirmClear(false);
   }, [controller, confirmClear]);
 
-  // Keyboard: Escape cancels/exits, Delete removes, Ctrl+Z / Ctrl+Shift+Z undo/redo.
+  /*
+   * KEYBOARD CONTROL OF DRAWINGS
+   * ============================
+   *
+   *   Delete / Backspace  remove the SELECTED drawing and nothing else
+   *   Escape              deselect (and cancel a half-placed drawing)
+   *   Tab                 cycle forward through the objects on this instrument
+   *   Shift+Tab           cycle backward
+   *   Ctrl/Cmd+Z, +Shift+Z, +Y   undo / redo
+   *
+   * THE THREE RULES THAT MAKE THIS SAFE
+   * -----------------------------------
+   * 1. **Nothing is deleted without a selection.** Delete/Backspace with no selection
+   *    falls through to the browser untouched, so a stray keypress on a page with no
+   *    selection cannot silently destroy a drawing.
+   * 2. **Typing never deletes.** The handler ignores events whose target is an input,
+   *    textarea, select or contenteditable — Backspace exists to correct a typo in the
+   *    quantity field, not to delete a trendline behind it.
+   * 3. **Tab still tabs.** Cycling is *opt-in*: it only takes over Tab while a drawing
+   *    is selected or a tool is armed, which is exactly "drawing-selection mode". With
+   *    no selection the key is left to the browser so keyboard navigation of the
+   *    terminal's buttons is never broken. Shift+Tab is reserved for normal reverse
+   *    navigation unless something is already selected.
+   *
+   * Listeners are removed on every dependency change and on unmount, so a re-render
+   * cannot stack duplicates.
+   */
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      const inField =
+      if (
         target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
-      if (inField) return;
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
 
+      // Escape: one press does the whole job — drop a half-placed drawing, disarm the
+      // tool, close the selection and close the panel. Doing only the topmost of those
+      // was the trap: the first Escape closed the panel and left the chart in drawing
+      // mode, so the participant had to press it twice with no way to know that.
       if (event.key === "Escape") {
-        // ONE press does the whole job: drop any half-placed drawing, disarm the tool,
-        // close the selection, and close the panel. Doing only the topmost of those was
-        // the trap — with the panel open, the first Escape closed it and left the chart
-        // in drawing mode, so the participant had to press Escape twice to get their
-        // cursor back and had no way to know that. The overlay's machine is told too,
-        // because it owns the pointer while it believes it is in DRAWING.
         layerRef.current?.dispatch({ type: "CANCEL" });
         resetUi();
         return;
       }
+
+      // Delete / Backspace: only ever acts on a selection.
       if ((event.key === "Delete" || event.key === "Backspace") && selectedId) {
         event.preventDefault();
         deleteSelected();
         return;
       }
+
+      // Tab / Shift+Tab: cycle the selection. Only in drawing-selection mode, so the
+      // terminal's own keyboard navigation is untouched the rest of the time.
+      if (event.key === "Tab") {
+        const selectionMode = selectedId !== null || activeTool !== null || panelOpen;
+        if (!selectionMode) return;
+        const forward = !event.shiftKey;
+        const nextId = cycleSelection(controller.drawings, selectedId, forward);
+        if (nextId === undefined) return; // nothing to cycle through
+        event.preventDefault();
+        // Arming a tool and selecting an object are mutually exclusive: the next click
+        // must not place an anchor on top of the object being inspected.
+        if (activeTool) setActiveTool(null);
+        setSelectedId(nextId);
+        return;
+      }
+
       if (event.key.toLowerCase() === "z" && (event.ctrlKey || event.metaKey)) {
         event.preventDefault();
         if (event.shiftKey) controller.redo();
@@ -167,7 +246,7 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [panelOpen, selectedId, deleteSelected, controller, resetUi]);
+  }, [panelOpen, selectedId, activeTool, deleteSelected, controller, resetUi, setActiveTool, setSelectedId]);
 
   // Flush pending writes when the tab goes away, so a drawing made seconds before a
   // refresh is not lost to the debounce window.
@@ -238,6 +317,66 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
   );
 
   /*
+   * The selected-object bar. Rendered only when something IS selected, so a chart with
+   * nothing selected gains no chrome from it. Every action is at least 36 px tall and
+   * the destructive one is red and labelled — the brief's "accessible handles +
+   * contextual Delete and Deselect" applied to touch.
+   */
+  const selectionBar =
+    selected === null ? null : (
+      <div
+        className="flex items-center gap-1.5 px-2 py-1 border-b border-terminal-orange/40 bg-terminal-orange/10 md:hidden"
+        data-testid="drawing-selection-bar"
+      >
+        <span className="flex-1 min-w-0 truncate text-[11px] font-semibold text-white">
+          <i
+            className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle"
+            style={{ background: selected.style.color }}
+          />
+          {definitionFor(selected.tool)?.label ?? selected.tool}
+          {selected.locked ? " · locked" : ""}
+        </span>
+        <button
+          type="button"
+          onClick={() => controller.toggleLock(selected.id)}
+          aria-label={selected.locked ? "Unlock drawing" : "Lock drawing"}
+          aria-pressed={selected.locked}
+          className="min-h-[36px] min-w-[36px] px-2 rounded border border-terminal-border text-[11px] text-slate-200"
+        >
+          {selected.locked ? "Unlock" : "Lock"}
+        </button>
+        <button
+          type="button"
+          onClick={() => controller.toggleVisibility(selected.id)}
+          aria-label={selected.visible ? "Hide drawing" : "Show drawing"}
+          className="min-h-[36px] min-w-[36px] px-2 rounded border border-terminal-border text-[11px] text-slate-200"
+        >
+          {selected.visible ? "Hide" : "Show"}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const id = selected.id;
+            // Deselect first: the overlay must not keep hit-testing a removed object.
+            setSelectedId(null);
+            controller.remove(id);
+          }}
+          className="min-h-[36px] px-2.5 rounded border border-rose-500/50 bg-rose-500/10 text-[11px] font-bold uppercase text-rose-300"
+        >
+          Delete
+        </button>
+        <button
+          type="button"
+          onClick={() => setSelectedId(null)}
+          aria-label="Deselect drawing"
+          className="min-h-[36px] min-w-[36px] px-2 rounded border border-terminal-border text-[11px] text-slate-200"
+        >
+          Done
+        </button>
+      </div>
+    );
+
+  /*
    * NO PANEL HERE.
    *
    * `panelOpen` still drives the toolbar's Draw button (and the Escape handler), but the
@@ -248,15 +387,23 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
    * Returning `null` (and `panelOpen: false`) is what guarantees the chart never
    * shrinks: the host has no panel node to position and no width to reserve.
    */
-  return { toolbar, overlay, panel: null, panelOpen: false, drawingMode: activeTool !== null };
+  return {
+    toolbar,
+    overlay,
+    selectionBar,
+    panel: null,
+    panelOpen: false,
+    drawingMode: activeTool !== null,
+  };
 }
 
 /** Convenience wrapper for callers that do not need the slots. */
 export function DrawingSurface(props: DrawingSurfaceProps) {
-  const { toolbar, overlay, panel } = useDrawingSurface(props);
+  const { toolbar, overlay, panel, selectionBar } = useDrawingSurface(props);
   return (
     <>
       {toolbar}
+      {selectionBar}
       {panel}
       {overlay}
     </>
