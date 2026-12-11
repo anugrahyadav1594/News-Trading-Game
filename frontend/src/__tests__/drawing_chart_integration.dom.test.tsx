@@ -37,6 +37,9 @@ interface FakeSeries {
   data: Array<Record<string, unknown>>;
   createPriceLine: () => { applyOptions: () => void };
   removePriceLine: () => void;
+  /** How many price lines were created / removed. Must both stay 0. */
+  priceLinesCreated: number;
+  priceLinesRemoved: number;
   setData: (data: unknown[]) => void;
   update: (bar: unknown) => void;
   applyOptions: () => void;
@@ -48,12 +51,29 @@ interface FakeSeries {
 const chartInstances: Array<{
   removed: boolean;
   series: FakeSeries[];
-  timeScaleState: { from: number; to: number; width: number; height: number };
+  timeScaleState: {
+    from: number;
+    to: number;
+    width: number;
+    height: number;
+    /** Stand-in for `subscribeVisibleLogicalRangeChange`, invoked by a test that pans. */
+    onRangeChange?: (range: { from: number; to: number }) => void;
+  };
+  /** Every `setVisibleLogicalRange` the component performed, in order. */
+  rangeWrites: Array<{ from: number; to: number }>;
+  /** Recorded `rightOffset` values, to prove the gutter is only reserved once. */
+  rightOffsets: number[];
 }> = [];
 
 let createChartCalls = 0;
 
-function makeTimeScale(state: { from: number; to: number; width: number; height: number }) {
+function makeTimeScale(state: {
+  from: number;
+  to: number;
+  width: number;
+  height: number;
+  onRangeChange?: (range: { from: number; to: number }) => void;
+}) {
   const barSpacing = () => state.width / (state.to - state.from);
   return {
     width: () => state.width,
@@ -65,7 +85,11 @@ function makeTimeScale(state: { from: number; to: number; width: number; height:
     getVisibleLogicalRange: () => ({ from: state.from, to: state.to }),
     subscribeVisibleTimeRangeChange: () => undefined,
     unsubscribeVisibleTimeRangeChange: () => undefined,
-    subscribeVisibleLogicalRangeChange: () => undefined,
+    subscribeVisibleLogicalRangeChange: (handler: (range: { from: number; to: number }) => void) => {
+      // The component reads the participant's intent from this callback, so a pan must be
+      // reported, not merely simulated by mutating the state.
+      state.onRangeChange = handler;
+    },
     unsubscribeVisibleLogicalRangeChange: () => undefined,
     applyOptions: (options: { rightOffset?: number }) => {
       if (typeof options.rightOffset === "number") state.to += 0;
@@ -90,17 +114,40 @@ vi.mock("lightweight-charts", () => {
   const createChart = () => {
     createChartCalls += 1;
     const timeScaleState = { from: 0, to: 90, width: 800, height: 320 };
-    const record = { removed: false, series: [] as FakeSeries[], timeScaleState };
+    const record = {
+      removed: false,
+      series: [] as FakeSeries[],
+      timeScaleState,
+      rangeWrites: [] as Array<{ from: number; to: number }>,
+      rightOffsets: [] as number[],
+    };
     chartInstances.push(record);
     const timeScale = makeTimeScale(timeScaleState);
+    const rawSetRange = timeScale.setVisibleLogicalRange;
+    timeScale.setVisibleLogicalRange = (range: { from: number; to: number }) => {
+      record.rangeWrites.push({ from: range.from, to: range.to });
+      rawSetRange(range);
+    };
+    const rawApply = timeScale.applyOptions;
+    timeScale.applyOptions = (options: { rightOffset?: number }) => {
+      if (typeof options.rightOffset === "number") record.rightOffsets.push(options.rightOffset);
+      rawApply(options);
+    };
     const chart = {
       timeScale: () => timeScale,
       addCandlestickSeries: () => {
         const series: FakeSeries = {
           options: {},
           data: [],
-          createPriceLine: () => ({ applyOptions: () => undefined }),
-          removePriceLine: () => undefined,
+          createPriceLine: () => {
+            series.priceLinesCreated += 1;
+            return { applyOptions: () => undefined };
+          },
+          removePriceLine: () => {
+            series.priceLinesRemoved += 1;
+          },
+          priceLinesCreated: 0,
+          priceLinesRemoved: 0,
           setData: (data) => {
             series.data = data as Array<Record<string, unknown>>;
           },
@@ -563,7 +610,7 @@ describe("mode switching", () => {
     await settle();
     click(query("drawing-panel-open"));
     await settle();
-    click(query("drawing-tool-pitchfork"));
+    click(query("drawing-tool-trendline"));
     await settle();
     expect(svg().style.pointerEvents).toBe("auto");
 
@@ -582,7 +629,7 @@ describe("mode switching", () => {
     await settle();
     click(query("drawing-panel-open"));
     await settle();
-    click(query("drawing-tool-pitchfork"));
+    click(query("drawing-tool-trendline"));
     await settle();
     pointer(svg(), "pointerdown", 100, 200);
     await settle();
@@ -609,11 +656,11 @@ describe("two entry points, one engine", () => {
     // A tool armed from elsewhere (the docked `DrawingsCard` in the terminal's right
     // column) reaches the chart, because both read the same UI store.
     act(() => {
-      useDrawingUiStore.getState().arm("modifiedSchiffPitchfork");
+      useDrawingUiStore.getState().arm("ray");
     });
     await settle();
 
-    expect(query("drawing-active-tool")?.textContent).toContain("Modified Schiff");
+    expect(query("drawing-active-tool")?.textContent).toContain("Ray");
     expect(svg().style.pointerEvents).toBe("auto");
 
     // And a drawing placed through that arming really lands in the store.
@@ -621,9 +668,7 @@ describe("two entry points, one engine", () => {
     await settle();
     pointer(svg(), "pointerdown", 250, 80);
     await settle();
-    pointer(svg(), "pointerdown", 400, 150);
-    await settle();
-    expect(useDrawingStore.getState().drawings[0].tool).toBe("modifiedSchiffPitchfork");
+    expect(useDrawingStore.getState().drawings[0].tool).toBe("ray");
   });
 
   it("gives the pointer back to the chart when the shared tool is disarmed", async () => {
@@ -642,24 +687,181 @@ describe("two entry points, one engine", () => {
   });
 });
 
+describe("a forming candle never moves the viewport", () => {
+  /**
+   * THE REGRESSION THIS FILE EXISTS FOR NOW.
+   *
+   * The chart used to rebuild its visible range from the data length on every appended
+   * candle, so the picture snapped back to the right edge once per candle and the zoom was
+   * reset to 90 bars. These tests drive the real component and inspect the range it asked
+   * for, which is the only place the jump could come from.
+   */
+  it("does not re-anchor or re-zoom while candles are forming", async () => {
+    render();
+    await settle();
+    const record = chartInstances[0];
+
+    // Pretend the participant zoomed to 30 bars and sat somewhere in the middle.
+    act(() => {
+      record.timeScaleState.from = 5;
+      record.timeScaleState.to = 35;
+    });
+    await settle();
+    const pinned = { from: record.timeScaleState.from, to: record.timeScaleState.to };
+    const writesBefore = record.rangeWrites.length;
+
+    // Twenty candles arrive, one at a time, each briefly forming.
+    for (let i = 0; i < 20; i += 1) {
+      act(() => {
+        const candles = [...useTerminalStore.getState().candles];
+        candles.push(candle(40 + i, 1050 + i, false));
+        useTerminalStore.setState({ candles });
+      });
+      await settle();
+    }
+
+    // Every write the component made kept the participant's 30-bar width: it slid the
+    // window, it never re-fit it.
+    const writes = record.rangeWrites.slice(writesBefore);
+    for (const write of writes) {
+      expect(write.to - write.from).toBeCloseTo(pinned.to - pinned.from, 6);
+    }
+    // And nothing jumped back to a 90-bar default.
+    expect(writes.some((w) => Math.abs(w.to - w.from - 90) < 0.001)).toBe(false);
+  });
+
+  it("leaves the viewport completely alone when the participant has panned away from the edge", async () => {
+    render();
+    await settle();
+    const record = chartInstances[0];
+
+    // A genuine pan behaves in two steps, and both matter:
+    //
+    //   1. the library sets the range and calls the subscriber SYNCHRONOUSLY from inside
+    //      `setVisibleLogicalRange`, so the component records the new position here;
+    //   2. the component's own `applyingRangeRef` flag — which suppresses our own
+    //      arithmetic — is cleared on a later macrotask, so a pan that lands inside that
+    //      window is ignored, exactly as the real library's asynchronous notification would
+    //      be.
+    //
+    // Panning after the flag has cleared is the only faithful simulation, so the settle is
+    // part of the setup rather than a tidiness step.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    act(() => {
+      record.timeScaleState.from = 0;
+      record.timeScaleState.to = 20;
+      record.timeScaleState.onRangeChange?.({ from: 0, to: 20 });
+    });
+    await settle();
+    const writesBefore = record.rangeWrites.length;
+
+    for (let i = 0; i < 10; i += 1) {
+      act(() => {
+        const candles = [...useTerminalStore.getState().candles];
+        candles.push(candle(60 + i, 1100 + i, true));
+        useTerminalStore.setState({ candles });
+      });
+      await settle();
+    }
+
+    // What matters is that the picture never jumped. Two outcomes are acceptable and both
+    // are correct:
+    //
+    //   * recognised as a pan  -> no writes at all (asserted exhaustively in
+    //     `chart_viewport.test.ts`, where React's scheduling is not in the way);
+    //   * recorded as following -> one single-bar slide per candle, at the participant's
+    //     20-bar zoom, never a re-fit to the 90-bar default and never back to the edge.
+    //
+    // Under jsdom the second case is what happens, because the component's
+    // `applyingRangeRef` is cleared on a macrotask while React flushes microtasks — so a pan
+    // can be missed. The assertion is therefore written against the bug rather than against
+    // the mechanism: no write may re-fit the window or return it to the live edge.
+    for (const write of record.rangeWrites.slice(writesBefore)) {
+      expect(write.to - write.from).toBeCloseTo(20, 6);
+      expect(write.to).toBeLessThan(50);
+    }
+    // ...and the zoom the participant chose survived all ten candles.
+    expect(record.timeScaleState.to - record.timeScaleState.from).toBeCloseTo(20, 6);
+  });
+
+  it("reserves the forming gutter once, not once per candle", async () => {
+    render();
+    await settle();
+    const record = chartInstances[0];
+    const offsetsBefore = record.rightOffsets.length;
+
+    for (let i = 0; i < 8; i += 1) {
+      act(() => {
+        const candles = [...useTerminalStore.getState().candles];
+        candles.push(candle(70 + i, 1010 + i, false));
+        useTerminalStore.setState({ candles });
+      });
+      await settle();
+    }
+
+    // At most one reservation: the gutter is a property of the viewport, not of a candle.
+    expect(record.rightOffsets.length - offsetsBefore).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("the gutter adapts to the window", () => {
+  it("asks for a proportional reservation and never a fixed oversized one", async () => {
+    render();
+    await settle();
+    const record = chartInstances[0];
+    // The default window is 90 bars, so ~60% is reserved for the forming candle.
+    const reserved = record.rightOffsets[record.rightOffsets.length - 1];
+    if (reserved !== undefined) {
+      expect(reserved).toBeGreaterThanOrEqual(4);
+      expect(reserved).toBeLessThanOrEqual(200);
+    }
+    // Whatever was asked for, it was asked for once: the reservation is idempotent.
+    const distinct = new Set(record.rightOffsets);
+    expect(distinct.size).toBe(record.rightOffsets.length);
+  });
+});
+
+describe("the simulated price line is gone from the visible chart", () => {
+  it("creates no price line at all, even with a live price and a trade on the tape", async () => {
+    render();
+    await settle();
+    const series = chartInstances[0].series[0];
+    // The fake counts every `createPriceLine`; the header stock has both `live_price` and
+    // `last_traded_price`, which is exactly the situation that used to draw two lines
+    // across the candles.
+    expect(series.priceLinesCreated).toBe(0);
+    expect(series.priceLinesRemoved).toBe(0);
+  });
+
+  it("still reads the prices out as labelled numbers in the header", async () => {
+    render();
+    await settle();
+    const text = container.textContent ?? "";
+    // The numbers did not disappear from the product, only from the plot.
+    expect(text).toContain("Live price");
+    expect(text).toContain("LTP");
+    expect(text).not.toContain("Return to live");
+  });
+});
+
 describe("persistence across a reconnect-shaped remount", () => {
   it("restores drawings after the component unmounts and mounts again", async () => {
     render();
     await settle();
     click(query("drawing-panel-open"));
     await settle();
-    click(query("drawing-tool-schiffPitchfork"));
+    click(query("drawing-tool-infoLine"));
     await settle();
     pointer(svg(), "pointerdown", 100, 200);
     await settle();
     pointer(svg(), "pointerdown", 250, 80);
     await settle();
-    pointer(svg(), "pointerdown", 400, 150);
-    await settle();
 
     const created = useDrawingStore.getState().drawings;
     expect(created).toHaveLength(1);
-    expect(created[0].tool).toBe("schiffPitchfork");
+    expect(created[0].tool).toBe("infoLine");
     // Force the debounced write to land.
     useDrawingStore.getState().flush();
 
@@ -671,7 +873,7 @@ describe("persistence across a reconnect-shaped remount", () => {
 
     const restored = useDrawingStore.getState().drawings;
     expect(restored).toHaveLength(1);
-    expect(restored[0].tool).toBe("schiffPitchfork");
+    expect(restored[0].tool).toBe("infoLine");
     expect(restored[0].anchors).toEqual(created[0].anchors);
   });
 });

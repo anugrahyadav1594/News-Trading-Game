@@ -13,6 +13,7 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 import { useDrawingStore } from "../store/drawingStore";
+import { useDrawingUiStore } from "../store/drawingUiStore";
 import {
   hitTestDrawing,
   pickDrawing,
@@ -22,7 +23,14 @@ import {
 } from "../lib/drawings/geometry";
 import { defaultStyleFor, MAX_DRAWINGS_PER_INSTRUMENT, type Drawing, type DrawingTool } from "../lib/drawings/types";
 import { MAX_HISTORY_DEPTH } from "../lib/drawings/history";
-import { catalogMatchesModel, searchTools, TOOL_CATALOG } from "../lib/drawings/catalog";
+import {
+  catalogMatchesModel,
+  isToolEnabled,
+  searchTools,
+  TOOL_CATALOG,
+  toolsByCategory,
+  visibleCatalog,
+} from "../lib/drawings/catalog";
 import { DRAWING_TOOLS } from "../lib/drawings/types";
 import { loadDrawings, saveDrawings, type DrawingScope, type DrawingStorage } from "../lib/drawings/persistence";
 
@@ -108,12 +116,66 @@ describe("catalogue completeness", () => {
   });
 
   it("searches by name and by synonym", () => {
-    expect(searchTools("schiff").map((t) => t.tool)).toContain("schiffPitchfork");
-    expect(searchTools("schiff").map((t) => t.tool)).toContain("modifiedSchiffPitchfork");
     expect(searchTools("level").map((t) => t.tool)).toEqual(["horizontalLine"]);
     expect(searchTools("MEASURE").map((t) => t.tool)).toEqual(["infoLine"]);
-    expect(searchTools("")).toHaveLength(10);
+    expect(searchTools("projection").map((t) => t.tool)).toEqual(["ray"]);
+    expect(searchTools("")).toHaveLength(visibleCatalog().length);
     expect(searchTools("zzzz")).toHaveLength(0);
+  });
+
+  describe("parked pitchforks (temporary)", () => {
+    it("hides every pitchfork from the picker", () => {
+      for (const tool of ["pitchfork", "schiffPitchfork", "modifiedSchiffPitchfork", "insidePitchfork"] as const) {
+        expect(isToolEnabled(tool)).toBe(false);
+        expect(visibleCatalog().some((entry) => entry.tool === tool)).toBe(false);
+        expect(searchTools("pitchfork").some((entry) => entry.tool === tool)).toBe(false);
+      }
+    });
+
+    it("drops the empty PITCHFORKS category rather than showing a blank tab", () => {
+      const groups = toolsByCategory();
+      expect(groups.map((group) => group.category)).toEqual(["lines"]);
+      expect(groups.every((group) => group.tools.length > 0)).toBe(true);
+    });
+
+    it("still describes all four, so un-parking needs no new copy", () => {
+      // The parking switch hides tools; it must not orphan their definitions.
+      for (const tool of ["pitchfork", "schiffPitchfork", "modifiedSchiffPitchfork", "insidePitchfork"] as const) {
+        const entry = TOOL_CATALOG.find((t) => t.tool === tool);
+        expect(entry).toBeDefined();
+        expect(entry!.description.length).toBeGreaterThan(20);
+      }
+    });
+
+    it("keeps the nine line tools reachable", () => {
+      expect(visibleCatalog()).toHaveLength(6);
+      expect(visibleCatalog().map((t) => t.tool)).toEqual([
+        "trendline",
+        "ray",
+        "infoLine",
+        "extendedLine",
+        "horizontalLine",
+        "verticalLine",
+      ]);
+    });
+
+    it("still builds and renders pitchfork geometry (logic untouched)", () => {
+      // The engine must remain whole while the picker is closed: this is the property that
+      // makes the parking reversible.
+      const drawing = makeDrawing(0, "insidePitchfork");
+      const primitives = renderDrawing(drawing, projectionFor(1), { selected: false, showHandles: false });
+      expect(primitives.length).toBeGreaterThan(0);
+    });
+
+    it("will not arm a parked tool even if something asks for it directly", () => {
+      useDrawingStore.getState().activate(scope, new MemoryStorage());
+      // The UI store is the gate; a stale value from a previous session cannot slip through.
+      useDrawingUiStore.getState().arm("pitchfork");
+      expect(useDrawingUiStore.getState().activeTool).toBeNull();
+      useDrawingUiStore.getState().arm("trendline");
+      expect(useDrawingUiStore.getState().activeTool).toBe("trendline");
+      useDrawingUiStore.getState().reset();
+    });
   });
 });
 

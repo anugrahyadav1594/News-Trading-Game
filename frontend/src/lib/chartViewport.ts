@@ -1,37 +1,42 @@
 /**
- * Chart viewport state — live-follow vs. historical inspection.
+ * Chart viewport — the chart stays exactly where the participant put it.
  *
- * The chart must follow the tape while the participant is watching the live edge,
- * and must *stop* following the moment they pan back to inspect history. That is a
- * small state machine, and it lives here rather than inside the React component so
- * it can be tested without a browser or a canvas (the sandbox has neither).
+ * THE ONE RULE
+ * ------------
+ * **A candle forming never moves the chart.** Not the bar, not the zoom, not the right
+ * gutter. The series grows underneath the picture; the picture is the participant's.
  *
- * Vocabulary
- * ----------
- * * **logical range** — `{from, to}` bar indices reported by the time scale. The
- *   last bar has index `dataLength - 1`; the right gutter (the space kept free for
- *   the newest bar and the price label) extends `rightOffsetBars` past it.
- * * **live edge** — `dataLength - 1 + rightOffsetBars`. A viewport whose right
- *   edge is at (or within half a bar of) the live edge is "following".
- * * **pinned range** — the exact range a participant is looking at while paused.
- *   It is re-applied after every data update so new bars extend the series
- *   underneath without moving the picture.
+ * That replaced a "live-follow" model which rebuilt the visible range as
+ * `{dataLength - 1 + gutter - 90 … dataLength - 1 + gutter}` on every appended candle.
+ * Rebuilding a range from the *end* of the data is inherently a jump: it re-anchors the
+ * view to the newest bar and it resets the zoom, which is why the chart snapped back to
+ * the right edge once per candle.
  *
- * Rules
- * -----
- * 1. A workflow starts in `LIVE`.
- * 2. Any range that is not at the live edge while in `LIVE` means the participant
- *    panned back → `PAUSED`, and that range becomes the pinned range.
- * 3. In `PAUSED`, incoming bars never change the pinned range. The reducer is the
- *    only place that decides this; the component just applies the answer.
- * 4. Only an explicit `RETURN_TO_LIVE` resumes following. Coming back to the right
- *    edge by dragging stays `PAUSED` (the brief requires an explicit control, and
- *    silently resuming under the cursor is exactly the bug being fixed).
- * 5. A symbol change or a window change is a fresh look at a fresh series →
- *    `LIVE`.
+ * WHY "NEVER SCROLL" IS ALSO THE RIGHT ANSWER FOR *FOLLOWING*
+ * ----------------------------------------------------------
+ * Lightweight Charts already gets this right at the library level. With
+ * `shiftVisibleRangeOnNewBar: false` the time scale compensates the right offset as bars
+ * are appended, so points hold their pixel positions. That means an **absolute** logical
+ * range — `{from: 10, to: 100}` — keeps the same bars under the same pixels forever, and
+ * the newest bar simply draws itself further right, into the gutter reserved for it.
+ *
+ * So the two things a participant wants turn out to be the same mechanism with different
+ * numbers: staying put is "remember the range and re-apply it", and following the tape is
+ * a range whose numbers grow by one with each new bar. Neither needs the view rebuilt from
+ * `dataLength`, and neither touches the zoom.
+ *
+ * What this module therefore is:
+ *   • `holdRange` / `releaseReservation` — freeze an absolute range;
+ *   • `advanceForAppendedBars` — slide the frozen window one bar per new bar, keeping the
+ *     width, used only while the participant is at the right edge ("following");
+ *   • the gutter reservation that lets a forming candle reach the edge of the pane without
+ *     clipping;
+ *   • `reduceViewport` — a viewport-change listener and nothing more. It records what the
+ *     participant chose and it *never* produces an action that moves the chart.
+ *
+ * There is no `LIVE`/`PAUSED` state and there is no snap-back, because there is nothing to
+ * snap away from: the viewport belongs to the participant at all times.
  */
-
-export type ViewportMode = "LIVE" | "PAUSED";
 
 export interface LogicalRange {
   from: number;
@@ -39,120 +44,116 @@ export interface LogicalRange {
 }
 
 export interface ViewportState {
-  mode: ViewportMode;
-  /** The range to hold while paused. `null` in live mode. */
-  pinnedRange: LogicalRange | null;
+  /**
+   * The absolute range the participant is looking at. `null` means "nothing captured
+   * yet" — the very first load, or a fresh instrument where the chart fitted itself.
+   */
+  range: LogicalRange | null;
+  /**
+   * True when the participant is watching the newest candle rather than inspecting the
+   * past. It is *derived feedback* (it decides whether an append slides the window by one
+   * bar), never a reason to re-anchor the view.
+   */
+  following: boolean;
 }
+
+export const initialViewport: ViewportState = { range: null, following: true };
 
 /** Bars of empty space kept to the right of the newest bar. */
 export const DEFAULT_RIGHT_OFFSET_BARS = 4;
 
-/** How close to the right edge still counts as "at the live edge". */
-export const EDGE_TOLERANCE_BARS = 0.5;
+/**
+ * How many bars of empty space to reserve on the right so a forming candle can reach the
+ * edge of the pane without being clipped.
+ *
+ * Lightweight Charts will not let the viewport scroll past `maxRightOffset`, which is
+ * `width / barSpacing - min(2, points)`. Realistically that is 70–120 bars at typical zoom,
+ * and the chart's own `rightOffset` of 4 barely dents it. Reserving a *known* right edge
+ * lets `releaseReservation` restore it exactly, so the gutter the participant had is the
+ * gutter they keep.
+ */
+export const EDGE_RESERVATION_BARS = 3;
 
-/** How many bars are visible after a fit / on first load. */
 export const DEFAULT_VISIBLE_BARS = 90;
 
-export const initialViewport: ViewportState = { mode: "LIVE", pinnedRange: null };
+/** How many bars the window slides per appended candle. Always exactly one. */
+export const ADVANCE_BARS = 1;
 
-export interface ViewportContext {
-  dataLength: number;
-  rightOffsetBars?: number;
-}
-
-function offset(ctx: ViewportContext): number {
-  return ctx.rightOffsetBars ?? DEFAULT_RIGHT_OFFSET_BARS;
-}
-
-/**
- * What to do after the series was (re)created: jump to the live edge.
- *
- * Distinct from `SCROLL_TO_LIVE` (which is an *instruction* to the chart) because
- * the two are consumed by different layers: this one is only produced by the data
- * effect for a fresh series, and viewing it as an instruction keeps the action
- * vocabulary small.
- */
-export const INITIAL_VIEW_ACTION: ViewportAction = { kind: "SCROLL_TO_LIVE" };
-
-/** Logical index of the right edge when the chart is following the tape. */
-export function liveEdgeIndex(ctx: ViewportContext): number {
-  return ctx.dataLength <= 0 ? -1 : ctx.dataLength - 1 + offset(ctx);
-}
-
-/** True when the range's right edge is (within tolerance) at the live edge. */
-export function isAtLiveEdge(range: LogicalRange | null, ctx: ViewportContext): boolean {
-  if (!range || ctx.dataLength <= 0) return false;
+/** True when the range's right edge is at (or within tolerance of) `rightEdge`. */
+export function isAtLiveEdge(range: LogicalRange | null, rightEdge: number, tolerance = 0.5): boolean {
+  if (!range) return false;
   if (!Number.isFinite(range.from) || !Number.isFinite(range.to)) return false;
-  return range.to >= liveEdgeIndex(ctx) - EDGE_TOLERANCE_BARS;
+  if (!Number.isFinite(rightEdge)) return false;
+  return range.to >= rightEdge - tolerance;
 }
 
-/** The range a "return to live" should apply, keeping the current zoom width. */
-export function liveRange(
-  ctx: ViewportContext,
-  visibleBars = DEFAULT_VISIBLE_BARS,
-): LogicalRange {
-  const width = Math.max(1, visibleBars);
-  const edge = liveEdgeIndex(ctx);
-  return { from: edge - width + 1, to: edge };
-}
-
-export type ViewportEvent =
-  /** A range the time scale reported. `programmatic` is set by our own applies. */
-  | { type: "RANGE_CHANGED"; range: LogicalRange }
-  /** Data grew (or shrank); carries the new length. */
-  | { type: "DATA_CHANGED"; dataLength: number }
-  /** The participant pressed RETURN TO LIVE. */
-  | { type: "RETURN_TO_LIVE" }
-  /** A different instrument: a new series on screen. */
-  | { type: "SERIES_RESET" }
-  /** The participant chose a different candle window. */
-  | { type: "WINDOW_CHANGED" };
-
-/** Width of a range in bars, clamped to something usable. */
 export function rangeWidth(range: LogicalRange | null): number {
   if (!range) return DEFAULT_VISIBLE_BARS;
   const width = range.to - range.from;
   return Number.isFinite(width) && width > 0 ? width : DEFAULT_VISIBLE_BARS;
 }
 
+function sameRange(a: LogicalRange | null, b: LogicalRange | null): boolean {
+  if (a === null || b === null) return a === b;
+  return Math.abs(a.from - b.from) < 1e-6 && Math.abs(a.to - b.to) < 1e-6;
+}
+
 /**
- * One viewport transition.
+ * The range to hold, given a width and a right edge.
  *
- * `RANGE_CHANGED` is where the participant's intent is read: the only way to end
- * up with a range that is not at the live edge is to have moved it there, because
- * every programmatic move we make either targets the live edge or re-applies the
- * pinned range (which is already off the edge, and therefore leaves the state
- * alone).
+ * Pure arithmetic, no reference to how many bars exist: that is the whole point. A range
+ * expressed in absolute indices does not care that the series grew.
+ */
+export function holdRange(rightEdge: number, width: number): LogicalRange {
+  const safeWidth = Math.max(1, width);
+  const safeEdge = Number.isFinite(rightEdge) ? rightEdge : safeWidth;
+  return { from: safeEdge - safeWidth, to: safeEdge };
+}
+
+/**
+ * Slide a range by `bars`, preserving its width exactly.
+ *
+ * Used when a bar is appended while the participant is following: the window moves by one
+ * bar so the newest candle enters the reserved gutter. One bar, not "re-fit to the data" —
+ * the zoom the participant chose survives every candle.
+ */
+export function advanceForAppendedBars(range: LogicalRange, bars: number): LogicalRange {
+  if (!Number.isFinite(bars) || bars === 0) return range;
+  if (!Number.isFinite(range.from) || !Number.isFinite(range.to)) return range;
+  return { from: range.from + bars, to: range.to + bars };
+}
+
+export type ViewportEvent =
+  /** The time scale reported a range. */
+  | { type: "RANGE_CHANGED"; range: LogicalRange }
+  /** The participant chose a different instrument: a new series on screen. */
+  | { type: "SERIES_RESET" }
+  /** The participant chose a different candle window. */
+  | { type: "WINDOW_CHANGED" };
+
+/**
+ * Record the participant's viewport intent.
+ *
+ * This is a **listener, not a controller**. It stores what the participant is looking at
+ * and whether that is the newest candle, and it never returns anything that would move the
+ * chart. `SERIES_RESET` / `WINDOW_CHANGED` clear the capture because a new series is a
+ * fresh fit; the chart then fits itself once and the participant owns it from there.
  */
 export function reduceViewport(
   state: ViewportState,
   event: ViewportEvent,
-  ctx: ViewportContext,
+  context: { rightEdge: number },
 ): ViewportState {
   switch (event.type) {
     case "RANGE_CHANGED": {
-      // A range the library reports while it has no usable geometry (first
-      // layout, zero-width container) must not be read as a pan.
-      if (!Number.isFinite(event.range.from) || !Number.isFinite(event.range.to)) {
-        return state;
-      }
-      const atEdge = isAtLiveEdge(event.range, ctx);
-      if (state.mode === "LIVE") {
-        if (atEdge) return state;
-        // The participant panned back into history.
-        return { mode: "PAUSED", pinnedRange: { ...event.range } };
-      }
-      // Already paused: remember the newest position they scrolled to, but never
-      // resume just because they reached the edge again (that needs the button).
-      if (sameRange(state.pinnedRange, event.range)) return state;
-      return { mode: "PAUSED", pinnedRange: { ...event.range } };
+      // A range reported while the library has no usable geometry (first layout,
+      // zero-width container) must not be recorded as a choice.
+      if (!Number.isFinite(event.range.from) || !Number.isFinite(event.range.to)) return state;
+      if (event.range.to <= event.range.from) return state;
+      const following = isAtLiveEdge(event.range, context.rightEdge);
+      if (sameRange(state.range, event.range) && state.following === following) return state;
+      return { range: { ...event.range }, following };
     }
-    case "DATA_CHANGED":
-      // Data alone never changes the mode. A paused viewport keeps its pinned
-      // range, which is exactly why appending bars cannot move it.
-      return state;
-    case "RETURN_TO_LIVE":
-      return initialViewport;
     case "SERIES_RESET":
     case "WINDOW_CHANGED":
       return initialViewport;
@@ -161,46 +162,16 @@ export function reduceViewport(
   }
 }
 
-export function sameRange(a: LogicalRange | null, b: LogicalRange | null): boolean {
-  if (a === null || b === null) return a === b;
-  return Math.abs(a.from - b.from) < 1e-6 && Math.abs(a.to - b.to) < 1e-6;
+/**
+ * The right edge of the visible clock, i.e. the logical index currently drawn at the right
+ * edge of the pane. Read from the chart rather than computed from `dataLength`, because the
+ * gutter is a property of the current viewport, not of the data.
+ */
+export function rightEdgeOf(range: LogicalRange | null): number {
+  return range ? range.to : DEFAULT_VISIBLE_BARS;
 }
 
-/**
- * What to do to the chart after the series data was updated.
- *
- * Returned to the component as an instruction so the effect body has no
- * branching of its own: this is the single place that can move the viewport, and
- * it only ever returns `null` (touch nothing) while paused.
- */
-export type ViewportAction =
-  | { kind: "NONE" }
-  | { kind: "SCROLL_TO_LIVE" }
-  | { kind: "APPLY_RANGE"; range: LogicalRange; animate: boolean };
-
-export function viewportActionFor(
-  state: ViewportState,
-  event: "DATA_APPENDED" | "RETURN_TO_LIVE" | "RESET" | "PINNED_DRIFT",
-  ctx: ViewportContext,
-  visibleBars = DEFAULT_VISIBLE_BARS,
-): ViewportAction {
-  if (event === "RESET") {
-    return { kind: "SCROLL_TO_LIVE" };
-  }
-  if (event === "RETURN_TO_LIVE") {
-    // Smooth, and the same width the participant was looking at.
-    return { kind: "APPLY_RANGE", range: liveRange(ctx, visibleBars), animate: true };
-  }
-  if (state.mode === "PAUSED") {
-    if (event === "PINNED_DRIFT" && state.pinnedRange) {
-      // The library shifted the viewport (e.g. on resize); put it back.
-      return { kind: "APPLY_RANGE", range: state.pinnedRange, animate: false };
-    }
-    // New bars arrived while inspecting history: the picture must not move.
-    return { kind: "NONE" };
-  }
-  if (event === "DATA_APPENDED") {
-    return { kind: "SCROLL_TO_LIVE" };
-  }
-  return { kind: "NONE" };
+/** Bar index of the newest candle, for deciding whether it is already on screen. */
+export function lastBarIndex(dataLength: number): number {
+  return dataLength <= 0 ? -1 : dataLength - 1;
 }

@@ -15,6 +15,7 @@
 "use client";
 
 import { create } from "zustand";
+import { isToolEnabled } from "@/lib/drawings/catalog";
 import type { DrawingTool } from "@/lib/drawings/types";
 
 export interface DrawingUiState {
@@ -37,9 +38,13 @@ export const useDrawingUiStore = create<DrawingUiState>((set, get) => ({
 
   arm: (tool) => {
     if (get().activeTool === tool) return;
+    // A parked tool cannot be armed, whatever asked for it: a keyboard shortcut, a stale
+    // value restored from a previous session, or a component that predates the switch. The
+    // check lives here rather than in each caller so there is exactly one gate.
+    const next = tool && isToolEnabled(tool) ? tool : null;
     // Arming a tool clears the selection: the next click must place an anchor, not move
     // whatever happened to be selected when the tool was chosen.
-    set({ activeTool: tool, selectedId: tool ? null : get().selectedId });
+    set({ activeTool: next, selectedId: next ? null : get().selectedId });
   },
 
   select: (id) => {

@@ -17,7 +17,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DrawingPanel } from "../components/chart/drawings/DrawingPanel";
-import { TOOL_CATALOG } from "../lib/drawings/catalog";
+import { TOOL_CATALOG, isToolEnabled } from "../lib/drawings/catalog";
 import { defaultStyleFor, TOOL_ANCHOR_COUNT, type Drawing, type DrawingTool } from "../lib/drawings/types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -143,9 +143,9 @@ describe("two responsive surfaces", () => {
 });
 
 describe("tool grid", () => {
-  it("shows all ten tools as accessible touch targets", () => {
+  it("shows every enabled tool as an accessible touch target", () => {
     render();
-    for (const definition of TOOL_CATALOG) {
+    for (const definition of TOOL_CATALOG.filter((entry) => isToolEnabled(entry.tool))) {
       const tile = container.querySelector(`[data-testid="drawing-tool-${definition.tool}"]`);
       expect(tile).not.toBeNull();
       expect(tile!.tagName).toBe("BUTTON");
@@ -164,8 +164,8 @@ describe("tool grid", () => {
   });
 
   it("marks the armed tool", () => {
-    render({ activeTool: "schiffPitchfork" });
-    const armed = container.querySelector('[data-testid="drawing-tool-schiffPitchfork"]')!;
+    render({ activeTool: "extendedLine" });
+    const armed = container.querySelector('[data-testid="drawing-tool-extendedLine"]')!;
     expect(armed.getAttribute("aria-pressed")).toBe("true");
     expect(armed.className).toContain("border-terminal-orange");
     const idle = container.querySelector('[data-testid="drawing-tool-trendline"]')!;
@@ -175,20 +175,20 @@ describe("tool grid", () => {
   it("emits the picked tool", () => {
     const onPickTool = vi.fn();
     render({ onPickTool });
-    click(container.querySelector('[data-testid="drawing-tool-insidePitchfork"]'));
-    expect(onPickTool).toHaveBeenCalledWith("insidePitchfork");
+    click(container.querySelector('[data-testid="drawing-tool-infoLine"]'));
+    expect(onPickTool).toHaveBeenCalledWith("infoLine");
   });
 
   it("scrolls its category strip horizontally instead of wrapping", () => {
     render();
     const tabs = container.querySelector('[role="tablist"]')!;
     expect(tabs.className).toContain("overflow-x-auto");
-    expect(tabs.querySelectorAll('[role="tab"]').length).toBeGreaterThanOrEqual(3);
+    expect(tabs.querySelectorAll('[role="tab"]').length).toBeGreaterThanOrEqual(2);
   });
 });
 
 describe("search", () => {
-  it("filters to pitchforks", () => {
+  it("filters by synonym", () => {
     render();
     const desktop = container.querySelector('[data-testid="drawing-panel"]')!;
     const search = desktop.querySelector('[data-testid="drawing-search"]') as HTMLInputElement;
@@ -198,11 +198,11 @@ describe("search", () => {
       // real `input` event is the standard way to drive a controlled input from a test
       // without adding a testing library.
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
-      setter.call(search, "schiff");
+      setter.call(search, "level");
       search.dispatchEvent(new Event("input", { bubbles: true }));
     });
     const tiles = desktop.querySelectorAll("[data-testid^='drawing-tool-']");
-    expect(tiles.length).toBe(2); // Schiff and Modified Schiff
+    expect(tiles.length).toBe(1); // the horizontal line matches "level"
   });
 
   it("says so when nothing matches", () => {

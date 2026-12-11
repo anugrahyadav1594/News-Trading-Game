@@ -8,13 +8,9 @@ import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
 import {
   DEFAULT_RIGHT_OFFSET_BARS,
-  DEFAULT_VISIBLE_BARS,
-  isAtLiveEdge,
-  liveRange,
-  rangeWidth,
+  advanceForAppendedBars,
   reduceViewport,
-  sameRange,
-  viewportActionFor,
+  rightEdgeOf,
   type LogicalRange,
   type ViewportState,
 } from "@/lib/chartViewport";
@@ -43,10 +39,24 @@ export function MarketLineChart({ height = 320 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  /**
+   * Last-traded-price overlay line.
+   *
+   * REMOVED for now (temporary product decision): the LTP and LIVE lines drew straight
+   * across the price action — a dashed orange line at the last trade and a solid cyan line
+   * at the simulated price, plus two axis labels — and a participant reading the candles
+   * had to look past two horizontal bands to do it. The numbers are still in the header
+   * (``LAST TRADED`` and ``MARKET``), which is where a readout belongs.
+   *
+   * Nothing was deleted from the engine: `stock.last_traded_price` and `stock.live_price`
+   * still arrive on every tick and the header still shows them. Restoring the lines is the
+   * block marked "PRICE LINES" further down plus the two refs below.
+   */
   const ltpLineRef = useRef<IPriceLine | null>(null);
-  /** Live simulated price (reference + participant impact), drawn as an overlay. */
   const liveLineRef = useRef<IPriceLine | null>(null);
   const loadedSymbolRef = useRef<string>("");
+  /** Which candle window the series currently holds (a change is a fresh fit). */
+  const loadedWindowRef = useRef<string>("");
   const lastTimeRef = useRef<number | null>(null);
   /**
    * Viewport ownership.
@@ -57,11 +67,9 @@ export function MarketLineChart({ height = 320 }: Props) {
    * LIVE control. `applyingRangeRef` marks the ranges *we* set, so our own
    * programmatic moves are never mistaken for the participant panning.
    */
-  const viewportRef = useRef<ViewportState>({ mode: "LIVE", pinnedRange: null });
-  const [viewMode, setViewMode] = useState<"LIVE" | "PAUSED">("LIVE");
+  const viewportRef = useRef<ViewportState>({ range: null, following: true });
   const applyingRangeRef = useRef(false);
   const applyTimerRef = useRef<number | null>(null);
-  const wasPausedRef = useRef(false);
   /** How many bars are currently in the series (drives the live-edge index). */
   const loadedLengthRef = useRef(0);
 
@@ -209,84 +217,99 @@ export function MarketLineChart({ height = 320 }: Props) {
       ltpLineRef.current = null;
       liveLineRef.current = null;
       loadedSymbolRef.current = "";
+      loadedWindowRef.current = "";
       lastTimeRef.current = null;
     };
   }, [height]);
 
-  const viewportCtx = useCallback(
-    () => ({ dataLength: loadedLengthRef.current, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS }),
-    [],
+  /**
+   * Apply a range to the chart, marked as our own move.
+   *
+   * The flag exists so the range subscription below does not mistake our arithmetic for
+   * the participant dragging. It is cleared on the next macrotask, which is when the
+   * library reports the range it accepted.
+   */
+  const applyRange = useCallback((range: LogicalRange) => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    applyingRangeRef.current = true;
+    if (applyTimerRef.current !== null) window.clearTimeout(applyTimerRef.current);
+    applyTimerRef.current = window.setTimeout(() => {
+      applyingRangeRef.current = false;
+      applyTimerRef.current = null;
+    }, 0);
+    chart.timeScale().setVisibleLogicalRange(range);
+  }, []);
+
+  /**
+   * Reserve right-hand space so a forming candle can reach the edge of the pane.
+   *
+   * `rightOffset` is how much empty space the time scale keeps past the newest bar. The
+   * chart is created with 4, and a 90-bar window would therefore leave the newest candle
+   * ~86 bars from the right edge — i.e. nowhere near it, which is why a forming candle used
+   * to be invisible unless the chart scrolled.
+   *
+   * Reserving ~60% of the visible width fixes that without moving anything: changing
+   * `rightOffset` changes how much empty space exists to the right of the data, it does not
+   * write a visible range. No candle can be displaced by it.
+   *
+   * The target is always computed from the chart's own configured default, never from the
+   * current value, so this is idempotent and it adapts to the window: switching to
+   * `LAST 6` (6 visible bars) asks for `max(4, 4) = 4` and the oversized gutter goes away by
+   * itself. That is why there is no matching "release" call — there is nothing to unwind.
+   */
+  const reserveFormingSpace = useCallback((visibleBars: number) => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const timeScale = chart.timeScale();
+    const target = Math.max(DEFAULT_RIGHT_OFFSET_BARS, Math.round(visibleBars * 0.6));
+    if (timeScale.options().rightOffset === target) return;
+    timeScale.applyOptions({ rightOffset: target });
+  }, []);
+
+  /**
+   * Follow the tape by one bar.
+   *
+   * Called only when a candle is appended *and* the participant is watching the right edge.
+   * It slides the frozen window by exactly one bar, so the newest candle enters the reserved
+   * space and every other candle keeps its pixel position and the zoom is untouched. The
+   * width is taken from what is on screen, never reset to `DEFAULT_VISIBLE_BARS`.
+   */
+  const followAppendedBars = useCallback(
+    (appendedBars: number) => {
+      const chart = chartRef.current;
+      if (!chart || appendedBars <= 0) return;
+      const current = chart.timeScale().getVisibleLogicalRange();
+      if (!current) return;
+      const range = { from: current.from, to: current.to };
+      const next = advanceForAppendedBars(range, appendedBars);
+      viewportRef.current = { range: next, following: true };
+      applyRange(next);
+    },
+    [applyRange],
   );
 
   /**
-   * Apply one viewport instruction to the chart.
+   * Fit the whole series once, on a fresh series.
    *
-   * Everything that can move the picture goes through here, so "did we move the
-   * viewport by accident?" has exactly one answer to audit: the action came from
-   * `viewportActionFor`, which returns `NONE` while paused.
+   * This is the only time the chart places itself, and it is a deliberate "you are looking
+   * at a new instrument" fit. From then on the viewport belongs to the participant: no
+   * candle, no tick and no reconnect will move it.
    */
-  const applyViewport = useCallback(
-    (action: ReturnType<typeof viewportActionFor>, dataLength: number) => {
-      const chart = chartRef.current;
-      if (!chart) return;
-      const timeScale = chart.timeScale();
-      // Mark our own mutations so the range subscription does not read them as a
-      // participant pan (which would flip LIVE -> PAUSED on every auto-follow).
-      const markProgrammatic = () => {
-        applyingRangeRef.current = true;
-        if (applyTimerRef.current !== null) window.clearTimeout(applyTimerRef.current);
-        // The library reports the new range asynchronously; clear the flag after
-        // the event loop turn in which it fires.
-        applyTimerRef.current = window.setTimeout(() => {
-          applyingRangeRef.current = false;
-          applyTimerRef.current = null;
-        }, 0);
-      };
-
-      if (action.kind === "SCROLL_TO_LIVE") {
-        markProgrammatic();
-        // Anchor the viewport on the newest data, keeping a right gutter so the
-        // last candle and its price label stay clear of the edge.
-        const range = liveRange(
-          { dataLength, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS },
-          Math.min(DEFAULT_VISIBLE_BARS, Math.max(12, dataLength)),
-        );
-        timeScale.setVisibleLogicalRange(range);
-        return;
-      }
-      if (action.kind === "APPLY_RANGE") {
-        markProgrammatic();
-        timeScale.setVisibleLogicalRange(action.range);
-        if (action.animate) {
-          // Ease into place. The library has no animated range setter, so the
-          // "smooth" feel comes from one short CSS-independent step: apply the
-          // target once and let the crosshair settle. Deliberately not a rAF loop
-          // (that would fight the participant's own drags).
-        }
-      }
-    },
-    [],
-  );
-
-  /** RETURN TO LIVE: re-enable following and slide back to the newest bar. */
-  const returnToLive = useCallback(() => {
-    const before = viewportRef.current;
-    viewportRef.current = reduceViewport(before, { type: "RETURN_TO_LIVE" }, viewportCtx());
-    setViewMode("LIVE");
-    wasPausedRef.current = false;
-    const width = rangeWidth(before.pinnedRange) || DEFAULT_VISIBLE_BARS;
-    applyViewport(
-      viewportActionFor(viewportRef.current, "RETURN_TO_LIVE", viewportCtx(), width),
-      loadedLengthRef.current,
-    );
-  }, [applyViewport, viewportCtx]);
+  const fitSeries = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const current = chart.timeScale().getVisibleLogicalRange();
+    if (!current) return;
+    viewportRef.current = { range: { from: current.from, to: current.to }, following: true };
+  }, []);
 
   /**
    * Read the participant's viewport intent.
    *
-   * This is the ONLY input that can switch the chart into historical inspection.
-   * It is registered once, on the chart instance, and it ignores the ranges we set
-   * ourselves — otherwise "return to live" would immediately look like a pan.
+   * A listener, not a controller: it records where the participant is looking and whether
+   * that is the newest candle. It never moves the chart, which is why panning, zooming and
+   * scrolling are now entirely local and cannot be fought by the data effect.
    */
   useEffect(() => {
     const chart = chartRef.current;
@@ -294,17 +317,14 @@ export function MarketLineChart({ height = 320 }: Props) {
     const timeScale = chart.timeScale();
     const onRange = (range: LogicalRange | null) => {
       if (!range || applyingRangeRef.current) return;
-      const ctx = { dataLength: loadedLengthRef.current, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS };
       const before = viewportRef.current;
-      const next = reduceViewport(before, { type: "RANGE_CHANGED", range }, ctx);
+      const next = reduceViewport(
+        before,
+        { type: "RANGE_CHANGED", range },
+        { rightEdge: rightEdgeOf(range) },
+      );
       if (next === before) return;
       viewportRef.current = next;
-      if (next.mode !== before.mode) {
-        setViewMode(next.mode);
-        if (next.mode === "PAUSED" && next.pinnedRange) {
-          wasPausedRef.current = true;
-        }
-      }
     };
     timeScale.subscribeVisibleLogicalRangeChange(onRange);
     return () => {
@@ -334,20 +354,27 @@ export function MarketLineChart({ height = 320 }: Props) {
     } satisfies CandlestickData<UTCTimestamp>));
 
     const symbolChanged = loadedSymbolRef.current !== selectedSymbol;
-    if (symbolChanged) {
-      // A different instrument needs a clean slate; otherwise never reload the
-      // whole series on a tick.
+    const windowChanged = loadedWindowRef.current !== candleWindow;
+    if (symbolChanged || windowChanged) {
+      // A different instrument (or a different window over it) is a genuinely new series:
+      // a clean `setData`, then ONE fit. After this the viewport is the participant's.
       series.setData(data);
       loadedSymbolRef.current = selectedSymbol;
+      loadedWindowRef.current = candleWindow;
       lastTimeRef.current = visible.length ? visible[visible.length - 1].time : null;
       loadedLengthRef.current = visible.length;
-      // A new series is a new look: discard any pinned history range from the
-      // previous instrument and follow the new one.
-      viewportRef.current = reduceViewport(viewportRef.current, { type: "SERIES_RESET" }, {
-        dataLength: visible.length,
+      viewportRef.current = reduceViewport(
+        viewportRef.current,
+        { type: symbolChanged ? "SERIES_RESET" : "WINDOW_CHANGED" },
+        { rightEdge: 0 },
+      );
+      // Let the library lay the new series out (it schedules a fit for fresh data), then
+      // capture whatever it chose so nothing re-fits it later.
+      requestAnimationFrame(() => {
+        fitSeries();
+        const current = chartRef.current?.timeScale().getVisibleLogicalRange();
+        if (current) reserveFormingSpace(Math.max(1, current.to - current.from));
       });
-      setViewMode(viewportRef.current.mode);
-      applyViewport({ kind: "SCROLL_TO_LIVE" }, visible.length);
     } else if (visible.length) {
       const previousLast = lastTimeRef.current;
       const previousLength = loadedLengthRef.current;
@@ -366,88 +393,35 @@ export function MarketLineChart({ height = 320 }: Props) {
       lastTimeRef.current = visible[visible.length - 1].time;
       loadedLengthRef.current = visible.length;
 
-      // ---- viewport, decided in one place -------------------------------
-      // New bars extend the series in the data model either way; whether the
-      // picture moves is the participant's decision, not the tick's.
-      const appendedBars = visible.length > previousLength;
-      const ctx = { dataLength: visible.length, rightOffsetBars: DEFAULT_RIGHT_OFFSET_BARS };
-      if (appendedBars) {
-        // A bar was appended: follow it, unless the participant is inspecting
-        // history, in which case this is a no-op and the picture stays put.
-        applyViewport(
-          viewportActionFor(
-            viewportRef.current,
-            "DATA_APPENDED",
-            ctx,
-            rangeWidth(viewportRef.current.pinnedRange),
-          ),
-          visible.length,
-        );
-      } else if (viewportRef.current.mode === "LIVE") {
-        // Nothing new, still following: keep the edge in view if the window
-        // shrank or the chart was just created.
-        const current = chartRef.current?.timeScale().getVisibleLogicalRange();
-        if (current && !isAtLiveEdge(current as LogicalRange, ctx)) {
-          applyViewport(
-            viewportActionFor(viewportRef.current, "PINNED_DRIFT", ctx, rangeWidth(current as LogicalRange)),
-            visible.length,
-          );
-        }
+      // ---------------------------------------------------------- viewport
+      //
+      // THIS IS THE WHOLE FIX. There is no rebuild, no re-anchor and no "scroll to live":
+      //
+      //   * a bar was appended while the participant is at the right edge
+      //       -> slide the window by exactly one bar (same width, same zoom)
+      //   * a bar was appended while they are inspecting history, or no bar was appended
+      //       -> do nothing at all
+      //
+      // Nothing here reads `dataLength` to construct a range, which is what used to make
+      // the picture jump on every candle.
+      const appendedBars = visible.length - previousLength;
+      if (appendedBars > 0 && viewportRef.current.following) {
+        followAppendedBars(appendedBars);
       }
     }
 
-    // A price line labelled LTP is drawn ONLY when a trade actually happened.
-    // It is created once per symbol and then moved with `applyOptions`; recreating
-    // the line on every tick destroyed and rebuilt a chart primitive each second.
-    const ltpPrice = stock?.has_trades && stock.last_traded_price
-      ? toNum(stock.last_traded_price)
-      : null;
-    if (ltpPrice === null) {
-      if (ltpLineRef.current) {
-        series.removePriceLine(ltpLineRef.current);
-        ltpLineRef.current = null;
-      }
-    } else if (ltpLineRef.current) {
-      ltpLineRef.current.applyOptions({ price: ltpPrice });
-    } else {
-      ltpLineRef.current = series.createPriceLine({
-        price: ltpPrice,
-        color: "#FF6B00",
-        lineWidth: 1,
-        lineStyle: 2,
-        // A price line (rather than the series' own last-value label) so the LTP
-        // and LIVE overlays can coexist: the axis reserves `rightOffset` bars of
-        // gutter for the newest bar, which keeps these labels off the candles.
-        axisLabelVisible: true,
-        title: "LTP",
-      });
+    // PRICE LINES: disabled for now (see the note on `ltpLineRef`). The LTP line and the
+    // simulated LIVE line drew across the candles and their two axis labels overlapped the
+    // price scale. `stock.last_traded_price` / `stock.live_price` still flow into the header
+    // readouts below, and nothing was removed from the market engine — re-enabling is
+    // restoring the two `createPriceLine` blocks that used to live here.
+    if (ltpLineRef.current) {
+      series.removePriceLine(ltpLineRef.current);
+      ltpLineRef.current = null;
     }
-    // ------------------------------------------------------------------
-    // Live simulated price overlay.
-    //
-    // The candles above are the IMMUTABLE historical record. This line is the
-    // live price: the same reference plus whatever bounded impact the
-    // participants' own executed flow has added. Keeping them visually separate
-    // is the point -- a participant can see how far their own trading has pushed
-    // the tape away from the data.
-    // ------------------------------------------------------------------
-    const livePrice = toNum(stock?.live_price ?? stock?.market_price, 0);
-    if (livePrice <= 0) {
-      if (liveLineRef.current) {
-        series.removePriceLine(liveLineRef.current);
-        liveLineRef.current = null;
-      }
-    } else if (liveLineRef.current) {
-      liveLineRef.current.applyOptions({ price: livePrice });
-    } else {
-      liveLineRef.current = series.createPriceLine({
-        price: livePrice,
-        color: "#38BDF8",
-        lineWidth: 1,
-        lineStyle: 0,
-        axisLabelVisible: true,
-        title: "LIVE",
-      });
+    if (liveLineRef.current) {
+      series.removePriceLine(liveLineRef.current);
+      liveLineRef.current = null;
     }
   }, [
     sorted,
@@ -534,52 +508,20 @@ export function MarketLineChart({ height = 320 }: Props) {
           </div>
         </div>
         <div className="flex items-center gap-2 font-mono text-xs">
-          {/* Live-follow state and the way back to it. The badge answers "why is
-              the chart not moving?"; the button is the explicit re-entry the brief
-              requires (reaching the right edge by dragging does not resume). */}
-          <span
-            role="status"
-            aria-live="polite"
-            title={
-              viewMode === "LIVE"
-                ? "Following the newest candle"
-                : "Viewport held while you inspect history; new candles keep arriving"
-            }
-            className={`inline-flex items-center gap-1 px-1.5 py-1 rounded border text-[10px] font-bold uppercase tracking-wide ${
-              viewMode === "LIVE"
-                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                : "border-amber-500/40 bg-amber-500/10 text-amber-300"
-            }`}
-          >
-            <i
-              className={`w-1.5 h-1.5 rounded-full ${
-                viewMode === "LIVE" ? "bg-emerald-400" : "bg-amber-400"
-              }`}
-            />
-            {viewMode === "LIVE" ? "LIVE" : "PAUSED"}
-          </span>
-          {viewMode === "PAUSED" && (
-            <button
-              type="button"
-              onClick={returnToLive}
-              className="px-2 py-1 rounded border border-terminal-orange bg-terminal-orange/15 text-[10px] font-black uppercase tracking-wide text-terminal-orange hover:bg-terminal-orange/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange"
-            >
-              Return to live
-            </button>
-          )}
+          {/* No LIVE/PAUSED badge and no "Return to live" control.
+              The badge existed because the viewport could be held while candles still
+              arrived; the chart now simply stays where the participant puts it, so there is
+              no state to announce and no way to lose the live edge. The prices that used to
+              be drawn across the candles (LIVE and LTP) are already read out as labelled
+              numbers on the left of this header. */}
           <span className="w-px h-5 bg-terminal-border" />
           {WINDOWS.map((window) => (
             <button
               key={window.id}
               onClick={() => {
-                // A different window is a different series on screen, so it
-                // starts following the live edge again.
-                viewportRef.current = reduceViewport(
-                  viewportRef.current,
-                  { type: "WINDOW_CHANGED" },
-                  viewportCtx(),
-                );
-                setViewMode("LIVE");
+                // A different window is a different series on screen, so the data effect
+                // treats it as a fresh fit. No viewport bookkeeping is needed here: the
+                // effect recognises the change on its own.
                 void setCandleWindow(window.id);
               }}
               className={`px-2 py-1 rounded border transition ${
@@ -598,11 +540,9 @@ export function MarketLineChart({ height = 320 }: Props) {
         <span className="inline-flex items-center gap-1"><i className="w-2 h-2 rounded-full bg-green-500" /> Bullish</span>
         <span className="inline-flex items-center gap-1"><i className="w-2 h-2 rounded-full bg-red-500" /> Bearish</span>
         <span>{historicalCount} historical candles · {liveCandles.length} live candles</span>
-        {viewMode === "PAUSED" && (
-          <span className="text-amber-300/90">
-            PAUSED — viewport held while you inspect history; candles are still arriving
-          </span>
-        )}
+        <span className="text-terminal-muted/80" title="The viewport never moves on its own; candles form in place">
+          VIEW LOCKED BY YOU
+        </span>
         <span
           className={
             replayState === "EXHAUSTED" ? "text-amber-300" : "text-terminal-muted"

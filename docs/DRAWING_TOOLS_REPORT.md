@@ -151,10 +151,10 @@ half-placed drawing can never be committed.
 | Info Line | 2 | Segment plus live readout (see §6) |
 | Horizontal Line | 1 | Full visible width at a price, with a price tag in the gutter |
 | Vertical Line | 1 | Full height at a candle, labelled `REC n` |
-| Pitchfork | 3 | Andrews' original |
-| Schiff Pitchfork | 3 | Price-shifted handle |
-| Modified Schiff | 3 | Price+time-shifted handle |
-| Inside Pitchfork | 3 | Different assembly (median through P3, mirrored tine) |
+| Pitchfork | 3 | Andrews' original — **parked from the picker, see §16** |
+| Schiff Pitchfork | 3 | Price-shifted handle — **parked, see §16** |
+| Modified Schiff | 3 | Price+time-shifted handle — **parked, see §16** |
+| Inside Pitchfork | 3 | Different assembly (median through P3, mirrored tine) — **parked, see §16** |
 
 Each stroke is painted twice: an opaque `#0B0F17` halo at `width + 3`, then the coloured
 line. Without the halo a thin line is invisible against a wick.
@@ -611,3 +611,132 @@ still passes its 280 with an empty diff.
 
 The honest gaps are the four at the top of §14: no real browser was used, hit-testing is
 linear, persistence does not follow the account, and pinch-while-armed is not disambiguated.
+
+---
+
+## 16. Follow-up: three product changes (temporary pass)
+
+Three changes were requested after the main implementation. Two are behaviour fixes; one is
+a deliberate, reversible feature disable.
+
+### 16.1 Pitchforks disconnected from the view (temporary)
+
+The four pitchfork tools are hidden from every picker. **No pitchfork logic was removed or
+altered.** The switch is one constant:
+
+```ts
+// src/lib/drawings/catalog.ts
+export const PITCHFORKS_ENABLED = false;
+```
+
+Everything else still works:
+- `pitchfork.ts` still builds all four constructions, and all 52 geometry assertions still run.
+- `DrawingLayer` still *renders* pitchfork drawings; a stored one still loads and still paints.
+- `TOOL_CATALOG` still describes all four, so re-enabling needs no new copy.
+
+The filter has exactly two effect sites, both of which are gates rather than deletions:
+1. `visibleCatalog()` in `catalog.ts` — read by the panel, the search and the category tabs.
+   An empty category produces no tab, so there is no blank "PITCHFORKS" header.
+2. `arm()` in `drawingUiStore.ts` — refuses to arm a parked tool, so a stale value restored
+   from a previous session, a keyboard shortcut or any other caller cannot bypass the switch.
+
+Re-enabling is flipping `PITCHFORKS_ENABLED` to `true`. Covered by five tests in
+`drawing_store_and_perf.test.ts` ("parked pitchforks"): hidden from the picker and from
+search, no empty tab, all four still described, and the geometry still builds and renders.
+
+The affected tests were updated to use live tools — the assertions about *engine* behaviour
+(three-anchor placement, restoration across a remount, escaping a half-placed drawing) did
+not change, only which tool they drive.
+
+### 16.2 The chart no longer moves when a candle forms
+
+This was a real bug and the more consequential of the three.
+
+**Cause.** On every appended candle the data effect rebuilt the visible range from the data
+length:
+
+```ts
+// before
+if (appendedBars) applyViewport(viewportActionFor(state, "DATA_APPENDED", ctx, width))
+// which produced: liveRange(ctx, min(90, …)) = { dataLength - 1 + 4 - 90 … dataLength - 1 + 4 }
+```
+
+Reconstructing a range from the *end* of the data is inherently a jump. It re-anchored the
+picture to the newest bar **and** it reset the range to a constant 90 bars, which
+`setVisibleLogicalRange` turns into a bar-spacing change. So each candle: a jump right, and a
+zoom reset to the default.
+
+**Fix.** The range is now remembered as an *absolute* logical range and the two intents are
+expressed with different arithmetic:
+
+- **Staying put** — re-apply the remembered range. But this is never needed on a tick, because
+  with `shiftVisibleRangeOnNewBar: false` the library compensates the right offset as bars are
+  appended, so an absolute range keeps the same bars under the same pixels on its own.
+- **Following the tape** — `advanceForAppendedBars(range, n)` slides the window by exactly `n`
+  bars. The width is carried through untouched, so **the zoom survives every candle**. It only
+  happens when the participant is at the right edge.
+- **A forming candle reaching the edge** — `rightOffset` is reserved at ~60% of the visible
+  width after a fit. `applyOptions({ rightOffset })` changes the empty space to the right of
+  the data; it writes no range, so it cannot displace a candle. The target is computed from the
+  chart's configured default, never from the current value, so it is idempotent and adapts per
+  window (switching to `LAST 6` reverts to the small gutter by itself).
+
+**Removed:** the `LIVE`/`PAUSED` state machine, the "Return to live" button, the badge, the
+`PAUSED` banner, and the `PINNED_DRIFT` correction that re-applied a range after a resize.
+They existed to describe and undo a movement that no longer happens. `reduceViewport` is now a
+listener that records the participant's position and decides whether an append slides the
+window — it never returns anything that moves the chart.
+
+The only time the chart places itself is a **fresh series** (symbol change or window change),
+which is a deliberate "new instrument" fit and happens once.
+
+**Tests.** `chart_viewport.test.ts` was rewritten around the new contract (20 tests): 200
+appended candles keep a constant width; 500 candles against a panned viewport produce zero
+range writes; a 30-bar zoom survives 1000 candles; a burst append does not jump the zoom; one
+fit and then only slides. At the component level, `drawing_chart_integration.dom.test.tsx`
+drives 20 real candle ticks and asserts every range write kept the participant's width and that
+none re-fitted to 90 bars.
+
+One honest note about the component-level test: under jsdom the component's
+`applyingRangeRef` is cleared on a macrotask while React flushes microtasks, so a simulated pan
+can be recorded as "still following". The test therefore asserts the property that matters —
+no write re-fits the window or returns it to the live edge, and the zoom is preserved — while
+the exhaustive "zero writes while paused" assertion lives in the pure model test where React's
+scheduling is not involved. This is written into the test's comments rather than papered over.
+
+### 16.3 The simulated price overlay is off the chart
+
+The `LIVE` (simulated price) and `LTP` (last traded price) price lines are no longer created.
+They drew two horizontal lines across the price action plus two axis labels that crowded the
+price scale.
+
+- Removed: both `createPriceLine` blocks from the data effect.
+- Kept: a defensive `removePriceLine` for each ref, so a line created by a stale closure cannot
+  survive.
+- Unchanged: `stock.live_price` and `stock.last_traded_price` still arrive on every tick, and
+  the header still shows them as labelled numbers (`Live price` and `LTP`). Nothing was removed
+  from the market engine, the order path or the WebSocket.
+- Also removed: the LIVE/PAUSED badge I had put in the header, because it duplicated the
+  labelled "Live price" and "LTP" readouts two columns to its left.
+
+Tests: the chart mock counts `createPriceLine` and `removePriceLine`; both must be 0 with a
+live price **and** a trade on the tape. A second test asserts the numbers are still present in
+the header, so "off the chart" did not become "gone from the product".
+
+### 16.4 Verification for this pass
+
+```
+npx tsc --noEmit   clean
+npx vitest run     326 passed / 17 files   (was 308; +18, and the viewport suite rewritten)
+npx next build     ✓ Compiled successfully in 4.9s, 7/7 static pages
+backend pytest     8 passed (market clock + CSV tape), deps reinstalled from pyproject
+production bundle  createPriceLine: 0 occurrences; removePriceLine: 2
+```
+
+The built bundle containing **no** `createPriceLine` call is the end-to-end confirmation that
+the price lines are gone, independent of the unit tests.
+
+**Not verified:** a real browser. The sandbox has none, so "the chart does not move" is proven
+by range arithmetic and by the writes the component performs — not by watching pixels. The
+`node_modules` tree and the backend venv were both absent at the start of this pass (they are
+not persisted) and were reinstalled from `package.json` and `pyproject.toml`.

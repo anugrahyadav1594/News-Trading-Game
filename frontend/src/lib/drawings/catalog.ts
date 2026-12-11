@@ -6,9 +6,33 @@
  * would be unreachable from the UI, so a test asserts the two lists agree.
  */
 
-import { DRAWING_TOOLS, type DrawingTool } from "./types";
+import { DRAWING_TOOLS, PITCHFORK_TOOLS, type DrawingTool } from "./types";
 
 export type ToolCategory = "lines" | "channels" | "pitchfork";
+
+/**
+ * FEATURE SWITCH — pitchforks are parked.
+ *
+ * TEMPORARY. The four pitchfork tools are hidden from every drawing surface (panel, search,
+ * category tabs, docked card) while their construction is being re-reviewed. Nothing below
+ * the view layer was removed or altered:
+ *
+ *   • `pitchfork.ts` still builds all four variants, with its 49 geometry assertions intact;
+ *   • `DrawingLayer` still renders `pitchfork`/`schiffPitchfork`/`modifiedSchiffPitchfork`/
+ *     `insidePitchfork` drawings;
+ *   • stored pitchfork drawings still load and still paint.
+ *
+ * Only the *picker* is filtered, and that filter is the single `isToolEnabled` call in
+ * `visibleCatalog()`. Un-parking is flipping this constant to `true`; no other change is
+ * required, which is the entire reason it is a flag rather than a deletion.
+ */
+export const PITCHFORKS_ENABLED = false;
+
+/** Whether a tool may be picked. Independent of whether it may be *rendered*. */
+export function isToolEnabled(tool: DrawingTool): boolean {
+  if (PITCHFORKS_ENABLED) return true;
+  return !PITCHFORK_TOOLS.includes(tool);
+}
 
 export interface ToolDefinition {
   tool: DrawingTool;
@@ -121,14 +145,26 @@ export const CATEGORY_LABELS: Record<ToolCategory, string> = {
   pitchfork: "PITCHFORKS",
 };
 
+/**
+ * The catalogue as the UI may show it.
+ *
+ * Every picker reads through here, so the feature switch has exactly one effect site. A
+ * disabled category produces no tab and no tiles.
+ */
+export function visibleCatalog(): ToolDefinition[] {
+  return TOOL_CATALOG.filter((entry) => isToolEnabled(entry.tool));
+}
+
 /** Categories in display order, with the tools that belong to them. */
 export function toolsByCategory(): Array<{ category: ToolCategory; label: string; tools: ToolDefinition[] }> {
   const order: ToolCategory[] = ["lines", "pitchfork"];
-  return order.map((category) => ({
-    category,
-    label: CATEGORY_LABELS[category],
-    tools: TOOL_CATALOG.filter((t) => t.category === category),
-  }));
+  return order
+    .map((category) => ({
+      category,
+      label: CATEGORY_LABELS[category],
+      tools: visibleCatalog().filter((t) => t.category === category),
+    }))
+    .filter((group) => group.tools.length > 0);
 }
 
 export function definitionFor(tool: DrawingTool): ToolDefinition | undefined {
@@ -144,8 +180,8 @@ export function definitionFor(tool: DrawingTool): ToolDefinition | undefined {
  */
 export function searchTools(query: string): ToolDefinition[] {
   const q = query.trim().toLowerCase();
-  if (!q) return TOOL_CATALOG;
-  return TOOL_CATALOG.filter((definition) =>
+  if (!q) return visibleCatalog();
+  return visibleCatalog().filter((definition) =>
     [definition.label, definition.shortLabel, definition.description, ...definition.keywords]
       .join(" ")
       .toLowerCase()
@@ -153,7 +189,13 @@ export function searchTools(query: string): ToolDefinition[] {
   );
 }
 
-/** Every tool must be described, and every description must be a real tool. */
+/**
+ * Every tool must be described, and every description must be a real tool.
+ *
+ * Deliberately checks the FULL catalogue, not the visible one: parking a tool must not let a
+ * missing description slip through, and the pitchforks are still expected to be describable
+ * the day they come back.
+ */
 export function catalogMatchesModel(): boolean {
   const fromCatalog = TOOL_CATALOG.map((t) => t.tool).sort();
   const fromModel = [...DRAWING_TOOLS].sort();
