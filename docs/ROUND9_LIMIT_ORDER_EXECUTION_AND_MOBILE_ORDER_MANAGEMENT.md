@@ -68,10 +68,9 @@ because it is now the single path that fills every resting order in every game:
 * **Expiry.** A TIF that has run out is retired and its reservations released
   (`EXPIRED`, reason `ORDER_EXPIRED`). Without this, "GTC" and "GTD" had no meaning
   for a resting order.
-* **Executable price, not the published mid.** `book_edges()` returns the tightest
-  price an order can actually trade against: the dealer's firm touch, or a **better
-  price another participant is already resting**. A participant at a better price is
-  met first; the dealer never trades through them.
+* **Executable price = the dealer's published quote, and nothing else.** `book_edges()`
+  returns the dealer's firm touch. A *participant's* resting price is deliberately **not**
+  an executable edge for the tick — see "A correction to my own first attempt" below.
 * **Execution at the touch.** A limit is a bound, not a price. A gap through the limit
   pays the participant the improvement.
 * **Deterministic order.** `sequence_num` ascending — price-time priority — so two
@@ -88,6 +87,40 @@ fixed:
 * `_broadcast` referenced an undefined bare `factory`. That is the same `NameError`,
   and the loop's exception handler swallowed it.
 
+### A correction to my own first attempt
+
+My first version of `book_edges()` took the tighter of the dealer's quote and the best
+*participant* price on each side, on the theory that the dealer must not trade through a
+better resting price. That was wrong, and the test that now guards it
+(`tests/test_crossed_book_no_invented_liquidity.py`) fails against that version.
+
+A participant's resting order is not liquidity the tick can trade against: the tick is
+not an aggressor and has no counterparty to hand the other side to. So when two
+participants' limits overlap (a crossed book), treating each other's prices as
+"executable" made the tick believe both sides were marketable — and the only
+counterparty available to it is the dealer. Both sides then printed **against the
+dealer**, at prices no quote ever published:
+
+```
+A  SELL 5 @ 932.70   (dealer bid 936.60 — rests)
+B  BUY  5 @ 937.20   (dealer ask 937.70 — rests)
+     the two participants cross each other
+tick -> A prints 5 @ 937.20 against the DEALER
+tick -> B prints 5 @ 932.70 against the DEALER
+```
+
+That is invented liquidity, at fabricated prices, with doubled volume feeding the
+mark-to-market calculation. The corrected rule is the one the simulation actually
+supports: **the tick completes an order against the dealer's published quote, full
+stop**; player-vs-player trading happens at submission, where the aggressor walks the
+real opposite book. A crossed pair of resting participant orders is left alone by the
+tick — the same guarantee `test_7_market_updates_never_invent_a_counterparty` already
+requires of the submission path.
+
+Genuine participant-to-participant matching of a crossed book is a separate feature
+(it needs a real counterparty match with each side's own accounting) and is deliberately
+**not** faked here.
+
 ### Accounting
 
 The existing accounting path is reused unchanged: `_execute` is the one routine that
@@ -97,7 +130,12 @@ order consumes its reservation exactly; a cancelled or expired one releases it e
 a partially filled order keeps what it filled. A resting BUY creates no position.
 
 Tested in `backend/tests/test_resting_limit_tick_matching.py` (9 tests, all driving the
-real `BackgroundEngineLoops._tick_game`):
+real `BackgroundEngineLoops._tick_game`), plus
+`test_tick_partial_fill_and_races.py` (partial fill completed by the tick, cancel of a
+partial fill, tick/cancel race, misaligned price and insufficient funds rejected with no
+ledger trace, one execution row per fill) and
+`test_crossed_book_no_invented_liquidity.py` (a crossed participant book is not resolved
+by printing both sides to the dealer):
 
 | # | Behaviour |
 | --- | --- |

@@ -370,67 +370,31 @@ def _promised_price_or_touch(
     return promised
 
 
-async def own_book_best_price(
-    session: AsyncSession, *, game_id: uuid.UUID, stock_id: uuid.UUID, side: str
-) -> Decimal | None:
-    """The best price *participants* are resting on one side of this instrument.
-
-    This is the true opposing book, and it is the only thing that may stand in
-    front of another participant in the price-time walk. It deliberately excludes
-    the simulated dealer: the dealer is not a resting order and its quote is not a
-    queue it can lose its place in.
-    """
-    return (
-        await session.execute(
-            select(
-                func.min(Order.limit_price)
-                if side == OrderSide.BUY.value
-                else func.max(Order.limit_price)
-            ).where(
-                Order.game_id == game_id,
-                Order.stock_id == stock_id,
-                Order.side == side,
-                Order.status.in_(
-                    [OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value]
-                ),
-                Order.remaining_quantity > 0,
-                Order.limit_price.is_not(None),
-            )
-        )
-    ).scalar_one_or_none()
-
-
 async def book_edges(
     session: AsyncSession, *, game: Game, stock: Stock, ref: MarketReferencePrice
 ) -> tuple[Decimal | None, Decimal | None]:
-    """``(best_bid, best_ask)`` a resting order is actually executable against.
+    """``(best_bid, best_ask)`` — the prices a resting order can actually trade against.
 
-    The published quote is the dealer's, and it is firm -- but it is only ONE
-    source of executable liquidity. A participant resting a better price on either
-    side must be met first, or the dealer would be allowed to trade through a
-    better price that is sitting in the book (a crossed book, in other words).
+    The published quote is the simulated dealer's, and it is the exchange's firm,
+    executable liquidity in this simulation. That is the whole of it, deliberately:
 
-    So an order that will be filled by the dealer at the touch ``ask`` must not be
-    printed while another participant is offering something better than ``ask``:
-    the dealer simply does not get to fill at a price worse than the best resting
-    offer. The returned edges are therefore the tightest executable price on each
-    side, and they never invent liquidity:
+    *A participant's resting order is NOT an executable edge for the tick.* The tick is
+    not an aggressor with a counterparty to hand the other side to. If it treated
+    another participant's price as executable, then a crossed participant book would be
+    "resolvable" — and the only counterparty available to it is the dealer, so BOTH
+    sides would print against the dealer at prices no quote ever published. That is
+    invented liquidity (see ``tests/test_crossed_book_no_invented_liquidity.py``).
 
-      * ``best_ask`` = the lower of the dealer's ask and the best participant offer
-        (``None`` only when neither exists -- an order then cannot buy anything);
-      * ``best_bid`` = the higher of the dealer's bid and the best participant bid
-        (``None`` only when neither exists).
+    Player-vs-player trading happens at submission, where the aggressor walks the real
+    opposite book in price-time priority. The tick only ever completes an order against
+    the dealer's published quote.
+
+    A quote that is missing on a side is returned as ``None`` for that side: there is
+    nothing to trade against *now*, which is not a fill.
     """
-    dealer_bid = to_dec(ref.best_bid) if ref.best_bid is not None else None
-    dealer_ask = to_dec(ref.best_ask) if ref.best_ask is not None else None
-    player_bid = await own_book_best_price(
-        session, game_id=game.id, stock_id=stock.id, side=OrderSide.BUY.value
-    )
-    player_ask = await own_book_best_price(
-        session, game_id=game.id, stock_id=stock.id, side=OrderSide.SELL.value
-    )
-    best_bid = max([p for p in (dealer_bid, to_dec(player_bid) if player_bid is not None else None) if p is not None], default=None)
-    best_ask = min([p for p in (dealer_ask, to_dec(player_ask) if player_ask is not None else None) if p is not None], default=None)
+    del session, game, stock  # the executable price never depends on the order book
+    best_bid = to_dec(ref.best_bid) if ref.best_bid is not None else None
+    best_ask = to_dec(ref.best_ask) if ref.best_ask is not None else None
     return best_bid, best_ask
 
 
