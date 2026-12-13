@@ -42,6 +42,7 @@ is the one thing that must not happen.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import pytest
@@ -51,9 +52,11 @@ from app.models.enums import OrderStatus
 from app.models.market import MarketReferencePrice
 from app.models.order import Order
 from app.models.stock import Stock
-from app.modules.scenarios.exchange import book_edges
+from app.modules.scenarios.exchange import executable_edges
 
-from tests.tape_clock import quote_of, run_tick, set_clock, stock_of
+from app.modules.scenarios.exchange import process_scenario_open_orders
+
+from tests.tape_clock import quote_of, stock_of
 from tests.test_exchange_core import _setup_active_game_with_players
 
 SYMBOL = "RELIANCE"
@@ -132,17 +135,22 @@ async def test_a_crossed_participant_book_is_not_printed_to_the_dealer(db_sessio
 
     # The executable edges the tick works from are the dealer's own quote. A
     # participant's price is not something the tick can trade against.
-    best_bid, best_ask = await book_edges(
-        db_session, game=game, stock=stock, ref=await _ref(db_session, game, stock)
-    )
+    best_bid, best_ask = executable_edges(await _ref(db_session, game, stock))
     assert best_bid == bid0, "the dealer's bid must be the only executable bid"
     assert best_ask == ask0, "the dealer's ask must be the only executable ask"
     # Neither order is marketable against the quote the tick works from.
     assert best_ask > sell_limit, "precondition: A's offer is above the dealer bid, so it rests"
     assert best_bid < buy_limit, "precondition: B's bid is below the dealer ask, so it rests"
 
-    await set_clock(db_session, game.id, 0)
-    await run_tick(db_session)
+    # The matcher is called directly, in this transaction, on purpose: the worker tick
+    # COMMITS, and committing a fabricated order (one with no share reservation behind
+    # it) would leave an inconsistent row in the book for every later tick in the
+    # session to trip over. The behaviour under test -- "does the tick's matcher print
+    # this pair to the dealer?" -- is identical either way.
+    fills = await process_scenario_open_orders(
+        db_session, game=game, stock=stock, now=datetime.now(timezone.utc)
+    )
+    assert [f.order_id for f in fills] == [], "the matcher printed an order to the dealer"
 
     sell_row = await _reload(db_session, sell_id)
     buy_row = await _reload(db_session, buy_id)
@@ -178,9 +186,7 @@ async def test_the_dealer_never_trades_through_a_better_resting_participant_pric
     db_session.add(cheap_offer)
     await db_session.flush()
 
-    best_bid, best_ask = await book_edges(
-        db_session, game=game, stock=stock, ref=await _ref(db_session, game, stock)
-    )
+    best_bid, best_ask = executable_edges(await _ref(db_session, game, stock))
     assert best_ask == ask0, (
         "another participant's offer must not become the tick's executable ask; a fill "
         "priced off it would have no counterparty behind it"

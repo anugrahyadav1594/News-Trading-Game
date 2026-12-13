@@ -370,8 +370,8 @@ def _promised_price_or_touch(
     return promised
 
 
-async def book_edges(
-    session: AsyncSession, *, game: Game, stock: Stock, ref: MarketReferencePrice
+def executable_edges(
+    ref: MarketReferencePrice,
 ) -> tuple[Decimal | None, Decimal | None]:
     """``(best_bid, best_ask)`` — the prices a resting order can actually trade against.
 
@@ -392,7 +392,9 @@ async def book_edges(
     A quote that is missing on a side is returned as ``None`` for that side: there is
     nothing to trade against *now*, which is not a fill.
     """
-    del session, game, stock  # the executable price never depends on the order book
+    # Deliberately no ``session`` and no order-book query: the signature says what the
+    # rule is. Reading the book here is exactly the mistake this function exists to
+    # prevent, so it is not possible to make it.
     best_bid = to_dec(ref.best_bid) if ref.best_bid is not None else None
     best_ask = to_dec(ref.best_ask) if ref.best_ask is not None else None
     return best_bid, best_ask
@@ -640,7 +642,7 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
     2. **Eligibility against a real executable price.** A BUY needs an ask at or
        below its limit; a SELL needs a bid at or above its limit. The executable
        price is the tightest available: the dealer's published touch, or a better
-       price another participant is resting (``book_edges``). An ineligible order
+       price another participant is resting. An ineligible order
        is left exactly as it is -- no fill, no state change.
 
     3. **Execution at the touch, never at the limit.** A limit is a bound, not a
@@ -655,7 +657,7 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
     """
     ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id,
         MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
-    bid, ask = await book_edges(session, game=game, stock=stock, ref=ref)
+    bid, ask = executable_edges(ref)
     if bid is None and ask is None:
         return []
     orders = (await session.execute(select(Order).where(Order.game_id == game.id, Order.stock_id == stock.id,
@@ -685,9 +687,16 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
         executable = ask if order.side == OrderSide.BUY.value else bid
         if executable is None:
             continue
-        opposite = bid if bid is not None else executable
+        # The rule itself lives in ONE place, shared with the submission path: a BUY
+        # needs ask <= limit, a SELL needs bid >= limit. A quote missing on a side is
+        # passed through as that side's own executable price, which can only make the
+        # test stricter, never looser.
         if not _is_triggered(
-            order.intent, order.price_type, order.limit_price, opposite, executable
+            order.intent,
+            order.price_type,
+            order.limit_price,
+            bid if bid is not None else executable,
+            executable,
         ):
             continue
         price = _fill_price(order.side, order.price_type, order.limit_price, executable)
@@ -695,5 +704,4 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
             continue
         out.append(await _execute(session, order, game, stock, ref, pf, holding, short, pool, price, now))
     await session.flush()
-    return out
     return out

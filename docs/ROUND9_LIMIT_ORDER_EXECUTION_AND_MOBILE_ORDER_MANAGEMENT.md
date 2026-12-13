@@ -68,9 +68,12 @@ because it is now the single path that fills every resting order in every game:
 * **Expiry.** A TIF that has run out is retired and its reservations released
   (`EXPIRED`, reason `ORDER_EXPIRED`). Without this, "GTC" and "GTD" had no meaning
   for a resting order.
-* **Executable price = the dealer's published quote, and nothing else.** `book_edges()`
-  returns the dealer's firm touch. A *participant's* resting price is deliberately **not**
-  an executable edge for the tick — see "A correction to my own first attempt" below.
+* **Executable price = the dealer's published quote, and nothing else.**
+  `executable_edges(ref)` returns the dealer's firm touch. It is a pure function of the
+  quote row — it takes no session and queries no order book — so "read a participant's
+  price and call it executable" is not expressible. A *participant's* resting price is
+  deliberately **not** an executable edge for the tick; see "A correction to my own first
+  attempt" below.
 * **Execution at the touch.** A limit is a bound, not a price. A gap through the limit
   pays the participant the improvement.
 * **Deterministic order.** `sequence_num` ascending — price-time priority — so two
@@ -89,7 +92,7 @@ fixed:
 
 ### A correction to my own first attempt
 
-My first version of `book_edges()` took the tighter of the dealer's quote and the best
+My first version of `book_edges()` (now `executable_edges()`) took the tighter of the dealer's quote and the best
 *participant* price on each side, on the theory that the dealer must not trade through a
 better resting price. That was wrong, and the test that now guards it
 (`tests/test_crossed_book_no_invented_liquidity.py`) fails against that version.
@@ -225,10 +228,26 @@ targets, and a structural check that the payload still matches the backend schem
 | --- | --- |
 | `pytest tests/test_resting_limit_tick_matching.py` | **9 passed** |
 | `pytest tests/test_limit_order_acceptance.py test_exchange_core.py test_close_liquidity_policy.py` | **38 passed** |
-| Full backend suite (`pytest tests/ -q`) | **317 passed, 0 failed** (47 min) |
+| `pytest` matched set (`-k "tick_matching or partial_fill_and_races or crossed_book"`) | **18 passed**, run together |
+| Full backend suite (`pytest tests/ -q`) | **325 passed, 0 failed** (49 min) |
 | `npx tsc --noEmit` | clean |
 | `npx vitest run` | **627 passed / 35 files** (601 pre-existing + 26 new) |
 | `npx next build` | OK — `/terminal` 230 kB first load |
+
+### A test-isolation bug worth recording
+
+The new tick tests passed in isolation and failed in the full suite. The cause was in my
+own suite, not in the product: `test_crossed_book_no_invented_liquidity.py` fabricated two
+participant orders without any share reservation behind them and then ran the **worker
+tick**, which commits. Since the worker ticks *every* active game, those orphan rows were
+still in the book when later tests ran, and the matcher raised `InsufficientSharesError`
+when it tried to settle them.
+
+The fix is to call the matcher in the test's own transaction
+(`process_scenario_open_orders`) for that case — the behaviour under test ("does the match
+pass print this pair to the dealer?") is identical, and nothing fabricated is committed.
+Reproduce with `pytest tests/ -k "tick_matching or partial_fill_and_races or crossed_book"`
+without waiting for the whole suite.
 
 Not verified here: the repository configures no Python linter or type checker
 (`pyproject.toml` has no ruff/mypy/flake8 section and none is installed), so the
