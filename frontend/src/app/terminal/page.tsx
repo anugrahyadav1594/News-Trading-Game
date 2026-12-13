@@ -3,6 +3,7 @@
 import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
+import { OpenPositionsTable } from "@/components/desktop/OpenPositionsTable";
 import { MobileTabBar } from "@/components/MobileTabBar";
 import { TerminalStatusBar } from "@/components/TerminalStatusBar";
 import { MobileAccountView } from "@/components/mobile/MobileAccountView";
@@ -108,30 +109,47 @@ export default function TradingTerminalPage() {
         {activeTab === "TERMINAL" && (
           <>
           <MobileTradeView />
-          <div className="hidden lg:grid p-2.5 grid-cols-12 gap-2.5">
-            {/* Left Column (3 cols): 5-Stock Market Watch, then the drawing tools.
-                The drawing panel lives HERE, not beside the candles: opening it used
-                to take 320 px off the chart, which is exactly the width a participant
-                needs to place a line accurately. */}
-            <div className="lg:col-span-3 space-y-2.5">
+          {/*
+            DESKTOP TRADING FLOOR — THREE TABLES.
+
+            Market Watch (left), L2 Order Book (right), Open Positions (across the
+            bottom). Everything else keeps the place it already had: the chart and the
+            working-order blotter in the middle column, the order ticket under the book,
+            the drawing tools under the watchlist.
+
+            This is ONE `grid-cols-12` so the alignment is literal: every table's left and
+            right edge lands on a column line of the same grid, and the bottom row starts
+            at column 1 and ends at column 13. `items-start` keeps every table at its
+            natural height instead of stretching a short book to match a tall neighbour.
+
+            There is one breakpoint, `lg`, and it is the same one the narrow layout uses
+            (see the note above): the narrow screens hide themselves at `lg`, so this grid
+            has to appear at exactly `lg`. Nothing here is hidden at any larger size — the
+            columns simply grow, and every table keeps its own scroll container so a
+            narrow laptop and a wide monitor both stay usable.
+          */}
+          <div className="hidden lg:grid p-2.5 grid-cols-12 gap-2.5 items-start">
+            {/* ── Row 1 · left column (3 of 12) ────────────────────────────────────
+                Market Watch, then the drawing tools. The drawing panel lives HERE, not
+                beside the candles: opening it used to take 320 px off the chart, which
+                is exactly the width needed to place a line accurately. */}
+            <div className="lg:col-span-3 space-y-2.5 min-w-0">
               <WatchlistPanel />
               <DrawingsSidebar />
             </div>
 
-            {/* Center Column (6 cols): Real-Time Candlestick Chart + Docked Blotter.
-                The chart keeps its full width whether or not the drawing panel is
-                open; nothing in this column reserves space for it any more. */}
-            <div className="lg:col-span-6 space-y-2.5">
+            {/* ── Row 1 · centre (6 of 12) ────────────────────────────────────────
+                Real-time chart, then the working-order blotter — the order they were
+                already in. Nothing in this column moves: the chart keeps its full width
+                and its height, whether or not the drawing panel is open. */}
+            <div className="lg:col-span-6 space-y-2.5 min-w-0">
               <MarketLineChart height={355} />
               <BottomBlotter />
             </div>
 
-            {/* Right Column (3 cols): L2 order book and the click-through ticket.
-                The Keyboard Entry launcher and the standalone Chart Drawings card
-                were removed: both duplicated a surface that already exists (the
-                keyboard overlay and the chart's own drawing toolbar), and both were
-                spending a third of the right-hand column doing it. */}
-            <div className="lg:col-span-3 space-y-2.5">
+            {/* ── Row 1 · right column (3 of 12) ──────────────────────────────────
+                L2 depth, then the click-through ticket. */}
+            <div className="lg:col-span-3 space-y-2.5 min-w-0">
               <OrderBookLadder />
               {/* While the keyboard overlay is open it is the only order surface:
                   the click-through ticket goes inert rather than competing for
@@ -146,6 +164,16 @@ export default function TradingTerminalPage() {
               >
                 <OrderTicket />
               </div>
+            </div>
+
+            {/* ── Row 2 · full width (12 of 12) ───────────────────────────────────
+                Open Positions spans the whole floor, directly under everything it is
+                about. It is the widest table on the floor on purpose: seven columns do
+                not need to be squeezed into a third of the screen, and at 1024–1279 px
+                a third of the screen is narrower than the table's own minimum, which
+                would make every row a horizontal scroll. */}
+            <div className="lg:col-span-12 min-w-0">
+              <OpenPositionsTable />
             </div>
           </div>
           </>

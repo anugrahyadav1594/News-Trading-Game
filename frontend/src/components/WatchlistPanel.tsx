@@ -19,7 +19,15 @@ export function WatchlistPanel() {
         <span className="text-[10px] font-mono text-terminal-muted">10s OHLC · LIVE</span>
       </div>
 
-      <div className="divide-y divide-terminal-border/60">
+      {/*
+        The list scrolls inside its own panel rather than growing without limit. On the
+        desktop Trading Floor this table shares a column with the drawing tools and sits
+        beside the chart, so a fixed row count made its height drift every time the
+        instrument set changed — and a taller neighbour would then stretch the grid row.
+        Bounding the list here keeps the three tables on the floor aligned at every
+        resolution. (The narrow layout does not mount this panel.)
+      */}
+      <div className="divide-y divide-terminal-border/60 max-h-[260px] overflow-y-auto">
         {stocks.map((st) => {
           const active = st.symbol === selectedSymbol;
           const chg = toNum(st.change_pct_from_open, 0);
