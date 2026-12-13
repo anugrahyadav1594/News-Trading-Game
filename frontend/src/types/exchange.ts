@@ -472,6 +472,8 @@ export interface OrderRecord {
   is_forced_liquidation: boolean;
   submitted_at: string;
   updated_at: string;
+  /** Set for a GTD order: when the exchange will retire it. Null otherwise. */
+  expires_at?: string | null;
 }
 
 export interface TradeRecord {

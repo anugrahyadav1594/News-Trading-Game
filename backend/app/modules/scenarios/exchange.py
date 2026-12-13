@@ -370,6 +370,70 @@ def _promised_price_or_touch(
     return promised
 
 
+async def own_book_best_price(
+    session: AsyncSession, *, game_id: uuid.UUID, stock_id: uuid.UUID, side: str
+) -> Decimal | None:
+    """The best price *participants* are resting on one side of this instrument.
+
+    This is the true opposing book, and it is the only thing that may stand in
+    front of another participant in the price-time walk. It deliberately excludes
+    the simulated dealer: the dealer is not a resting order and its quote is not a
+    queue it can lose its place in.
+    """
+    return (
+        await session.execute(
+            select(
+                func.min(Order.limit_price)
+                if side == OrderSide.BUY.value
+                else func.max(Order.limit_price)
+            ).where(
+                Order.game_id == game_id,
+                Order.stock_id == stock_id,
+                Order.side == side,
+                Order.status.in_(
+                    [OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value]
+                ),
+                Order.remaining_quantity > 0,
+                Order.limit_price.is_not(None),
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def book_edges(
+    session: AsyncSession, *, game: Game, stock: Stock, ref: MarketReferencePrice
+) -> tuple[Decimal | None, Decimal | None]:
+    """``(best_bid, best_ask)`` a resting order is actually executable against.
+
+    The published quote is the dealer's, and it is firm -- but it is only ONE
+    source of executable liquidity. A participant resting a better price on either
+    side must be met first, or the dealer would be allowed to trade through a
+    better price that is sitting in the book (a crossed book, in other words).
+
+    So an order that will be filled by the dealer at the touch ``ask`` must not be
+    printed while another participant is offering something better than ``ask``:
+    the dealer simply does not get to fill at a price worse than the best resting
+    offer. The returned edges are therefore the tightest executable price on each
+    side, and they never invent liquidity:
+
+      * ``best_ask`` = the lower of the dealer's ask and the best participant offer
+        (``None`` only when neither exists -- an order then cannot buy anything);
+      * ``best_bid`` = the higher of the dealer's bid and the best participant bid
+        (``None`` only when neither exists).
+    """
+    dealer_bid = to_dec(ref.best_bid) if ref.best_bid is not None else None
+    dealer_ask = to_dec(ref.best_ask) if ref.best_ask is not None else None
+    player_bid = await own_book_best_price(
+        session, game_id=game.id, stock_id=stock.id, side=OrderSide.BUY.value
+    )
+    player_ask = await own_book_best_price(
+        session, game_id=game.id, stock_id=stock.id, side=OrderSide.SELL.value
+    )
+    best_bid = max([p for p in (dealer_bid, to_dec(player_bid) if player_bid is not None else None) if p is not None], default=None)
+    best_ask = min([p for p in (dealer_ask, to_dec(player_ask) if player_ask is not None else None) if p is not None], default=None)
+    return best_bid, best_ask
+
+
 async def try_dealer_fill(
     session: AsyncSession,
     *,
@@ -594,10 +658,42 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
 
 async def process_scenario_open_orders(session: AsyncSession, *, game: Game, stock: Stock,
                                        now: datetime) -> list[SimulatedTradeNotice]:
+    """Re-evaluate every resting order on this instrument against the current quote.
+
+    This is the exchange's per-tick matching pass, and the ONLY thing that can fill
+    an order which did not trade at submission. It runs against the committed book,
+    inside the per-instrument advisory lock the runtime worker takes before it
+    touches this game (see ``BackgroundEngineLoops._tick_game``), so it cannot
+    interleave with a submission or a cancel for the same instrument.
+
+    For each live order, in ``sequence_num`` order -- price-time priority, so an
+    earlier order prints first when two become eligible on the same tick:
+
+    1. **Expiry.** A time in force that has run out is retired and its reservations
+       released. Before this check existed an order could neither be filled nor
+       expire, so a GTD order rested for ever and its cash stayed frozen.
+
+    2. **Eligibility against a real executable price.** A BUY needs an ask at or
+       below its limit; a SELL needs a bid at or above its limit. The executable
+       price is the tightest available: the dealer's published touch, or a better
+       price another participant is resting (``book_edges``). An ineligible order
+       is left exactly as it is -- no fill, no state change.
+
+    3. **Execution at the touch, never at the limit.** A limit is a bound, not a
+       price. When the market has gapped through it the participant keeps the
+       improvement; the dealer does not print at the limit and retain the
+       difference.
+
+    Historical replay remains the only thing that moves the tape: this function
+    reads the quote and never writes one. No participant is invented and no tick is
+    treated as a counterparty -- the counterparty is the dealer whose firm quote
+    this is, or a participant whose order is already in this book.
+    """
     ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id,
         MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
-    if ref.best_bid is None or ref.best_ask is None: return []
-    bid, ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
+    bid, ask = await book_edges(session, game=game, stock=stock, ref=ref)
+    if bid is None and ask is None:
+        return []
     orders = (await session.execute(select(Order).where(Order.game_id == game.id, Order.stock_id == stock.id,
         Order.status.in_([OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value])
     ).order_by(Order.sequence_num).with_for_update())).scalars().all()
@@ -607,13 +703,33 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
         pool = await _pool(session, game.id, stock.id)
         if order.expires_at is not None and order.expires_at <= now:
             await _release(session, order, game, stock, pf, holding, short, pool, "expired")
-            order.status = OrderStatus.EXPIRED.value; order.updated_at = now; continue
-        if not _is_triggered(order.intent, order.price_type, order.limit_price, bid, ask):
+            previous_status = order.status
+            order.status = OrderStatus.EXPIRED.value
+            order.cancel_reason = "ORDER_EXPIRED"
+            order.updated_at = now
+            from app.modules.observability import trading_events as obs
+
+            obs.order_status_changed(
+                game_id=game.id, symbol=stock.symbol, order_id=order.id,
+                previous=previous_status, status=order.status, reason="ORDER_EXPIRED",
+            )
             continue
-        price = _fill_price(order.side, order.price_type, order.limit_price,
-                            ask if order.side == OrderSide.BUY.value else bid)
+        if order.remaining_quantity <= 0:
+            continue
+        # The side of the book this order must meet. A quote missing on that side
+        # means there is nothing to trade against *now*, which is not a fill.
+        executable = ask if order.side == OrderSide.BUY.value else bid
+        if executable is None:
+            continue
+        opposite = bid if bid is not None else executable
+        if not _is_triggered(
+            order.intent, order.price_type, order.limit_price, opposite, executable
+        ):
+            continue
+        price = _fill_price(order.side, order.price_type, order.limit_price, executable)
         if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, price, now):
             continue
         out.append(await _execute(session, order, game, stock, ref, pf, holding, short, pool, price, now))
     await session.flush()
+    return out
     return out

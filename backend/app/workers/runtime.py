@@ -45,6 +45,10 @@ from app.models.game import Game
 from app.models.market import MarketReferencePrice
 from app.models.shorting import BorrowingPoolInventory
 from app.models.stock import CompanyProfile, Stock
+from app.modules.accounting.sync import (
+    publish_pending_account_syncs,
+    record_account_change,
+)
 from app.modules.matching.service import get_order_book_depth
 from app.core.decimal_utils import to_dec
 from app.modules.market_data.audit import TickAudit, prune, record_tick, worker_identity
@@ -562,24 +566,36 @@ class BackgroundEngineLoops:
                             quote_anchor=None, sync_history=False,
                             trade_aggregates=trade_aggregates,
                         )
-                        if game.scenario_id is not None and game.trajectory_generated_at is not None:
-                            fills = await process_scenario_open_orders(
-                                session, game=game, stock=st, now=now
-                            )
-                            if fills:
-                                scenario_fills.extend((st.symbol, fill) for fill in fills)
-                                changed_market_symbols.append(st.symbol)
-                                # Record the account change in the SAME transaction
-                                # as the fill, so a snapshot can only ever be
-                                # published for money that actually moved. The
-                                # publish happens after the commit.
-                                for fill in fills:
-                                    await record_account_change(
-                                        session,
-                                        game_id=gid,
-                                        participant_id=fill.game_participant_id,
-                                        reason="WORKER_FILL",
-                                    )
+                        # ---- resting-order matching ------------------------
+                        # This must run for EVERY instrument with a published
+                        # quote, not only for scenario games.
+                        #
+                        # It used to be gated on ``scenario_id``/trajectory, which
+                        # left dataset-backed (CSV) games -- i.e. normal games --
+                        # with no tick matching at all. A resting limit was then
+                        # only ever examined at submission: it could not print when
+                        # the tape came to its price, could not expire when its time
+                        # in force ran out, and a cancel-and-replace could never rest
+                        # its replacement. The function itself is source-agnostic --
+                        # it reads the quote the tick just published -- so the gate
+                        # was the bug.
+                        fills = await process_scenario_open_orders(
+                            session, game=game, stock=st, now=now
+                        )
+                        if fills:
+                            scenario_fills.extend((st.symbol, fill) for fill in fills)
+                            changed_market_symbols.append(st.symbol)
+                            # Record the account change in the SAME transaction as
+                            # the fill, so a snapshot can only ever be published for
+                            # money that actually moved. The publish happens after
+                            # the commit.
+                            for fill in fills:
+                                await record_account_change(
+                                    session,
+                                    game_id=gid,
+                                    participant_id=fill.game_participant_id,
+                                    reason="WORKER_FILL",
+                                )
 
                         # Authoritative 10 s candle playback. The workbook row (or the
                         # seeded scenario bar) is the source OHLC; the provisional
@@ -811,7 +827,13 @@ class BackgroundEngineLoops:
         # committed, so a client that reacts to the frame always reads committed
         # state.
         if sync_participants:
-            async with factory() as sync_session:
+            # ``_broadcast`` has no ``factory`` argument (the tick's own factory
+            # belongs to ``_tick_game``); it uses the application factory, which is
+            # the same one the loop is driving. Referencing the bare name here used
+            # to raise NameError on every tick that produced a fill, and the loop's
+            # exception handler swallowed it -- so a fill's account snapshot was
+            # never published.
+            async with get_session_factory()() as sync_session:
                 async with sync_session.begin():
                     await publish_pending_account_syncs(
                         sync_session,
