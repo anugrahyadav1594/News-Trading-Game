@@ -324,7 +324,7 @@ describe("the mobile screens exist as real, separate screens", () => {
     expect(byTestId("mobile-account")).not.toBeNull();
     expect(container.querySelector("table")).toBeNull();
     const body = text();
-    for (const group of ["Balance", "Performance", "Portfolio"]) {
+    for (const group of ["Available Balance", "Blocked Funds", "Performance", "Net Worth"]) {
       expect(body).toContain(group);
     }
   });

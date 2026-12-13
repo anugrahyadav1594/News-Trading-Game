@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, TriangleAlert, X } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
 import {
@@ -106,8 +106,17 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
     estimated != null ? toNum(estimated) * target.quantity : null;
   const unrealized = preview ? toNum(preview.unrealized_pnl) : null;
 
+  /*
+   * `submitting` is React state, so two clicks dispatched inside the same task both read
+   * `false` before either re-render lands — which is exactly what a
+   * double-tap on a phone produces. The ref is set synchronously, so the second press
+   * sees it and returns. Without this, a double-tap sent two market orders.
+   */
+  const inFlightRef = useRef(false);
+
   const confirm = async () => {
-    if (submitting || sideMismatch) return;
+    if (inFlightRef.current || submitting || sideMismatch) return;
+    inFlightRef.current = true;
     setSubmitting(true);
     try {
       // Name the book three ways when we can: the derived id (the server's own
@@ -132,6 +141,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
         detail: err instanceof Error ? err.message : "The exchange could not close this position.",
       });
     } finally {
+      inFlightRef.current = false;
       setSubmitting(false);
     }
   };
@@ -164,7 +174,13 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      /*
+       * `items-center` on a desk; on a phone the sheet is anchored to the bottom and
+       * allowed to scroll, so the confirmation and Cancel controls stay reachable when
+       * the virtual keyboard is open and the visible viewport has shrunk. Without this,
+       * a centred dialog taller than the remaining height is clipped at BOTH ends.
+       */
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-3 sm:p-4 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="square-off-title"
@@ -172,7 +188,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
         if (e.target === e.currentTarget && !submitting && !receipt) onClose();
       }}
     >
-      <div className="w-full max-w-md bg-terminal-panel border border-terminal-border rounded-lg shadow-2xl overflow-hidden">
+      <div className="w-full max-w-md bg-terminal-panel border border-terminal-border rounded-lg shadow-2xl overflow-hidden max-h-[92dvh] flex flex-col my-auto min-h-0">
         <div className="px-4 py-3 border-b border-terminal-border bg-[#090D15] flex items-start justify-between">
           <div className="flex items-start gap-2">
             {isLong ? (
@@ -210,13 +226,15 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
             type="button"
             onClick={onClose}
             disabled={submitting}
-            className="p-1 text-terminal-muted hover:text-white disabled:opacity-40"
+            className="p-1 w-9 h-9 -mr-1 flex items-center justify-center shrink-0 text-terminal-muted hover:text-white disabled:opacity-40"
             aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
+        {/* The scrollable body: on a phone with the keyboard up, the footer must stay put. */}
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
         {receipt ? (
           <div className="p-4 space-y-2 font-mono text-xs">
             <SectionLabel>Actual receipt</SectionLabel>
@@ -269,9 +287,9 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
                 </span>
               </div>
             )}
-            {receipt.warnings.length > 0 && (
+            {(receipt.warnings ?? []).length > 0 && (
               <ul className="text-[10px] text-amber-300 list-disc pl-4 space-y-0.5">
-                {receipt.warnings.map((w) => (
+                {(receipt.warnings ?? []).map((w) => (
                   <li key={w}>{w}</li>
                 ))}
               </ul>
@@ -350,8 +368,9 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
             )}
           </div>
         )}
+        </div>
 
-        <div className="px-4 py-3 border-t border-terminal-border bg-[#090D15] flex items-center gap-2">
+        <div className="px-4 py-3 border-t border-terminal-border bg-[#090D15] flex items-center gap-2 shrink-0">
           {receipt ? (
             <button
               type="button"
@@ -366,7 +385,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
                 type="button"
                 onClick={onClose}
                 disabled={submitting}
-                className="flex-1 py-2 rounded border border-terminal-border bg-terminal-elevated text-slate-200 font-bold text-xs uppercase tracking-wider hover:border-slate-500 disabled:opacity-40"
+                className="flex-1 py-2 max-lg:min-h-[44px] rounded border border-terminal-border bg-terminal-elevated text-slate-200 font-bold text-xs uppercase tracking-wider hover:border-slate-500 disabled:opacity-40"
               >
                 Cancel
               </button>
@@ -374,7 +393,7 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
                 type="button"
                 onClick={() => void confirm()}
                 disabled={submitting || sideMismatch || target.quantity <= 0}
-                className={`flex-1 py-2 rounded font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 disabled:opacity-50 ${
+                className={`flex-1 py-2 max-lg:min-h-[44px] rounded font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 disabled:opacity-50 ${
                   isLong ? "bg-rose-500 hover:bg-rose-400 text-white" : "bg-sky-400 hover:bg-sky-300 text-black"
                 }`}
               >

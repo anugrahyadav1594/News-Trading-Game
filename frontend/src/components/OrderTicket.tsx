@@ -4,7 +4,15 @@ import { describeRejection, orderToast, rejectionHint } from "@/lib/orderFeedbac
 import React, { useEffect, useMemo, useState } from "react";
 import { AlertCircle, Info, Lock, Zap } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
-import { formatINR, formatPrice, formatQty, isIntentPermittedInStatus, snapToTick, toNum } from "@/lib/format";
+import {
+  formatINR,
+  formatPrice,
+  formatQty,
+  isOrderEntryPermittedInStatus,
+  resolvedSellIntent,
+  snapToTick,
+  toNum,
+} from "@/lib/format";
 import { useAuthStore } from "@/store/authStore";
 import { useStableStocks } from "@/lib/selectors";
 import { useTerminalStore } from "@/store/terminalStore";
@@ -110,9 +118,21 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
   const longAvailable = longPos?.available_quantity ?? 0;
   const poolRem = stock?.borrow_pool?.remaining_shares ?? 0;
 
-  // The two opening actions map onto the intents the exchange permits per phase.
-  const intendedIntent = isBuy ? "BUY_LONG" : longAvailable > 0 ? "SELL_LONG" : "SHORT_SELL";
-  const intentAllowed = isIntentPermittedInStatus(status, intendedIntent);
+  /*
+   * ORDER-ENTRY PERMISSION vs RESOLVED TRANSACTION — two questions, two answers.
+   *
+   * `entryAllowed` answers "may this participant submit either action in this phase?"
+   * It is the ONLY gate on the BUY and SELL buttons: both or neither. It deliberately
+   * knows nothing about positions, because the ticket's two actions are the unified
+   * BUY and SELL the API accepts, not the four internal intents.
+   *
+   * What a SELL *becomes* — a sale of long shares or a new short — is decided by the
+   * exchange from its own position (`sell-preview` below), never inferred here from
+   * `longAvailable`. The old code inferred it and then gated the buttons on that
+   * inference, which locked SELL for anyone holding shares during MAIN_TRADING.
+   */
+  const entryAllowed = isOrderEntryPermittedInStatus(status);
+  const intentAllowed = entryAllowed;
 
   // Ask the server what this SELL means, instead of guessing from local state.
   useEffect(() => {
@@ -136,15 +156,51 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
     };
   }, [activeGame, isBuy, selectedSymbol, qtyInt]);
 
-  const sellIsShort =
-    sellPreview?.side_effect === "SHORT_SELL" || (!sellPreview && longAvailable <= 0);
-  const sellLabel = isBuy ? "BUY" : sellIsShort ? "SHORT SELL" : "SELL POSITION";
-  const oversellMessage =
-    !isBuy && sellPreview && !sellPreview.accepted ? sellPreview.reason : null;
+  /*
+   * The server's resolution of this SELL, for LABELLING and AFFORDABILITY only.
+   *
+   *   resolvedSell  "SELL_LONG" | "SHORT_SELL" | null (not resolved yet / rejected)
+   *   sellIsShort   true only when the server says this SELL opens a short.
+   *
+   * A rejected preview (`accepted === false`, e.g. quantity above the available long)
+   * resolves to null: it is neither a long sale nor a short, the excess is never
+   * converted into one, and the panel shows the exchange's own message instead.
+   */
+  const resolvedSell = isBuy ? null : resolvedSellIntent(sellPreview);
+  const previewRejected = !isBuy && sellPreview !== null && !sellPreview.accepted;
+  const sellIsShort = !isBuy && !previewRejected && resolvedSell === "SHORT_SELL";
+  // Before the first preview lands the label stays neutral; it does not guess "short"
+  // from a local position that the server may already have replaced.
+  const sellLabel = isBuy
+    ? "BUY"
+    : resolvedSell === "SHORT_SELL"
+      ? "SHORT SELL"
+      : resolvedSell === "SELL_LONG"
+        ? "SELL POSITION"
+        : "SELL";
+  const oversellMessage = previewRejected ? sellPreview!.reason : null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeGame) return;
+    /*
+     * The guard is here, not only on the button.
+     *
+     * A `disabled` submit button stops a click, but it does not stop the form: pressing
+     * Enter inside the quantity or limit field still raises `onSubmit`. That is how an
+     * order could leave a close-only ticket — the exchange would reject it, but the UI
+     * must not ask in the first place.
+     */
+    if (!entryAllowed) {
+      pushToast({
+        tone: "error",
+        title: closeOnly ? "Order entry closed" : "Trading not active",
+        detail: closeOnly
+          ? "Phase B settlement is close-only. Use SQUARE OFF in Account Summary to close a position."
+          : `Order entry is unavailable while the game is ${status}.`,
+      });
+      return;
+    }
     if (qtyInt <= 0) {
       pushToast({ tone: "error", title: "Invalid Quantity", detail: "Enter a positive integer share quantity." });
       return;
@@ -234,20 +290,21 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
         {/* Exactly two actions: BUY and the unified SELL. */}
         <div className="grid grid-cols-2 gap-1.5">
           {ACTIONS.map((it) => {
-            const permitted =
-              !closeOnly &&
-              isIntentPermittedInStatus(
-                status,
-                it.id === "BUY" ? "BUY_LONG" : longAvailable > 0 ? "SELL_LONG" : "SHORT_SELL",
-              );
-            const selected = action === it.id;
+            // Both actions share ONE permission. SELL is never locked for holding
+            // shares, and never unlocked for not holding them: the exchange resolves
+            // the difference when the order is submitted.
+            const permitted = entryAllowed;
+            // A side is only *shown* as chosen while it can actually be acted on: an
+            // orange SELL button with a padlock on it would still read as "you are
+            // selling" in a close-only phase where nothing can be submitted.
+            const selected = action === it.id && permitted;
             return (
               <button
                 key={it.id}
                 type="button"
                 onClick={() => setAction(it.id)}
                 aria-pressed={selected}
-                className={`px-2.5 py-2.5 rounded border text-center transition relative ${
+                className={`px-2.5 py-2.5 max-lg:min-h-[56px] rounded border text-center transition relative ${
                   selected
                     ? it.activeClass
                     : permitted
@@ -274,7 +331,8 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
               key={pt}
               type="button"
               onClick={() => setPriceType(pt)}
-              className={`py-1 rounded text-[11px] font-bold transition ${
+              // `py-1` on a desk, a full 44 px touch target on a phone.
+              className={`py-1 max-lg:min-h-[44px] rounded text-[11px] font-bold transition ${
                 priceType === pt
                   ? "bg-terminal-elevated text-white border border-terminal-borderBright"
                   : "text-terminal-muted hover:text-white"
@@ -292,14 +350,22 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
               Quantity (Shares)
             </label>
             <input
+              // `inputMode` is what selects the phone's keypad (digits only); `pattern`
+              // keeps iOS from offering its full alphabetic keyboard for `type=number`
+              // on some versions, and `autoComplete="off"` stops the OS autofill bar
+              // from covering the field and pushing the submit button out of reach.
               type="number"
               min={1}
               step={1}
               inputMode="numeric"
+              pattern="[0-9]*"
               enterKeyHint="done"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
               value={quantity}
               onChange={(e) => setQuantity(e.target.value)}
-              className="w-full bg-[#070A10] border border-terminal-borderBright rounded px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-terminal-orange"
+              className="w-full max-lg:min-h-[44px] bg-[#070A10] border border-terminal-borderBright rounded px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-terminal-orange"
             />
           </div>
 
@@ -309,14 +375,20 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
             </label>
             {priceType === "LIMIT" ? (
               <input
+                // `inputMode="decimal"` gives the keypad with a decimal separator on
+                // both platforms. `step` stays the 0.05 tick, so the existing tick
+                // snapping in `handleSubmit` is unchanged.
                 type="number"
                 min={0.05}
                 step={0.05}
                 inputMode="decimal"
                 enterKeyHint="done"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
                 value={limitPrice}
                 onChange={(e) => setLimitPrice(e.target.value)}
-                className="w-full bg-[#070A10] border border-terminal-borderBright rounded px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-terminal-orange"
+                className="w-full max-lg:min-h-[44px] bg-[#070A10] border border-terminal-borderBright rounded px-2.5 py-1.5 font-mono text-sm text-white focus:outline-none focus:border-terminal-orange"
               />
             ) : (
               <div className="w-full bg-[#070A10]/60 border border-terminal-border rounded px-2.5 py-1.5 font-mono text-sm text-terminal-muted">
@@ -332,8 +404,10 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
             <button
               key={q}
               type="button"
+              // `type="button"` (above) is essential: a preset inside a <form> would
+              // otherwise submit the order. It only writes the quantity.
               onClick={() => setQuantity(String(q))}
-              className="flex-1 py-1 rounded bg-terminal-elevated border border-terminal-border hover:border-terminal-orange text-slate-300"
+              className="flex-1 py-1 max-lg:min-h-[44px] rounded bg-terminal-elevated border border-terminal-border hover:border-terminal-orange text-slate-300"
             >
               {q} sh
             </button>
@@ -430,7 +504,7 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
             <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             <span>
               {closeOnly
-                ? `Opening orders are locked during Phase B settlement. Close a position with SQUARE OFF in the Positions table below.`
+                ? `New orders are locked during Phase B settlement. Close a position with SQUARE OFF in Account Summary — that is the only route out of a position in this window.`
                 : `Trading is currently not active (Game Status: ${status}).`}
             </span>
           </div>
@@ -439,7 +513,7 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
         <button
           type="submit"
           disabled={submitting || !intentAllowed || !activeGame?.joined || qtyInt <= 0}
-          className={`w-full py-2.5 rounded font-mono font-bold text-xs uppercase tracking-wider transition shadow-lg disabled:opacity-40 disabled:cursor-not-allowed ${
+          className={`w-full py-2.5 max-lg:min-h-[48px] rounded font-mono font-bold text-xs uppercase tracking-wider transition shadow-lg disabled:opacity-40 disabled:cursor-not-allowed ${
             isBuy
               ? "bg-emerald-500 hover:bg-emerald-400 text-black"
               : "bg-terminal-orange hover:bg-terminal-orangeHover text-black"
@@ -474,7 +548,7 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
                 </>
               )}{" "}
               To flatten an entire position at the executable market price, use{" "}
-              <strong className="text-white">SQUARE OFF</strong> in the Positions table.
+              <strong className="text-white">SQUARE OFF</strong> in Account Summary.
             </span>
           </div>
         )}

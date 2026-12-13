@@ -35,7 +35,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { exchangeApi } from "@/lib/api";
-import { formatINR, formatQty } from "@/lib/format";
+import { formatINR, formatQty, isOrderEntryPermittedInStatus } from "@/lib/format";
 import {
   draftFromSnapshot,
   initialOrderEntry,
@@ -99,7 +99,12 @@ export function KeyboardShortcutHost({ enabled }: Props) {
   const submitGuard = useRef(false);
 
   const status = clock?.status || activeGame?.status || "LOBBY";
-  const tradingLive = status === "MAIN_TRADING" || status === "SHORT_SETTLEMENT";
+  /*
+   * F1/F2 are ORDER ENTRY, not "the market is moving". The close-only settlement
+   * window used to count as live here, so the keys opened a workflow whose submission
+   * the exchange would refuse. Phase B closes positions through SQUARE OFF only.
+   */
+  const tradingLive = isOrderEntryPermittedInStatus(status);
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
 
   const longAvailable = useMemo(() => {
@@ -111,23 +116,44 @@ export function KeyboardShortcutHost({ enabled }: Props) {
   const referencePrice =
     Number(stock?.best_ask ?? stock?.market_price ?? stock?.opening_price ?? 0) || 0;
 
+  /*
+   * `longAvailable` is the LOCAL view, one snapshot old at worst. It must never be used
+   * to decide whether a SELL opens a short — that answer comes from the server's
+   * preview. It is used here only as the fallback for the pre-submit oversell *hint*
+   * before a preview lands, which is why the machine's message says "sell those first,
+   * then SELL again to open a short": it explains, it does not authorise.
+   */
+  const sellOpensShort = useMemo(() => {
+    if (sellPreview) return sellPreview.resolved_intent === "SHORT_SELL";
+    return longAvailable <= 0;
+  }, [sellPreview, longAvailable]);
+
   const context: OrderEntryContext = useMemo(
     () => ({
       longAvailable,
-      sellOpensShort: longAvailable <= 0,
+      sellOpensShort,
       availableCash,
       referencePrice,
       bestBid: stock?.best_bid ? Number(stock.best_bid) : undefined,
     }),
-    [longAvailable, availableCash, referencePrice, stock?.best_bid],
+    [longAvailable, sellOpensShort, availableCash, referencePrice, stock?.best_bid],
   );
 
-  const dispatch = useCallback(
-    (event: OrderEntryEvent) => {
-      setSnapshot((current) => reduceOrderEntry(current, event, context));
-    },
-    [context],
-  );
+  /*
+   * The reducer context is read from a ref, not captured.
+   *
+   * `context` is rebuilt whenever a quote or the portfolio moves — once a second in a
+   * live game. As a dependency of `dispatch` it produced a new `dispatch` identity on
+   * that cadence, which is harmless in itself but spread through every callback that
+   * depends on it. Reading it through a ref keeps the identity stable for the whole
+   * workflow without changing what the reducer sees: it always gets the newest context,
+   * which is what it wants at the moment the key is pressed.
+   */
+  const contextRef = useRef(context);
+  contextRef.current = context;
+  const dispatch = useCallback((event: OrderEntryEvent) => {
+    setSnapshot((current) => reduceOrderEntry(current, event, contextRef.current));
+  }, []);
 
   // Published so the rest of the terminal knows a modal owns the screen (the
   // launcher hides, and nothing else should start a second order surface).
@@ -147,11 +173,31 @@ export function KeyboardShortcutHost({ enabled }: Props) {
    * released only by Escape, by cancelling, or by leaving the terminal.
    */
   const [latched, setLatched] = useState(false);
+  /*
+   * LATCHED == "A MODAL OWNS THE KEYBOARD", NOT "A WORKFLOW IS OPEN".
+   *
+   * The old form was `setLatched(overlayUp)`, which copied the *snapshot* into the latch
+   * on every render where that changed. Two consequences, both of which lost keystrokes:
+   *
+   *   1. `perform("CANCEL")` set the latch to false and then dispatched CANCEL — but the
+   *      effect immediately set it back to `overlayUp`, which is still true during the
+   *      same commit, so the latch was re-armed by a press that was supposed to release
+   *      it. Escape out of a half-typed order therefore left the global shortcut table
+   *      swallowing keys that should have gone back to the application.
+   *   2. It could never be released independently: any state that kept `overlayUp` true
+   *      (COMPLETED, VALIDATION) forced the latch on.
+   *
+   * It is now released only by an explicit cancel or by the overlay going away, which is
+   * what the doc comment above always claimed.
+   */
   useEffect(() => {
-    setLatched(overlayUp);
+    if (overlayUp) setLatched(true);
+    else setLatched(false);
   }, [overlayUp]);
   const latchRef = useRef(latched);
   latchRef.current = latched;
+  const overlayUpRef = useRef(overlayUp);
+  overlayUpRef.current = overlayUp;
 
   // The server, not the browser, decides what a SELL means. Ask it whenever the
   // workflow opens on the sell side so the label shown is the authoritative one.
@@ -306,9 +352,17 @@ export function KeyboardShortcutHost({ enabled }: Props) {
     // A different modal (the square-off confirmation) owns the keyboard while open.
     blocked: !enabled || squareOffOpen,
     onAction: perform,
-    // While latched, the overlay's own keys are read even if the browser happens
-    // to have focus in a text field, so a stray click cannot cut the workflow off.
-    allowWhenFocused: () => latchRef.current,
+    /*
+     * While latched, the overlay's own keys are read even if the browser happens to have
+     * focus in a text field, so a stray click cannot cut the workflow off.
+     *
+     * Guarded on `overlayUp` as well as the latch: the latch is React state set from an
+     * effect, so there is one commit in which it is still true after the overlay has
+     * gone. Without the guard, that window is one in which every key pressed in a
+     * normal input (the mobile ticket's quantity, for instance) would be captured by
+     * the trading shortcut table instead of reaching the field.
+     */
+    allowWhenFocused: () => latchRef.current && overlayUpRef.current,
   });
 
   // F1/F2/L/M/Enter/Escape are owned by the shared table above (it calls
@@ -334,13 +388,17 @@ export function KeyboardShortcutHost({ enabled }: Props) {
   }, [enabled, overlayUp, squareOffOpen, snapshot.state, dispatch]);
 
   // ---- derived view state --------------------------------------------------
+  // The label follows the server's resolution; only before the first preview does it
+  // fall back to the local position, and then to the neutral "SELL".
   const sideLabel: string = !isSell
     ? "BUY"
-    : sellPreview?.label === "SHORT SELL" || (sellPreview === null && context.sellOpensShort)
+    : sellPreview?.label === "SHORT SELL"
       ? "SHORT SELL"
-      : sellPreview?.label === "SELL POSITION" || longAvailable > 0
+      : sellPreview?.label === "SELL POSITION"
         ? "SELL POSITION"
-        : "SELL";
+        : sellPreview === null && longAvailable > 0
+          ? "SELL POSITION"
+          : "SELL";
 
   const step = orderEntryStep(snapshot);
   const stepLabels = orderEntryStepLabels(snapshot);

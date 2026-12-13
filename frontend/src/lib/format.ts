@@ -86,15 +86,88 @@ export function computeNetWorthFromBuckets(params: {
 }
 
 /**
- * Which order-entry actions are live in a given phase.
+ * PHASE GATING FOR ORDER ENTRY — the one derivation the whole terminal shares.
  *
- * Order entry only offers the two opening actions (BUY, SHORT SELL) and they are
- * only live while the tape is trading. Closing is a separate, always-available
- * operation on an open position (SQUARE OFF), not an order-entry intent.
+ * TWO QUESTIONS, DELIBERATELY KEPT APART
+ * --------------------------------------
+ *  1. **May this participant act at all right now?** (`isOrderEntryPermittedInStatus`)
+ *     That is a phase question, and it is the only thing the ticket's two action
+ *     buttons and the mobile BUY/SELL rail may be gated on.
+ *
+ *  2. **What will a SELL actually mean when it reaches the exchange?**
+ *     (`isIntentPermittedInStatus`, plus the server's `sell-preview`) That is a
+ *     per-order question, and the server answers it from the authoritative position:
+ *     long shares available -> `SELL_LONG`, otherwise `SHORT_SELL`, with the borrow,
+ *     margin and oversell checks applied there and nowhere else.
+ *
+ * Conflating the two is what made SELL look locked. The ticket used to infer
+ * "SELL with long shares => SELL_LONG" locally and then ask whether `SELL_LONG` is an
+ * order-entry intent in this phase. It is not — closing is SQUARE OFF, not an intent —
+ * so a participant holding shares saw a padlock on SELL during `MAIN_TRADING` while the
+ * unified SELL API would have accepted the order immediately.
+ *
+ * The rules below are the frontend's copy of the backend state machine
+ * (`app/modules/matching/service.py::_validate_phase_allows_intent` and
+ * `GameStatus`), and they must keep matching it.
+ */
+
+/** Statuses in which the exchange accepts *new* order entry at all. */
+const ORDER_ENTRY_STATUSES = ["MAIN_TRADING"] as const;
+
+/**
+ * Can the participant select BUY or SELL in the ticket right now?
+ *
+ * True only in `MAIN_TRADING`. `SHORT_SETTLEMENT` is the close-only window: BUY and
+ * SELL are locked there and positions are closed with SQUARE OFF, whose permission is
+ * `isSquareOffPermittedInStatus` below. Every other status — `PAUSED`, `COMPLETED`,
+ * `LOBBY`, `CONFIGURED`, an unknown string, or no status at all — denies entry. The
+ * default is deny, so a stale or missing phase can never enable trading.
+ */
+export function isOrderEntryPermittedInStatus(status: string | null | undefined): boolean {
+  if (!status) return false;
+  return (ORDER_ENTRY_STATUSES as readonly string[]).includes(status);
+}
+
+/**
+ * Which *resolved transaction* intents the exchange accepts in a given phase.
+ *
+ * Used to read the server's SELL preview: a SELL that resolves to `SHORT_SELL` opens a
+ * position (Phase A only), while one that resolves to `SELL_LONG` reduces an existing
+ * long and is also legal in the close-only window. It is NOT an order-entry gate —
+ * use `isOrderEntryPermittedInStatus` for that.
  */
 export function isIntentPermittedInStatus(status: string, intent: string): boolean {
-  if (status !== "MAIN_TRADING") return false;
-  return intent === "BUY_LONG" || intent === "SHORT_SELL";
+  if (status === "MAIN_TRADING") {
+    return (
+      intent === "BUY_LONG" ||
+      intent === "SHORT_SELL" ||
+      intent === "SELL_LONG" ||
+      intent === "BUY_TO_COVER"
+    );
+  }
+  if (status === "SHORT_SETTLEMENT") {
+    // Close-only: reduce an existing long, or buy back an existing short.
+    return intent === "SELL_LONG" || intent === "BUY_TO_COVER";
+  }
+  return false;
+}
+
+/**
+ * Which side of a SELL the submitted order resolves to, from the *preview* the server
+ * returned. `null` when the preview has not arrived (or the request was rejected):
+ * the ticket must not guess, because guessing is how the wrong label and the wrong
+ * affordability maths appear on screen.
+ */
+export function resolvedSellIntent(
+  preview: { resolved_intent?: string | null; side_effect?: string | null } | null,
+): "SELL_LONG" | "SHORT_SELL" | null {
+  if (!preview) return null;
+  if (preview.resolved_intent === "SELL_LONG" || preview.resolved_intent === "SHORT_SELL") {
+    return preview.resolved_intent;
+  }
+  if (preview.side_effect === "SELL_POSITION") return "SELL_LONG";
+  if (preview.side_effect === "SHORT_SELL") return "SHORT_SELL";
+  return null;
 }
 
 /** Can this position be closed right now? (Phase A or the close-only Phase B window.) */

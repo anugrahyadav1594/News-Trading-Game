@@ -29,6 +29,7 @@ import React, { useState } from "react";
 import {
   ArrowRight,
   BookOpen,
+  Info,
   PencilRuler,
   TrendingDown,
   TrendingUp,
@@ -46,7 +47,8 @@ import {
   formatQty,
   formatSignedINR,
   formatSignedPct,
-  isIntentPermittedInStatus,
+  isOrderEntryPermittedInStatus,
+  isSquareOffPermittedInStatus,
   toNum,
 } from "@/lib/format";
 import { useStableStocks } from "@/lib/selectors";
@@ -80,7 +82,17 @@ export function MobileTradeView() {
 
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
   const status = clock?.status || activeGame?.status || "LOBBY";
-  const tradingLive = isIntentPermittedInStatus(status, "BUY_LONG") || status === "SHORT_SETTLEMENT";
+
+  /*
+   * ONE gate for both buttons, and it is the order-entry gate — not "the market is
+   * moving". `SHORT_SETTLEMENT` used to count as live here, which presented BUY and
+   * SELL as tappable and then opened a ticket where both were locked: Phase B is
+   * close-only, and the route out of a position is SQUARE OFF in Account Summary.
+   * Order entry is permitted in `MAIN_TRADING` only; see
+   * `isOrderEntryPermittedInStatus` for the full phase table.
+   */
+  const entryAllowed = isOrderEntryPermittedInStatus(status);
+  const squareOffAllowed = isSquareOffPermittedInStatus(status);
 
   // The same convention the desktop uses for the headline price: the market/MTM price,
   // with LTP shown separately and labelled.
@@ -89,6 +101,12 @@ export function MobileTradeView() {
   const candleOpen = toNum(stock?.candle_open, 0);
   const changePct = candleOpen > 0 ? ((markPrice - candleOpen) / candleOpen) * 100 : 0;
 
+  /*
+   * The sheet is the ONLY order surface, and the tapped button decides its opening
+   * side. `ticketAction` is therefore set before `sheet` in the same batch, so the
+   * ticket always mounts with the side that was just tapped rather than the side left
+   * over from the previous sheet.
+   */
   const openTicket = (action: OrderAction) => {
     setTicketAction(action);
     setSheet("ticket");
@@ -284,6 +302,26 @@ export function MobileTradeView() {
       </section>
 
       {/* ---- H. BUY / SELL, pinned above the tab bar ------------------------ */}
+      {/*
+        The rail states the phase once, above the buttons, and only when the buttons
+        are locked: a disabled control with no explanation reads as a broken app.
+        During the close-only window the message names the route that does work.
+      */}
+      {!entryAllowed && (
+        <p
+          className="px-3 pt-2 text-[10px] font-mono text-amber-300 flex items-start gap-1.5"
+          data-testid="mobile-entry-locked"
+        >
+          <Info className="w-3 h-3 shrink-0 mt-0.5" />
+          <span>
+            {squareOffAllowed
+              ? "Phase B settlement: new orders are closed. Close a position with Square Off in Account Summary."
+              : status === "COMPLETED"
+                ? "Tournament complete — trading is closed."
+                : `Order entry is unavailable (${status}).`}
+          </span>
+        </p>
+      )}
       <div
         className="sticky bottom-[calc(56px+env(safe-area-inset-bottom))] z-20 px-2 py-2 bg-terminal-bg/95 backdrop-blur border-t border-terminal-border flex gap-2"
         data-testid="mobile-trade-actions"
@@ -291,7 +329,9 @@ export function MobileTradeView() {
         <button
           type="button"
           onClick={() => openTicket("BUY")}
-          disabled={!tradingLive}
+          disabled={!entryAllowed}
+          aria-disabled={!entryAllowed}
+          data-testid="mobile-buy"
           className="flex-1 min-h-[48px] rounded bg-emerald-600 active:bg-emerald-500 disabled:opacity-40 text-white font-mono font-black text-sm uppercase tracking-wider flex items-center justify-center gap-1.5"
         >
           <TrendingUp className="w-4 h-4" /> Buy
@@ -299,7 +339,9 @@ export function MobileTradeView() {
         <button
           type="button"
           onClick={() => openTicket("SELL")}
-          disabled={!tradingLive}
+          disabled={!entryAllowed}
+          aria-disabled={!entryAllowed}
+          data-testid="mobile-sell"
           className="flex-1 min-h-[48px] rounded bg-terminal-orange active:bg-terminal-orangeHover disabled:opacity-40 text-black font-mono font-black text-sm uppercase tracking-wider flex items-center justify-center gap-1.5"
         >
           <TrendingDown className="w-4 h-4" /> Sell
