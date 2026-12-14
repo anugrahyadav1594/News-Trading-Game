@@ -70,6 +70,29 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
       (ticketDraft.intent === "SHORT_SELL" || ticketDraft.intent === "SELL_LONG" ? "SELL" : "BUY"),
   );
   const [priceType, setPriceType] = useState<OrderPriceType>("LIMIT");
+  /*
+   * Venue-wide SELL LIMIT availability. Read from the backend's own read-out so the
+   * ticket can disable the combination BEFORE the participant fills the form in; the
+   * backend refuses it either way, this is the visible half of that restriction.
+   */
+  const [sellLimitRestricted, setSellLimitRestricted] = useState<{ disabled: boolean; detail: string }>({
+    disabled: false,
+    detail: "",
+  });
+  useEffect(() => {
+    let cancelled = false;
+    exchangeApi
+      .orderRestrictions()
+      .then((r) => {
+        if (!cancelled) setSellLimitRestricted({ disabled: r.sellLimitDisabled, detail: r.detail });
+      })
+      .catch(() => {
+        /* a failed probe must never block the ticket; the backend still refuses */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [limitPrice, setLimitPrice] = useState<string>(ticketDraft.limitPrice);
   const [quantity, setQuantity] = useState<string>(ticketDraft.quantity);
   const [tif, setTif] = useState<"GTC" | "IOC" | "GTD">("GTC");
@@ -133,6 +156,10 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
    */
   const entryAllowed = isOrderEntryPermittedInStatus(status);
   const intentAllowed = entryAllowed;
+  // SELL + LIMIT is the one combination the venue can switch off while it investigates
+  // an execution issue. The backend refuses it with SELL_LIMIT_TEMPORARILY_DISABLED;
+  // this is the same rule surfaced in the ticket.
+  const sellLimitBlocked = sellLimitRestricted.disabled && action === "SELL" && priceType === "LIMIT";
 
   // Ask the server what this SELL means, instead of guessing from local state.
   useEffect(() => {
@@ -203,6 +230,16 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
     }
     if (qtyInt <= 0) {
       pushToast({ tone: "error", title: "Invalid Quantity", detail: "Enter a positive integer share quantity." });
+      return;
+    }
+    if (sellLimitBlocked) {
+      pushToast({
+        tone: "error",
+        title: "SELL LIMIT temporarily disabled",
+        detail:
+          sellLimitRestricted.detail ||
+          "SELL LIMIT orders are temporarily disabled. Use a SELL MARKET order instead.",
+      });
       return;
     }
 
@@ -324,6 +361,17 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
           })}
         </div>
 
+        {/* The restriction, said plainly, where the participant is choosing. */}
+        {action === "SELL" && sellLimitRestricted.disabled && (
+          <div className="flex items-start gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
+            <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+            <span>
+              {sellLimitRestricted.detail ||
+                "SELL LIMIT orders are temporarily disabled. Use a SELL MARKET order."}
+            </span>
+          </div>
+        )}
+
         {/* Price Type Toggle */}
         <div className="grid grid-cols-2 gap-1 bg-[#070A10] p-1 rounded border border-terminal-border font-mono">
           {(["LIMIT", "MARKET"] as const).map((pt) => (
@@ -331,6 +379,12 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
               key={pt}
               type="button"
               onClick={() => setPriceType(pt)}
+              disabled={pt === "LIMIT" && action === "SELL" && sellLimitRestricted.disabled}
+              title={
+                pt === "LIMIT" && action === "SELL" && sellLimitRestricted.disabled
+                  ? "SELL LIMIT is temporarily disabled"
+                  : undefined
+              }
               // `py-1` on a desk, a full 44 px touch target on a phone.
               className={`py-1 max-lg:min-h-[44px] rounded text-[11px] font-bold transition ${
                 priceType === pt

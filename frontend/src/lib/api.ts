@@ -460,6 +460,30 @@ export const exchangeApi = {
     };
   },
 
+  /*
+   * Venue-wide order-type availability, straight from the backend health read-out.
+   *
+   * The backend refuses a restricted order itself (HTTP 4xx, code
+   * SELL_LIMIT_TEMPORARILY_DISABLED); this call only lets the ticket say so BEFORE
+   * the participant fills the form in. A failure here must never block the ticket:
+   * if the probe fails we assume nothing is restricted and the backend still has
+   * the last word.
+   */
+  orderRestrictions: async (): Promise<{ sellLimitDisabled: boolean; detail: string }> => {
+    try {
+      const h = await request<{
+        order_restrictions?: { sell_limit?: { disabled?: boolean; detail?: string } };
+      }>("/api/v1/health");
+      const sel = h?.order_restrictions?.sell_limit;
+      return {
+        sellLimitDisabled: Boolean(sel?.disabled),
+        detail: String(sel?.detail || ""),
+      };
+    } catch {
+      return { sellLimitDisabled: false, detail: "" };
+    }
+  },
+
   // Games & Market
   listGames: async (): Promise<{ games: GameSummary[] }> => {
     const arr = await request<Array<Record<string, unknown>>>("/api/v1/games");

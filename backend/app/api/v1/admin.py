@@ -623,6 +623,30 @@ async def api_admin_surveillance(
     }
 
 
+@router.get("/system/order-restrictions")
+async def api_admin_order_restrictions(
+    admin: User = Depends(require_admin),
+) -> dict[str, Any]:
+    """Venue-wide order-type availability, as the engine is actually enforcing it.
+
+    The emergency SELL LIMIT switch is read from the process environment, so this
+    is the admin's view of the same value the order paths enforce -- not a cached
+    copy. If it says SELL LIMIT is disabled, a submission will be refused with
+    ``SELL_LIMIT_TEMPORARILY_DISABLED`` and any already-resting SELL LIMIT will be
+    held off the dealer path (left in the book, never cancelled).
+    """
+    from app.modules.scenarios.exchange import sell_limit_gate_state
+
+    state = sell_limit_gate_state()
+    return {
+        "order_restrictions": {"sell_limit": state},
+        # Straight from the environment variable an operator sets, so there is no
+        # ambiguity about how to lift it.
+        "activation_env": "EMERGENCY_DISABLE_SELL_LIMIT",
+        "enforced_by": "backend",
+    }
+
+
 @router.post("/games/{game_id}/emergency/stocks/{symbol}/toggle")
 async def api_admin_toggle_stock_trading(
     game_id: uuid.UUID,
