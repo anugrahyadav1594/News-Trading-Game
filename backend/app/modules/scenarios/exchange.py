@@ -663,10 +663,78 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
     orders = (await session.execute(select(Order).where(Order.game_id == game.id, Order.stock_id == stock.id,
         Order.status.in_([OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value])
     ).order_by(Order.sequence_num).with_for_update())).scalars().all()
+    if not orders:
+        return []
+
+    # ---- the accounts this pass needs, in four statements instead of four per order
+    #
+    # This loop used to call ``_accounts`` and ``_pool`` INSIDE itself: three
+    # ``FOR UPDATE`` reads for the order's participant, plus one more for the borrow
+    # pool, repeated for every resting order, every tick, on every instrument. With
+    # one resting order per participant that is five statements per order on the
+    # authoritative path -- and the per-tick statement count is what a tick's
+    # latency is made of (each is a full round trip, and adjacent ones pay a
+    # sequential fsync). Batched, the cost is four statements for the whole
+    # instrument no matter how many orders rest on it.
+    #
+    # The locks are the same locks, taken in the same order, so the canonical lock
+    # order and the transaction's isolation are untouched: the participant rows are
+    # read in participant-id order and the pool once, all under the per-instrument
+    # advisory lock the caller already holds. Nothing here can see a row the
+    # per-order reads would not have seen, because a submission for this instrument
+    # cannot be in flight while that advisory lock is held.
+    participant_ids = list({order.game_participant_id for order in orders})
+    portfolios = {
+        row.game_participant_id: row
+        for row in (
+            await session.execute(
+                select(PlayerPortfolio)
+                .where(PlayerPortfolio.game_participant_id.in_(participant_ids))
+                .order_by(PlayerPortfolio.game_participant_id)
+                .with_for_update()
+            )
+        ).scalars().all()
+    }
+    holdings = {
+        row.game_participant_id: row
+        for row in (
+            await session.execute(
+                select(PlayerStockHolding)
+                .where(
+                    PlayerStockHolding.game_participant_id.in_(participant_ids),
+                    PlayerStockHolding.stock_id == stock.id,
+                )
+                .order_by(PlayerStockHolding.game_participant_id)
+                .with_for_update()
+            )
+        ).scalars().all()
+    }
+    shorts_by_participant = {
+        row.game_participant_id: row
+        for row in (
+            await session.execute(
+                select(ShortPosition)
+                .where(
+                    ShortPosition.game_participant_id.in_(participant_ids),
+                    ShortPosition.stock_id == stock.id,
+                )
+                .order_by(ShortPosition.game_participant_id)
+                .with_for_update()
+            )
+        ).scalars().all()
+    }
+    pool = await _pool(session, game.id, stock.id)
+
     out: list[SimulatedTradeNotice] = []
     for order in orders:
-        pf, holding, short = await _accounts(session, order.game_participant_id, stock.id)
-        pool = await _pool(session, game.id, stock.id)
+        # Every participant that can hold a resting order on this instrument has a
+        # portfolio, holding and short row (they are created when the seat is
+        # initialised). ``_accounts`` used ``scalar_one`` and raised if that were
+        # ever untrue; keep the same guarantee so a missing row is still a loud
+        # failure rather than a silent skip.
+        pf = portfolios[order.game_participant_id]
+        holding = holdings[order.game_participant_id]
+        short = shorts_by_participant[order.game_participant_id]
         if order.expires_at is not None and order.expires_at <= now:
             await _release(session, order, game, stock, pf, holding, short, pool, "expired")
             previous_status = order.status

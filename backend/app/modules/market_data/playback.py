@@ -159,6 +159,47 @@ async def load_impact_fills(
     ]
 
 
+async def load_impact_fills_for_game(
+    session: AsyncSession, *, game: Game, now: datetime
+) -> dict[uuid.UUID, list[FlowFill]]:
+    """Every instrument's impact window in ONE statement, keyed by stock id.
+
+    ``load_impact_fills`` is a per-instrument read, and the authoritative tick called
+    it once per instrument per second: five round trips a tick at five instruments,
+    on the path that decides the price. The window is a game-wide fact, so it is
+    fetched game-wide and split in memory.
+
+    Ordering is preserved (``executed_at``), because the decayed net flow depends on
+    the sequence, and an instrument with no fills in the window is simply absent --
+    exactly what the per-instrument read returned as an empty list.
+    """
+    from app.models.order import OrderExecution
+
+    since = now - timedelta(seconds=IMPACT_WINDOW_SEC)
+    rows = (
+        await session.execute(
+            select(
+                OrderExecution.stock_id,
+                OrderExecution.side,
+                OrderExecution.quantity,
+                OrderExecution.executed_at,
+            )
+            .where(
+                OrderExecution.game_id == game.id,
+                OrderExecution.executed_at >= since,
+                OrderExecution.executed_at <= now,
+            )
+            .order_by(OrderExecution.executed_at)
+        )
+    ).all()
+    grouped: dict[uuid.UUID, list[FlowFill]] = {}
+    for stock_id, side, qty, executed_at in rows:
+        grouped.setdefault(stock_id, []).append(
+            FlowFill(side=str(side), quantity=int(qty), executed_at=executed_at)
+        )
+    return grouped
+
+
 # ---------------------------------------------------------------------------
 # Context loading
 # ---------------------------------------------------------------------------
@@ -809,6 +850,7 @@ async def playback_stock(
     reference_row: MarketReferencePrice | None = None,
     persist: bool = True,
     prefetched_candles: dict[int, Any] | None = None,
+    impact_fills: list[FlowFill] | None = None,
 ) -> PlaybackResult:
     """Resolve every due candle, persist it, and return the provisional candle.
 
@@ -1062,9 +1104,14 @@ async def playback_stock(
     # the reference, so the historical series stays immutable no matter how much
     # a participant trades.
     reference_price = market_price
+    # ``impact_fills`` may be supplied by the caller, which already fetched the whole
+    # game's decay window in one statement. Falling back to the per-instrument read
+    # keeps every existing caller working unchanged.
+    if impact_fills is None:
+        impact_fills = await load_impact_fills(session, game=game, stock=stock, now=now)
     live_quote = compute_live_price(
         reference_price=reference_price,
-        fills=await load_impact_fills(session, game=game, stock=stock, now=now),
+        fills=impact_fills,
         now=now,
         reference_flow=reference_flow_quantity(
             dataset_volume=source_volume_value or 0,

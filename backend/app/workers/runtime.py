@@ -60,10 +60,12 @@ from app.modules.market_data.audit import (
     worker_identity,
 )
 from app.modules.observability.trading_events import replay_anomaly, source_gap
+from app.modules.market_data.configure import mapped_instruments
 from app.modules.market_data.diagnostics import ReplayObservation, classify
 from app.modules.market_data.playback import (
     CANDLE_INTERVAL_SEC,
     CANDLE_UPDATE_SEC,
+    load_impact_fills_for_game,
     market_elapsed_seconds,
     playback_stock,
     snapshot_payload,
@@ -464,14 +466,18 @@ class BackgroundEngineLoops:
                 # is taken after the locks are held and the tick cannot act on
                 # pre-lock data (the connection runs READ COMMITTED, which also
                 # re-snapshots for each later statement).
-                for stock_id in (
+                locked_stocks = (
                     await session.execute(
-                        select(Stock.id)
+                        select(Stock)
                         .where(Stock.game_id == gid)
                         .order_by(Stock.symbol)
                     )
-                ).scalars().all():
-                    await acquire_stock_matching_lock(session, gid, stock_id)
+                ).scalars().all()
+                # ``order_by(Stock.symbol)`` is what makes the advisory-lock ORDER
+                # canonical, so it is kept exactly: symbols are locked alphabetically,
+                # never in an order that depends on insertion or on this process.
+                for stock in locked_stocks:
+                    await acquire_stock_matching_lock(session, gid, stock.id)
                 t = mark("lock_stocks", t)
 
                 # The clock can advance the phase and touch game columns, so read it
@@ -488,13 +494,11 @@ class BackgroundEngineLoops:
                 t = mark("load_game", t)
 
                 if game.status in (GameStatus.MAIN_TRADING.value, GameStatus.SHORT_SETTLEMENT.value):
-                    stocks = (
-                        await session.execute(
-                            select(Stock)
-                            .where(Stock.game_id == gid)
-                            .order_by(Stock.symbol)
-                        )
-                    ).scalars().all()
+                    # ``stocks`` is already loaded above, before the advisory locks were
+                    # taken, and nothing between there and here can change it: the lock
+                    # loop only locks what that same statement returned. Re-selecting the
+                    # identical rows was one statement per game per second for nothing.
+                    stocks = locked_stocks
 
                     # The price strip needs the instrument, its reference row, its
                     # borrow pool and its profile. Load them in one pass and hand
@@ -539,8 +543,19 @@ class BackgroundEngineLoops:
                             )
                         ).scalars().all()
                     }
+                    # Which instruments this game replays from a dataset. Resolved once
+                    # for the whole game: the pricing engine asked per instrument, twice
+                    # per instrument, every second -- for a mapping that cannot change
+                    # during a session.
+                    mapped_stock_ids = await mapped_instruments(session, gid)
                     t = mark("lock_refs", t)
 
+                    # The executed-flow window that moves every live price, in one
+                    # statement for the whole game instead of one per instrument per
+                    # second. It is the same window for all of them.
+                    impact_fills = await load_impact_fills_for_game(
+                        session, game=game, now=now
+                    )
                     market_sec = market_elapsed_seconds(game, now)
                     # One pass over the recent trade tape for every instrument,
                     # instead of three trade queries per instrument below.
@@ -566,6 +581,7 @@ class BackgroundEngineLoops:
                             session, game=game, stock=st, ref_row=ref, now=now,
                             quote_anchor=None, sync_history=False,
                             trade_aggregates=trade_aggregates,
+                            dataset_backed=st.id in mapped_stock_ids,
                         )
                         if self.metrics.leader:
                             t = mark("metrics_pre", t)
@@ -613,6 +629,7 @@ class BackgroundEngineLoops:
                             elapsed_sec=market_sec,
                             now=now,
                             reference_row=ref,
+                            impact_fills=impact_fills.get(st.id, []),
                         )
                         if self.metrics.leader:
                             t = mark("replay", t)
@@ -656,6 +673,7 @@ class BackgroundEngineLoops:
                             session, game=game, stock=st, ref_row=ref,
                             now=now, quote_anchor=quote_anchor_px,
                             sync_history=False, trade_aggregates=trade_aggregates,
+                            dataset_backed=st.id in mapped_stock_ids,
                         )
                         if self.metrics.leader:
                             t = mark("metrics_post", t)
@@ -853,7 +871,10 @@ class BackgroundEngineLoops:
             # ledger is already bounded by retention, so this only has to KEEP it that
             # way, and the two statements a prune costs (SELECT the cutoff, DELETE) do
             # not belong on the critical path of a live tick.
-            if replay_tick % REPLAY_AUDIT_PRUNE_EVERY == 0:
+            # ``replay_tick`` is 0 for the whole of the first candle, and 0 % N is 0 for
+            # every N, so the guard below has to exclude it or the ledger is pruned on
+            # every tick of the first ten seconds.
+            if replay_tick > 0 and replay_tick % REPLAY_AUDIT_PRUNE_EVERY == 0:
                 await prune(session, game_id=game.id, stock_id=stock.id)
         except Exception:  # noqa: BLE001 - diagnostics must never stop the tape
             logger.exception(

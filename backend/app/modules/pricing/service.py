@@ -157,6 +157,10 @@ async def apply_released_news_to_market(*_args, **_kwargs):
 
 
 
+#: Newest prints per instrument that the rolling-volatility window uses.
+VOLATILITY_LOOKBACK = 25
+
+
 async def load_trade_aggregates(
     session: AsyncSession, *, game: Game, window_sec: int
 ) -> dict[uuid.UUID, tuple]:
@@ -178,11 +182,27 @@ async def load_trade_aggregates(
             .group_by(Trade.stock_id)
         )
     ).all()
+    # The rolling-volatility window: the newest ``VOLATILITY_LOOKBACK`` prints per
+    # instrument. It used to be fetched as the ENTIRE trade tape of the game and then
+    # truncated in Python to 25 rows per instrument, so this statement's cost grew
+    # with every trade of the session and the tick got slower the longer a game ran.
+    # A row-numbered window asks the database for the 25 rows it actually uses.
+    windowed = (
+        select(
+            Trade.stock_id.label("stock_id"),
+            Trade.price.label("price"),
+            func.row_number()
+            .over(partition_by=Trade.stock_id, order_by=desc(Trade.trade_seq))
+            .label("rn"),
+        )
+        .where(Trade.game_id == game.id)
+        .subquery()
+    )
     recent_rows = (
         await session.execute(
-            select(Trade.stock_id, Trade.price)
-            .where(Trade.game_id == game.id)
-            .order_by(Trade.stock_id, desc(Trade.trade_seq))
+            select(windowed.c.stock_id, windowed.c.price)
+            .where(windowed.c.rn <= VOLATILITY_LOOKBACK)
+            .order_by(windowed.c.stock_id, desc(windowed.c.rn))
         )
     ).all()
     aggregates: dict[uuid.UUID, list] = {}
@@ -190,7 +210,7 @@ async def load_trade_aggregates(
         aggregates[stock_id] = [notional, qty, []]
     for stock_id, price in recent_rows:
         bucket = aggregates.setdefault(stock_id, [ZERO, 0, []])
-        if len(bucket[2]) < 25:  # rolling volatility window
+        if len(bucket[2]) < VOLATILITY_LOOKBACK:  # rolling volatility window
             bucket[2].append(price)
     return {key: (value[0], value[1], value[2]) for key, value in aggregates.items()}
 
@@ -235,6 +255,7 @@ async def recompute_stock_market_metrics(
     quote_anchor: Decimal | None = None,
     sync_history: bool = False,
     trade_aggregates: dict[uuid.UUID, tuple] | None = None,
+    dataset_backed: bool | None = None,
 ) -> MarketReferencePrice:
     """
     Update Best Bid/Ask, Trailing Window VWAP, Realized Volatility and the Official
@@ -291,7 +312,13 @@ async def recompute_stock_market_metrics(
     # then to the bare player-order book, which in a one-seat game is empty: no
     # bid, no ask, and every market order cancelled. Branch 2 is what makes a
     # dataset-mapped tournament tradable without a synthetic scenario.
-    dataset_backed = await instrument_uses_market_data(session, game.id, stock.id)
+    # ``dataset_backed`` may be supplied by the caller. The authoritative tick already
+    # knows which instruments are dataset-driven -- it resolves the whole game once --
+    # and this point read used to run twice per instrument per second regardless.
+    # Passing it in removes two statements per instrument from the tick's budget
+    # without changing a single decision here: ``None`` means "not known, go and ask".
+    if dataset_backed is None:
+        dataset_backed = await instrument_uses_market_data(session, game.id, stock.id)
     scenario_backed = game.scenario_id is not None and game.trajectory_generated_at is not None
     if quote_anchor is not None or dataset_backed or scenario_backed:
         scenario = await _scenario_row(session, game.scenario_id)
@@ -432,7 +459,10 @@ async def recompute_stock_market_metrics(
     # the chart is drawn from the 10 s candle tape, and these two rows per
     # instrument were 10 of the ~130 statements a tick issued.
     if not sync_history:
-        ref_row.updated_at = ts
+        # ``updated_at`` was assigned again here. It is already set above, and the
+        # duplicate assignment made SQLAlchemy emit a SECOND UPDATE for the row on the
+        # next flush (one carrying every column, one carrying only this one). One
+        # extra round trip per instrument per tick, for a value that had not changed.
         return ref_row
     candle_px = to_dec(latest_trade_price) if latest_trade_price is not None else ref_row.last_traded_price
     for interval_sec in (5, 60):

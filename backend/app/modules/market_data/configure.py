@@ -329,6 +329,7 @@ __all__ = [
     "describe_assignment",
     "mapping_for_instrument",
     "instrument_uses_market_data",
+    "mapped_instruments",
     "split_limits",
     "unreviewed_continuity_blocks",
 ]
@@ -353,3 +354,27 @@ async def instrument_uses_market_data(
             .limit(1)
         )
     ).scalar_one_or_none() is not None
+
+
+async def mapped_instruments(
+    session: AsyncSession, game_id: uuid.UUID
+) -> set[uuid.UUID]:
+    """The dataset-backed instruments of a game, in ONE statement.
+
+    ``instrument_uses_market_data`` is a single-instrument point read, and the
+    authoritative tick called it once per instrument per second -- and twice, once
+    from each ``recompute_stock_market_metrics`` call -- for a fact that does not
+    change during a session. Batch it before the tick's per-instrument loop and the
+    whole game costs one query.
+    """
+    return set(
+        (
+            await session.execute(
+                select(GameStockMarketData.stock_id)
+                .where(GameStockMarketData.game_id == game_id)
+                .distinct()
+            )
+        )
+        .scalars()
+        .all()
+    )
