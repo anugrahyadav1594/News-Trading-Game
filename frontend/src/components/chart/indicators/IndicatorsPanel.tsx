@@ -95,8 +95,20 @@ export function IndicatorsPanel({ variant = "inline" }: { variant?: IndicatorsPa
 
   return (
     <section
-      className="relative bg-terminal-panel border border-terminal-border rounded overflow-hidden"
+      /*
+       * `overflow-hidden` here is what gives this section an automatic minimum size of ZERO as
+       * a flex item (CSS Flexbox §4.5), so in a flex column it shrinks and clips its content.
+       * On the desk that is fine and intentional: the section is a bounded card whose
+       * catalogue has its own 280 px scroll box. In the SHEET there is nothing to clip — the
+       * body is the scroller — so the clipping is dropped there and the content grows to its
+       * natural height, letting the participant scroll past the active list into every
+       * category.
+       */
+      className={`relative bg-terminal-panel border border-terminal-border rounded ${
+        dense ? "" : "overflow-hidden"
+      }`}
       data-testid="indicators-panel"
+      data-variant={variant}
       aria-label="Indicators"
     >
       <div className="flex items-center justify-between px-3 py-1.5 border-b border-terminal-border">
@@ -187,7 +199,19 @@ export function IndicatorsPanel({ variant = "inline" }: { variant?: IndicatorsPa
         nesting a second scroll region inside it would trap a finger's flick in the smaller
         one and make the active list feel unreachable.
       */}
-      <div className={dense ? "" : "max-h-[280px] overflow-y-auto"} data-testid="indicator-catalogue">
+      {/*
+        Desktop: a bounded 280 px scroll box, because the sidebar column also holds Market
+        Watch and Chart Drawings and the column must not grow without limit.
+        Sheet: NO scroll box and NO max-height — the catalogue grows to its full natural
+        height inside the sheet body, which is the single vertical scroll owner. Nesting a
+        second scroller here would trap a finger's flick in the catalogue and leave the active
+        list feeling unreachable.
+      */}
+      <div
+        className={dense ? "" : "max-h-[280px] overflow-y-auto"}
+        data-testid="indicator-catalogue"
+        data-scroll-owner={dense ? "sheet-body" : "self"}
+      >
         {groups.length === 0 && (
           <p className="px-2.5 py-4 text-center text-[11px] text-terminal-muted">No indicator matches “{query}”.</p>
         )}

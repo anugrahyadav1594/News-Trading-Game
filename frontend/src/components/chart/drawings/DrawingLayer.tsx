@@ -55,6 +55,7 @@ import {
 } from "@/lib/drawings/hitTest";
 import { CANDLE_RECORD_EPOCH as CANDLE_EPOCH, SECONDS_PER_CANDLE as CANDLE_SECONDS } from "@/lib/format";
 import type { Drawing, DrawingTool } from "@/lib/drawings/types";
+import { MOBILE_CHART_TOUCH_ACTION } from "@/lib/chartTouch";
 
 /** What the parent needs from the overlay besides rendering. */
 export interface DrawingLayerHandle {
@@ -83,6 +84,19 @@ export interface DrawingLayerProps {
   /** The tool was consumed (completed or cancelled): the parent may disarm it. */
   onToolConsumed: () => void;
   onInteractionChange?: (state: InteractionState) => void;
+  /**
+   * Opt-in touch contract for the phone layout (see the note above the returned element).
+   *
+   * When true the overlay declares the phone chart's touch contract in cursor mode
+   * (`MOBILE_CHART_TOUCH_ACTION` — vertical axis to the page, horizontal and pinch to the
+   * chart), so a vertical finger swipe scrolls the PAGE instead of being consumed by the
+   * overlay. In DRAWING mode it declares `touch-action: none`, because while a tool is armed
+   * every gesture is an anchor.
+   *
+   * Omitted on the desktop, where there is no touch contract to declare and the value stays
+   * `auto` (the platform default) exactly as before.
+   */
+  mobileTouchScroll?: boolean;
 }
 
 /**
@@ -149,6 +163,7 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
     onEditEnd,
     onToolConsumed,
     onInteractionChange,
+    mobileTouchScroll = false,
   },
   ref,
 ) {
@@ -629,19 +644,51 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
     [size.width, size.height],
   );
 
+  /*
+   * TOUCH OWNERSHIP.
+   *
+   * `pointer-events: auto` on the SVG (so a drawing can be CLICKED, which is what this overlay
+   * is for) has a consequence on a phone: the browser asks the nearest element with an
+   * explicit `touch-action` before it decides whether a finger drag scrolls the page. Without
+   * one, a touch that starts on this overlay goes to the default `auto` — the overlay's
+   * pointer handlers get it and the PAGE DOES NOT SCROLL. Since the overlay covers the whole
+   * chart, that silently made the Trading Floor unscrollable over the candles.
+   *
+   * The value keeps the vertical single-finger axis with the browser and leaves the rest
+   * here: horizontal drags pan history, and two-finger gestures stay deliverable so the
+   * library's own pinch handler (a non-passive `touchmove` that calls `preventDefault`)
+   * still zooms. So in cursor mode a vertical swipe scrolls the page while horizontal and
+   * pinch still reach the chart underneath.
+   *
+   * In DRAWING mode it switches to `none`, which is the honest declaration: while a tool is
+   * armed every gesture is an anchor, and letting the page scroll out from under a stroke in
+   * progress would break the placement. That is scoped to an armed tool on the phone — it is
+   * not a global opt-out, and cursor mode (the default) always scrolls.
+   *
+   * NO `preventDefault` was added for this, and none was removed: the handlers already call it
+   * only when they act (an anchor is placed, a hit selects, a drag is in flight) and return
+   * immediately on a miss, which is the rule the pointer contract above depends on.
+   */
+  const touchAction = mobileTouchScroll
+    ? interaction.mode === "DRAWING"
+      ? "none"
+      : MOBILE_CHART_TOUCH_ACTION
+    : undefined;
+
   return (
     <div
       ref={hostRef}
       className="absolute inset-0 z-10"
-      style={{ pointerEvents: "none" }}
+      style={{ pointerEvents: "none", touchAction }}
       data-testid="drawing-layer"
       data-mode={interaction.mode}
+      data-touch-action={touchAction ?? "auto"}
     >
       <svg
         width={size.width}
         height={size.height}
         viewBox={`0 0 ${Math.max(1, size.width)} ${Math.max(1, size.height)}`}
-        style={{ pointerEvents: "auto", cursor, display: "block" }}
+        style={{ pointerEvents: "auto", cursor, display: "block", touchAction }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}

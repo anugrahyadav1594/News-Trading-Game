@@ -33,6 +33,17 @@ export interface DrawingSurfaceProps {
   /** Chart height, so the overlay and the mobile sheet can size themselves. */
   height: number;
   intervalSec?: number;
+  /**
+   * Opt-in phone touch contract for the drawing overlay: `pan-y pinch-zoom` in cursor mode so a
+   * vertical swipe scrolls the page while the chart keeps horizontal panning and two-finger
+   * zoom, and `none` while a tool is armed. See `DrawingLayer` for why pinch must stay in the
+   * value.
+   *
+   * The overlay covers the whole chart and accepts pointer events (it has to, or a drawing
+   * could never be clicked). Without an explicit `touch-action` a finger drag that starts on
+   * it is consumed by the overlay and the page cannot be scrolled over the candles.
+   */
+  mobileTouchScroll?: boolean;
 }
 
 /** Where the toolbar goes (a slot the host renders) versus the overlay itself. */
@@ -90,7 +101,13 @@ export function cycleSelection(
  * Hook form so the host can place the toolbar and the overlay in different parts of its
  * own layout without this module dictating the host's JSX.
  */
-export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: DrawingSurfaceProps): DrawingHandle {
+export function useDrawingSurface({
+  chart,
+  series,
+  height,
+  intervalSec = 10,
+  mobileTouchScroll = false,
+}: DrawingSurfaceProps): DrawingHandle {
   const controller = useDrawings();
   /*
    * Tool / selection / panel visibility live in a dedicated UI store, not here: the
@@ -385,6 +402,7 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
       onAnchorsPreview={controller.previewAnchors}
       onEditEnd={controller.editEnd}
       onToolConsumed={onToolConsumed}
+      mobileTouchScroll={mobileTouchScroll}
     />
   );
 

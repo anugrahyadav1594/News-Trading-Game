@@ -527,9 +527,26 @@ export function MobileTradeView() {
         bodyClassName="px-1 pt-1 pb-2 overflow-x-hidden"
         testId="mobile-indicators-sheet"
       >
-        <div className="h-[72dvh] flex flex-col" data-testid="mobile-indicators-sheet-body">
-          <IndicatorsPanel variant="sheet" />
-        </div>
+        {/*
+          THE SHEET BODY IS THE ONE SCROLL OWNER — so the panel must GROW INTO it, not be
+          squeezed into a box.
+
+          This used to be wrapped in `<div className="h-[72dvh] flex flex-col">`, and that one
+          class was the entire scrolling bug:
+
+            * `h-[72dvh]` is a FIXED height. The body's content could therefore never exceed
+              its own visible height, so `overflow-y: auto` on the body had nothing to scroll;
+            * the panel was a flex item inside that fixed-height column and carries
+              `overflow-hidden`, which resolves its automatic minimum size to 0 (CSS Flexbox
+              §4.5) — so it SHRANK to the 72dvh box and clipped the catalogue. The categories
+              below the fold were not merely unscrollable, they were cut off.
+
+          Removing the wrapper lets the catalogue grow to its natural height inside the
+          scrolling body. No fixed dvh is needed: `MobileSheet` already caps the sheet at
+          `92dvh` and gives the body `flex-1 min-h-0`, which is the deterministic height the
+          brief asks for — header first, content in the remainder, safe area respected.
+        */}
+        <IndicatorsPanel variant="sheet" />
       </MobileSheet>
     </div>
   );

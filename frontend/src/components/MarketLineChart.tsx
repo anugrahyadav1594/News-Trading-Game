@@ -21,6 +21,7 @@ import {
 } from "@/lib/chartViewport";
 import type { CandleBar, CandleWindow } from "@/types/exchange";
 import { useDrawingSurface } from "@/components/chart/drawings/DrawingSurface";
+import { MOBILE_CHART_TOUCH_ACTION } from "@/lib/chartTouch";
 import { useIndicatorCharts } from "@/components/chart/indicators/useIndicatorCharts";
 import { useIndicatorStore } from "@/store/indicatorStore";
 import type { OhlcvBar } from "@/lib/indicators/types";
@@ -143,6 +144,7 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
     chart: chartHandle?.chart ?? null,
     series: chartHandle?.series ?? null,
     height,
+    mobileTouchScroll,
   });
 
   const selectedSymbol = useTerminalStore((s) => s.selectedSymbol);
@@ -861,7 +863,35 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
         */}
         <div className="w-full" style={{ height }}>
           <div className="relative w-full" style={{ height }}>
-            <div ref={containerRef} className="w-full" style={{ height }} />
+            {/*
+              The same touch contract the overlay declares, applied to the element the canvas
+              lives in. `touch-action` is resolved on the element under the finger and inherited
+              by its descendants, so this is what tells the browser that a VERTICAL drag over
+              the candles belongs to the page.
+
+              Why it is needed on top of `handleScroll.vertTouchDrag: false`: the library's
+              own `preventDefault` is decided by a 5 px Manhattan threshold using the RAW
+              offsets, while its vertical/horizontal classification halves the horizontal one
+              (`xOffset * 0.5`). A diagonal drag can therefore be classified horizontal, fall
+              through to `processTouchEvent`, and `preventDefault` the touchmove — which
+              cancels the page scroll even though vertical dragging is "disabled". Only an
+              explicit `touch-action` takes that decision away from the JS entirely.
+
+              The value is `pan-y pinch-zoom`, NOT `pan-y` alone. `pan-y` by itself would hand
+              every two-finger gesture to the browser as a (disallowed) pinch and the
+              library's zoom would stop working: its pinch handler is its OWN non-passive
+              `touchmove` listener that calls `preventDefault` and scales by the finger
+              distance — it never asks for native pinch-zoom. `pinch-zoom` keeps two-finger
+              gestures deliverable and cancelable, so that handler still runs and still wins.
+              Nothing in the value re-enables horizontal *page* scrolling, which is why
+              history panning on the chart is untouched.
+            */}
+            <div
+              ref={containerRef}
+              className="w-full"
+              style={{ height, touchAction: mobileTouchScroll ? MOBILE_CHART_TOUCH_ACTION : undefined }}
+              data-testid="chart-canvas-host"
+            />
             {/*
               The chart's own state, so "empty" is never ambiguous. Before the fix an
               empty series looked exactly like a loaded one, which is how a switch could
@@ -946,7 +976,10 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
                 // viewport is untouched; a vertical finger drag is left to the page, for the
                 // same reason as `vertTouchDrag: false` above.
                 className="w-full"
-                style={{ height: paneHeight ?? 110 }}
+                // Each pane is its own Lightweight Charts instance with its own canvas, so
+                // each needs the contract independently: a swipe that begins over a pane must
+                // scroll the page exactly like one over the candles.
+                style={{ height: paneHeight ?? 110, touchAction: mobileTouchScroll ? MOBILE_CHART_TOUCH_ACTION : undefined }}
                 data-testid={`indicator-pane-${instance.kind.toLowerCase()}`}
               />
             </div>
