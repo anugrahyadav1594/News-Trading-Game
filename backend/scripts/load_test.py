@@ -617,15 +617,30 @@ def render(results: list[dict], meta: dict) -> str:
         "",
         "## Replay tick (the engine's own instrumentation)",
         "",
-        "| Participants | Ticks | period p50/p95 ms | work p50/p95 ms | overruns | wall s |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Participants | Ticks | period p50/p95 ms | work p50/p95 ms | overruns | wall s "
+        "| SQL stmts/tick | SQL ms/tick | SQL share of work |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in results:
         t = row["tick"]
+        sql = t.get("sql") or {}
         lines.append(
             f"| {row['participants']} | {t['count']} | {t['period_ms']['p50']}/{t['period_ms']['p95']} "
-            f"| {t['work_ms']['p50']}/{t['work_ms']['p95']} | {t['overruns']} | {t['harness_wall_sec']} |"
+            f"| {t['work_ms']['p50']}/{t['work_ms']['p95']} | {t['overruns']} | {t['harness_wall_sec']} "
+            f"| {sql.get('statements_per_tick', '-')} | {sql.get('sql_ms_per_tick', '-')} "
+            f"| {sql.get('sql_share_of_work_pct', '-')}% |"
         )
+    lines += [
+        "",
+        "`SQL stmts/tick` and `SQL ms/tick` come from a `before/after_cursor_execute`",
+        "listener on the engine during the measured ticks -- every statement the tick",
+        "issues, counted and timed. A tick's latency is made of its round trips: each",
+        "statement pays a round trip and the previous one's sequential fsync, so a",
+        "statement count that grows with participants (it once did: 206 / 305 / 507 at",
+        "25 / 50 / 100 seats) is a tick whose cost scales with the number of people in",
+        "the game. It should be flat in the participant count, because the work is",
+        "per-instrument, not per-participant.",
+    ]
     lines += [
         "",
         "The tick target is a 1000 ms period. `work p95` is the number that matters: if it",
