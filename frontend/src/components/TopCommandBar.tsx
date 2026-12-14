@@ -32,17 +32,18 @@
 import React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Activity, History, LayoutGrid, LogOut, Shield, Wallet } from "lucide-react";
+import { Activity, BarChart3, History, LayoutGrid, LogOut, Shield, Wallet } from "lucide-react";
 import { useAuthStore } from "@/store/authStore";
 import { type PlayerTab, useTerminalStore } from "@/store/terminalStore";
 
 /**
- * Exactly four destinations. Order matches the mobile bottom bar so the two layouts
- * teach the same map.
+ * The DESKTOP destinations, in order: Lobby, Trading Floor, Stock Profile, Account
+ * Summary, Order History.
  *
- * "Stock Profile" used to be a fifth: it re-rendered the chart, the book, the ticket and
- * the borrow pool that already exist on the Trading Floor, and its factor matrix read
- * frontend keys the backend never emits, so it always showed zeros. Removed.
+ * `shortLabel` is carried for the benefit of any compact rendering of this list, but the
+ * phone does NOT map this array — `MobileTabBar` owns `MOBILE_NAV_ITEMS` so that the
+ * desktop nav can differ from the phone rail. Stock Profile is desktop-only: the phone
+ * already has its own instrument surface and must not gain a fifth tab.
  */
 export const NAV_ITEMS: Array<{
   id: PlayerTab;
@@ -52,6 +53,7 @@ export const NAV_ITEMS: Array<{
 }> = [
   { id: "LOBBY", label: "Lobby", shortLabel: "Lobby", icon: LayoutGrid },
   { id: "TERMINAL", label: "Trading Floor", shortLabel: "Trade", icon: Activity },
+  { id: "STOCK_DETAIL", label: "Stock Profile", shortLabel: "Profile", icon: BarChart3 },
   { id: "PORTFOLIO", label: "Account Summary", shortLabel: "Account", icon: Wallet },
   { id: "HISTORY", label: "Order History", shortLabel: "Orders", icon: History },
 ];

@@ -1,14 +1,17 @@
 /**
- * The four-screen architecture, pinned as structure.
+ * The screen map, pinned as structure — and the fence between the two layouts.
  *
- * The brief's navigation decisions are easy to undo by accident — a nav array entry, a
- * `PlayerTab` union member, or one conditional render is enough to bring a screen back.
- * These assertions are on the real modules and the real components, so they fail at the
- * moment a removed destination reappears.
+ * TWO NAVIGATIONS, TWO LISTS. These are easy to conflate by accident: one nav array
+ * entry, one `PlayerTab` union member, or one conditional render changes what a screen
+ * looks like. The architecture as it now stands is deliberately ASYMMETRIC:
  *
- * What is deliberately NOT asserted here: that the backend kept its company-profile
- * model. That is a Python concern and is covered by `backend/tests` and by the
- * `no_news_or_scenario_surface` guard's sibling checks; the frontend cannot import it.
+ *   * desktop — five destinations, including **Stock Profile**;
+ *   * phone   — four tabs, and Stock Profile is not one of them.
+ *
+ * That asymmetry is the whole point of this file's second half. `MobileTabBar` used to
+ * map the desktop's `NAV_ITEMS`, which meant any desktop navigation change silently
+ * edited the phone rail. It now owns `MOBILE_NAV_ITEMS`, and these tests fail if that
+ * coupling is ever reintroduced.
  */
 
 import React from "react";
@@ -62,21 +65,59 @@ afterEach(() => {
 const render = (node: React.ReactNode) => act(() => root.render(node));
 const buttons = () => Array.from(container.querySelectorAll("button"));
 
-describe("exactly four participant destinations", () => {
-  it("declares four nav items and no Stock Profile", () => {
-    expect(NAV_ITEMS).toHaveLength(4);
-    expect(NAV_ITEMS.map((item) => item.id)).toEqual(["LOBBY", "TERMINAL", "PORTFOLIO", "HISTORY"]);
-    expect(NAV_ITEMS.some((item) => /stock/i.test(item.label))).toBe(false);
+describe("five desktop destinations, four mobile tabs", () => {
+  it("declares five desktop nav items, with Stock Profile third", () => {
+    expect(NAV_ITEMS).toHaveLength(5);
+    expect(NAV_ITEMS.map((item) => item.id)).toEqual([
+      "LOBBY",
+      "TERMINAL",
+      "STOCK_DETAIL",
+      "PORTFOLIO",
+      "HISTORY",
+    ]);
+    expect(NAV_ITEMS.map((item) => item.label)).toEqual([
+      "Lobby",
+      "Trading Floor",
+      "Stock Profile",
+      "Account Summary",
+      "Order History",
+    ]);
   });
 
-  it("renders four desktop nav buttons, in order", () => {
+  it("renders five desktop nav buttons, in order", () => {
     render(<TopCommandBar />);
     const nav = container.querySelector('nav[aria-label="Primary"]')!;
-    expect(nav.querySelectorAll("button")).toHaveLength(4);
+    expect(nav.querySelectorAll("button")).toHaveLength(5);
     expect(nav.textContent).toContain("Lobby");
     expect(nav.textContent).toContain("Trading Floor");
+    expect(nav.textContent).toContain("Stock Profile");
     expect(nav.textContent).toContain("Account Summary");
     expect(nav.textContent).toContain("Order History");
+  });
+
+  it("keeps the mobile rail at exactly four tabs, without Stock Profile", () => {
+    render(<MobileTabBar />);
+    const nav = container.querySelector('[data-testid="mobile-tab-bar"]')!;
+    expect(nav.querySelectorAll("button")).toHaveLength(4);
+    expect(container.querySelector('[data-testid="mobile-tab-stock_detail"]')).toBeNull();
+    expect(nav.textContent).not.toMatch(/Stock Profile|Profile/i);
+  });
+
+  it("does not derive the mobile rail from the desktop nav array", async () => {
+    // The coupling that used to exist: an import of the desktop nav array into
+    // MobileTabBar, then `NAV_ITEMS.map`. If it comes back, a fifth desktop destination
+    // becomes a fifth phone tab without anyone deciding to change the phone.
+    //
+    // Asserted on the IMPORT and the MAPPING, not on the bare word: the file legitimately
+    // mentions `NAV_ITEMS` in the comment that explains why it is not used.
+    const { readFileSync } = await import("node:fs");
+    const source = readFileSync(resolve(SRC, "components/MobileTabBar.tsx"), "utf8");
+    const importsDesktopNav = /import\s*\{[^}]*NAV_ITEMS[^}]*\}\s*from/.test(source);
+    expect(importsDesktopNav).toBe(false);
+    expect(source).not.toContain("components/TopCommandBar");
+    // It maps its own list, not the desktop's.
+    expect(source).toContain("{MOBILE_NAV_ITEMS.map(");
+    expect(source).toContain("MOBILE_NAV_ITEMS: Array<{");
   });
 
   it("renders four mobile tabs, with the short labels", () => {
@@ -122,21 +163,33 @@ describe("exactly four participant destinations", () => {
   });
 });
 
-describe("Stock Profile is gone as a screen", () => {
-  it("keeps no Stock Detail view module", () => {
-    expect(existsSync(resolve(SRC, "components/views/StockDetailView.tsx"))).toBe(false);
+describe("Stock Profile is restored as a desktop screen", () => {
+  it("ships the Stock Detail view module again", () => {
+    expect(existsSync(resolve(SRC, "components/views/StockDetailView.tsx"))).toBe(true);
   });
 
-  it("keeps no STOCK_DETAIL render branch in the terminal page", async () => {
+  it("renders it from a desktop-gated branch in the terminal page", async () => {
     const { readFileSync } = await import("node:fs");
     const page = readFileSync(resolve(SRC, "app/terminal/page.tsx"), "utf8");
-    expect(page).not.toContain("STOCK_DETAIL");
-    expect(page).not.toContain("StockDetailView");
+    expect(page).toContain("STOCK_DETAIL");
+    expect(page).toContain("StockDetailView");
+    // Gated for the narrow layout, so a stale persisted tab cannot draw it on a phone.
+    expect(page).toMatch(/STOCK_DETAIL[\s\S]{0,120}hidden lg:block/);
   });
 
-  it("never renders a Stock Profile label anywhere in the shell", () => {
+  it("labels it Stock Profile in the desktop nav", () => {
     render(<TopCommandBar />);
-    expect(container.textContent).not.toMatch(/Stock Profile/i);
+    const nav = container.querySelector('nav[aria-label="Primary"]')!;
+    expect(nav.textContent).toMatch(/Stock Profile/i);
+  });
+
+  it("is reachable from the desktop nav and moves the shared selection", () => {
+    render(<TopCommandBar />);
+    const profile = buttons().find((b) => (b.textContent ?? "").includes("Stock Profile"))!;
+    act(() => {
+      profile.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(useTerminalStore.getState().activeTab).toBe("STOCK_DETAIL");
   });
 });
 

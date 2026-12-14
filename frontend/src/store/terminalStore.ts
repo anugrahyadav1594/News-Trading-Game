@@ -33,17 +33,18 @@ import type {
 } from "@/types/exchange";
 
 /**
- * The participant application has exactly FOUR screens.
+ * The participant application's screens.
  *
- * `STOCK_DETAIL` used to be a fifth nav destination: a page that re-rendered the
- * chart, the order book, the ticket and the borrow pool for whichever instrument was
- * selected, plus a factor-sensitivity matrix whose frontend keys did not match the
- * backend's, so it always showed zeros. Every one of those panels already existed on
- * the Trading Floor, and the instrument itself is switched from Market Watch. It is
- * gone from navigation and from rendering; the backend `CompanyProfile` model and the
- * `factor_exposures` it feeds pricing with are untouched.
+ * `STOCK_DETAIL` is a DESKTOP-ONLY destination — the Stock Profile. It is in the desktop
+ * navigation and rendered by the terminal page, and it is deliberately absent from
+ * `MobileTabBar`'s four tabs, because the phone layout has its own instrument surface
+ * (`MobileTradeView`) and this task's hard constraint is that mobile does not change.
+ *
+ * The phone and the desktop therefore do not share a tab count; they share the STATE
+ * (`selectedSymbol`). `MobileTabBar` maps its own `MOBILE_NAV_ITEMS`, so adding this
+ * destination cannot alter the mobile rail.
  */
-export type PlayerTab = "LOBBY" | "TERMINAL" | "PORTFOLIO" | "HISTORY";
+export type PlayerTab = "LOBBY" | "TERMINAL" | "STOCK_DETAIL" | "PORTFOLIO" | "HISTORY";
 
 export interface ToastNotice {
   id: string;

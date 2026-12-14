@@ -3,7 +3,14 @@
 /**
  * `MobileTabBar` — the fixed bottom navigation for the phone layout.
  *
- * Four destinations, matching the desktop header exactly: Lobby, Trade, Account, Orders.
+ * Four destinations: Lobby, Trade, Account, Orders.
+ *
+ * THESE FOUR ARE DEFINED HERE, NOT DERIVED FROM THE DESKTOP NAV. They used to be mapped
+ * from `TopCommandBar`'s `NAV_ITEMS`, which was fine while both navigations happened to
+ * have the same four entries. The desktop nav has since regained Stock Profile, and a
+ * shared array would have silently added a fifth tab to this rail — changing the mobile
+ * UI from a desktop request. `MOBILE_NAV_ITEMS` below is the mobile map and the desktop
+ * is free to have its own.
  * It renders below `lg` only — the same breakpoint at which the desktop grid appears —
  * so the two navigations are never on screen together and the page never shows neither.
  *
@@ -22,15 +29,23 @@
 
 import React from "react";
 import { Activity, History, LayoutGrid, Wallet } from "lucide-react";
-import { NAV_ITEMS } from "@/components/TopCommandBar";
+import type { PlayerTab } from "@/store/terminalStore";
 import { useTerminalStore } from "@/store/terminalStore";
 
-const ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
-  LOBBY: LayoutGrid,
-  TERMINAL: Activity,
-  PORTFOLIO: Wallet,
-  HISTORY: History,
-};
+/**
+ * The phone's four destinations. Frozen by the desktop-restoration brief: this array is
+ * the mobile navigation, and nothing outside this file changes it.
+ */
+const MOBILE_NAV_ITEMS: Array<{
+  id: Extract<PlayerTab, "LOBBY" | "TERMINAL" | "PORTFOLIO" | "HISTORY">;
+  shortLabel: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: "LOBBY", shortLabel: "Lobby", icon: LayoutGrid },
+  { id: "TERMINAL", shortLabel: "Trade", icon: Activity },
+  { id: "PORTFOLIO", shortLabel: "Account", icon: Wallet },
+  { id: "HISTORY", shortLabel: "Orders", icon: History },
+];
 
 export function MobileTabBar() {
   const activeTab = useTerminalStore((s) => s.activeTab);
@@ -44,8 +59,8 @@ export function MobileTabBar() {
       data-testid="mobile-tab-bar"
     >
       <ul className="grid grid-cols-4">
-        {NAV_ITEMS.map((item) => {
-          const Icon = ICONS[item.id] ?? LayoutGrid;
+        {MOBILE_NAV_ITEMS.map((item) => {
+          const Icon = item.icon;
           const active = activeTab === item.id;
           return (
             <li key={item.id}>

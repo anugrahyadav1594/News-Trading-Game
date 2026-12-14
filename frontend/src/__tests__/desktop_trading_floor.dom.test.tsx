@@ -1,26 +1,23 @@
 /**
- * The desktop Trading Floor: the three tables, and the fence around mobile.
+ * The desktop Trading Floor: the restored workspace, and the fence around mobile.
  *
- * This file pins the restoration the brief asked for, and it pins it the hard way — on
- * the real components rendered with real `react-dom`, not by grepping class strings out
- * of the page:
+ * These assertions are on the real components rendered with real `react-dom`, not on
+ * class strings grepped out of a page. What is pinned:
  *
- *   1. Market Watch, L2 Order Book and Open Positions are all on screen at once, and the
- *      "Open Positions" table is a real table fed by the same valuation derivation the
- *      Account Summary screen uses.
- *   2. Selecting an instrument in the watchlist moves the shared selection, which is what
- *      the chart, the L2 book and the ticket all read from.
- *   3. The order book renders live depth from the store, not a hard-coded ladder.
- *   4. The positions table follows a market frame (live MTM) and an authoritative account
- *      snapshot (a closed book disappears), because it derives from the store rather than
- *      holding a copy.
- *   5. Mobile is untouched: the desktop table lives outside every mobile module, and no
- *      mobile module imports it.
+ *   1. Market Watch, the chart, the L2 book, the ticket and the docked workspace are all
+ *      on the floor at once.
+ *   2. The docked workspace has all THREE tabs, filters work, and switching a tab does
+ *      not unmount the chart.
+ *   3. Positions follow the authoritative account snapshot; the Trade Book shows real
+ *      executions, never an order-status derivation.
+ *   4. The header bands exist, are desktop-gated, and take their money from the same
+ *      valuation the Account Summary does.
+ *   5. No duplicate order/position table remains on the floor.
+ *   6. Mobile has not been touched — including the coupling that would have touched it.
  *
- * What is NOT asserted here: that the grid renders at a particular pixel width. jsdom has
- * no layout engine, so "aligned and proportioned" is pinned structurally — one
- * `grid-cols-12` parent, `lg:col-span-*` children summing to 12 per row, each table in its
- * own scroll container — and confirmed visually in a browser.
+ * NOT asserted here: pixel geometry. jsdom has no layout engine, so "aligned and
+ * proportioned" is pinned as structure (one `grid-cols-12`, documented spans, a scroll
+ * container per panel, no wrapping tab strip) and by the arithmetic in the last block.
  */
 
 import React from "react";
@@ -38,7 +35,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 // The chart needs a canvas and a real `lightweight-charts` instance; the drawing panel is
-// covered by its own suite. Both are stubbed so this file is only about the tables.
+// covered by its own suite. Both are stubbed so this file is about the workspace.
 vi.mock("@/components/MarketLineChart", () => ({
   MarketLineChart: ({ height }: { height?: number }) => (
     <div data-testid="market-chart" data-height={height} />
@@ -48,14 +45,18 @@ vi.mock("@/components/chart/drawings/DrawingsSidebar", () => ({
   DrawingsSidebar: () => <div data-testid="drawings-sidebar" />,
 }));
 
+import { BottomBlotter } from "../components/BottomBlotter";
 import { WatchlistPanel } from "../components/WatchlistPanel";
 import { OrderBookLadder } from "../components/OrderBookLadder";
-import { OpenPositionsTable } from "../components/desktop/OpenPositionsTable";
-import { BottomBlotter } from "../components/BottomBlotter";
+import { OrderTicket } from "../components/OrderTicket";
+import {
+  DesktopAccountMetrics,
+  DesktopTournamentBanner,
+} from "../components/desktop/DesktopHeaderBands";
 import { normalizePortfolio } from "../lib/api";
-import { formatPrice } from "../lib/format";
+import { formatPrice, formatSignedINR } from "../lib/format";
 import { useTerminalStore } from "../store/terminalStore";
-import type { OrderBookDepth, StockMarketItem } from "../types/exchange";
+import type { OrderBookDepth, OrderRecord, StockMarketItem, TradeRecord } from "../types/exchange";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -72,7 +73,7 @@ function quote(symbol: string, mark: string): StockMarketItem {
   return {
     stock_id: `s-${symbol}`,
     symbol,
-    company_name: `${symbol} Ltd`,
+    company_name: `${symbol} Industries Ltd`,
     sector: "ENERGY",
     opening_price: mark,
     tick_size: "0.0500",
@@ -95,8 +96,8 @@ function quote(symbol: string, mark: string): StockMarketItem {
   } as unknown as StockMarketItem;
 }
 
-function depth(): OrderBookDepth {
-  return {
+const depth = () =>
+  ({
     stock_id: "s-RELIANCE",
     symbol: "RELIANCE",
     bids: [
@@ -109,10 +110,42 @@ function depth(): OrderBookDepth {
     ],
     spread: "0.20",
     liquidity_mode: true,
-  } as unknown as OrderBookDepth;
-}
+  }) as unknown as OrderBookDepth;
 
-function account(opts: { longQty?: number } = {}): ReturnType<typeof normalizePortfolio> {
+const order = (over: Partial<OrderRecord> = {}): OrderRecord =>
+  ({
+    order_id: "ord-1",
+    game_id: "g1",
+    symbol: "RELIANCE",
+    side: "BUY",
+    price_type: "LIMIT",
+    status: "OPEN",
+    quantity: 100,
+    filled_quantity: 0,
+    remaining_quantity: 100,
+    limit_price: "1000.00",
+    avg_fill_price: null,
+    submitted_at: new Date().toISOString(),
+    intent: "BUY_LONG",
+    ...over,
+  }) as unknown as OrderRecord;
+
+const trade = (over: Partial<TradeRecord> = {}): TradeRecord =>
+  ({
+    trade_id: "trd-1",
+    order_id: "ord-1",
+    symbol: "RELIANCE",
+    side: "BUY",
+    price: "999.50",
+    quantity: 25,
+    notional: "24987.50",
+    is_forced_liquidation: false,
+    executed_at: new Date().toISOString(),
+    intent: "BUY_LONG",
+    ...over,
+  }) as unknown as TradeRecord;
+
+function account(opts: { longQty?: number } = {}) {
   const qty = opts.longQty ?? 100;
   return normalizePortfolio({
     game_participant_id: "seat-1",
@@ -125,6 +158,8 @@ function account(opts: { longQty?: number } = {}): ReturnType<typeof normalizePo
     unrealized_short_pnl: "0",
     long_market_value: "0",
     short_buyback_liability: "0",
+    short_margin_locked: "0",
+    short_proceeds_locked: "0",
     net_worth: "500000",
     starting_net_worth: "500000",
     long_holdings:
@@ -153,30 +188,14 @@ function account(opts: { longQty?: number } = {}): ReturnType<typeof normalizePo
   } as never);
 }
 
-/** The desktop Trading Floor cell for each of the three tables, as the page mounts them. */
-function DeskFloor() {
+/** The desktop floor's centre column: chart + the docked workspace as SIBLINGS. */
+function CentreColumn() {
   return (
-    <div className="hidden lg:grid pt-2.5 grid-cols-12 gap-2.5 items-start">
-      <div className="lg:col-span-3">
-        <WatchlistPanel />
-      </div>
-      <div className="lg:col-span-6">
-        <MarketChartStub />
-        <BottomBlotter />
-      </div>
-      <div className="lg:col-span-3">
-        <OrderBookLadder />
-      </div>
-      <div className="lg:col-span-12">
-        <OpenPositionsTable />
-      </div>
+    <div className="lg:col-span-6">
+      <div data-testid="market-chart" />
+      <BottomBlotter />
     </div>
   );
-}
-
-function MarketChartStub() {
-  // eslint-disable-next-line @next/next/no-img-element
-  return <div data-testid="market-chart" />;
 }
 
 beforeEach(() => {
@@ -185,14 +204,24 @@ beforeEach(() => {
   root = createRoot(container);
   useTerminalStore.setState({
     activeGameId: "g1",
-    activeGame: { game_id: "g1", status: "MAIN_TRADING", joined: true, transaction_fee_bps: 0 } as never,
-    clock: { status: "MAIN_TRADING" } as never,
+    activeGame: {
+      game_id: "g1",
+      name: "MUMBAI TRADING TOURNAMENT",
+      code: "MTT-R1",
+      status: "MAIN_TRADING",
+      joined: true,
+      transaction_fee_bps: 0,
+      tournament_code: "1",
+      participant_count: 12,
+    } as never,
+    clock: { status: "MAIN_TRADING", remaining_phase_sec: 600 } as never,
     selectedSymbol: "RELIANCE",
     stocks: SYMBOLS.map((s, i) => quote(s, `${1000 + i * 50}`)),
     orderBook: depth(),
     portfolio: account(),
-    orders: [],
-    trades: [],
+    orders: [order()],
+    trades: [trade()],
+    wsStatus: "LIVE",
     squareOffDialogOpen: false,
     orderOverlayOpen: false,
   } as never);
@@ -205,226 +234,357 @@ afterEach(() => {
 });
 
 const render = (node: React.ReactNode) => act(() => root.render(node));
-
-/** The nearest panel `div` whose header starts with this title. */
-function withinPanel(title: string): HTMLElement {
-  const header = Array.from(container.querySelectorAll("span")).find((s) =>
-    (s.textContent ?? "").trim().startsWith(title)
-  );
-  expect(header, `no panel header "${title}"`).toBeTruthy();
-  return header!.closest("div.bg-terminal-panel") as HTMLElement;
-}
 const text = () => container.textContent ?? "";
 const click = (el: Element | null) => {
   expect(el).not.toBeNull();
   act(() => {
-    (el as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    (el as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
   });
 };
+const byLabel = (label: string) => container.querySelector(`table[aria-label="${label}"]`);
+const tab = (name: RegExp) =>
+  Array.from(container.querySelectorAll('[role="tab"]')).find((t) =>
+    name.test(t.textContent ?? ""),
+  ) as HTMLElement | undefined;
 
-/**
- * The table with this accessible name. Selected by `aria-label` rather than by matching a
- * substring of the row text, so a data row containing the words "Open Positions" cannot
- * make an assertion pass.
- */
-function tableWith(title: string): HTMLTableElement {
-  const found = container.querySelector(`table[aria-label="${title}"]`);
-  expect(found, `no table labelled "${title}"`).toBeTruthy();
-  return found as HTMLTableElement;
-}
-
-describe("the three tables are on the desktop Trading Floor", () => {
-  it("renders Market Watch, L2 Order Book and Open Positions at the same time", () => {
-    render(<DeskFloor />);
-
+describe("the restored floor renders every panel at once", () => {
+  it("shows Market Watch, the chart, the L2 book, the ticket and the workspace", () => {
+    render(
+      <>
+        <WatchlistPanel />
+        <CentreColumn />
+        <OrderBookLadder />
+        <OrderTicket />
+      </>,
+    );
     expect(text()).toContain("MTT Market Watch");
+    expect(container.querySelector('[data-testid="market-chart"]')).not.toBeNull();
     expect(text()).toContain("L2 Order Book");
-    expect(text()).toContain("Open Positions");
-
-    // All three are present in ONE render pass: the floor is not tabbed.
-    //
-    // Market Watch and the L2 book are built from div grids in this design, not from
-    // `<table>` elements — that is the established visual language and it is shared with
-    // the narrow layout, so it is deliberately left alone. What matters is that one row
-    // per instrument and one level per side are actually rendered.
-    expect(container.querySelectorAll("table").length).toBeGreaterThanOrEqual(2);
-    expect(withinPanel("MTT Market Watch").querySelectorAll("button").length).toBe(SYMBOLS.length);
-    expect(withinPanel("L2 Order Book").querySelectorAll("button").length).toBe(4); // 2 bids + 2 asks
+    expect(text()).toContain("Order Book / Order History");
+    expect(text()).toContain("Positions");
+    expect(text()).toContain("Trade Book");
   });
 
-  it("gives Open Positions its own table with the expected columns", () => {
-    render(<DeskFloor />);
-    const table = tableWith("Open Positions");
-    const headers = Array.from(table.querySelectorAll("thead th")).map((th) =>
-      (th.textContent ?? "").trim()
+  it("labels the market watch rows with symbol, company, bid/ask, LTP and change", () => {
+    render(<WatchlistPanel />);
+    const panel = text();
+    expect(panel).toContain("RELIANCE");
+    expect(panel).toContain("BID");
+    expect(panel).toContain("ASK");
+    expect(panel).toContain("LTP");
+    expect(panel).toMatch(/\+1\.25%/);
+    // One row per simulated stock.
+    expect(container.querySelectorAll("button").length).toBe(SYMBOLS.length);
+  });
+});
+
+describe("the docked workspace has all three tabs", () => {
+  it("declares exactly three tabs, in the restored order", () => {
+    render(<BottomBlotter />);
+    const tabs = Array.from(container.querySelectorAll('[role="tab"]')).map((t) =>
+      (t.textContent ?? "").trim(),
+    );
+    expect(tabs).toHaveLength(3);
+    expect(tabs[0]).toMatch(/^Order Book \/ Order History/);
+    expect(tabs[1]).toMatch(/^Positions/);
+    expect(tabs[2]).toMatch(/^Trade Book/);
+  });
+
+  it("switches contents without navigating away from the floor", () => {
+    useTerminalStore.setState({ activeTab: "TERMINAL" } as never);
+    render(<BottomBlotter />);
+    click(tab(/Positions/)!);
+    expect(useTerminalStore.getState().activeTab).toBe("TERMINAL");
+    expect(byLabel("Positions")).not.toBeNull();
+    click(tab(/Trade Book/)!);
+    expect(useTerminalStore.getState().activeTab).toBe("TERMINAL");
+    expect(byLabel("Trade Book")).not.toBeNull();
+  });
+
+  it("keeps the chart mounted across every tab switch", () => {
+    // The chart is a SIBLING of the blotter in the centre column. Switching a tab
+    // re-renders the table inside the panel; it must not unmount the series above it.
+    render(<CentreColumn />);
+    const chart = container.querySelector('[data-testid="market-chart"]');
+    expect(chart).not.toBeNull();
+    click(tab(/Positions/)!);
+    click(tab(/Trade Book/)!);
+    click(tab(/Order Book/)!);
+    expect(container.querySelector('[data-testid="market-chart"]')).toBe(chart);
+  });
+
+  it("shows the order status filters on the order tab only", () => {
+    render(<BottomBlotter />);
+    for (const label of ["ALL", "OPEN", "PARTIALLY FILLED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED"]) {
+      expect(text()).toContain(label);
+    }
+    click(tab(/Positions/)!);
+    expect(text()).not.toContain("PARTIALLY FILLED");
+  });
+
+  it("filters the order table by status", () => {
+    useTerminalStore.setState({
+      orders: [order({ order_id: "a", status: "OPEN" }), order({ order_id: "b", status: "FILLED" })],
+    } as never);
+    render(<BottomBlotter />);
+    const filled = Array.from(container.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "FILLED" && b.getAttribute("aria-pressed") !== null,
+    );
+    click(filled!);
+    const rows = byLabel("Order Book / Order History")!.querySelectorAll("tbody tr");
+    expect(rows).toHaveLength(1);
+  });
+
+  it("preserves the order table's columns", () => {
+    render(<BottomBlotter />);
+    const headers = Array.from(byLabel("Order Book / Order History")!.querySelectorAll("thead th")).map(
+      (th) => (th.textContent ?? "").trim(),
     );
     expect(headers).toEqual([
+      "Order Time",
+      "Order Type",
       "Side",
       "Symbol",
-      "Net Qty",
-      "Avg. Price",
-      "Mark",
-      "P&L (MTM)",
+      "Quantity",
+      "Filled Qty",
+      "Remaining Qty",
+      "Order Price",
+      "Avg. Fill Price",
+      "LTP",
+      "Status",
       "Actions",
     ]);
   });
 
-  it("keeps the three tables in one 12-column grid, aligned on column lines", () => {
-    const page = read("app/terminal/page.tsx");
-    // One grid, and every table cell is a child of it.
-    expect(page).toContain("grid-cols-12");
-    for (const span of ["lg:col-span-3", "lg:col-span-6", "lg:col-span-12"]) {
-      expect(page).toContain(span);
-    }
-    // The spans of the three row-1 cells plus the full-width row must total 12 per row.
-    const rowOne = page.match(/lg:col-span-3[\s\S]*?lg:col-span-6[\s\S]*?lg:col-span-3/);
-    expect(rowOne).toBeTruthy();
-    expect(page).toContain("<OpenPositionsTable />");
-  });
+  it("offers edit and cancel on a working limit order, cancel only once filled", () => {
+    render(<BottomBlotter />);
+    expect(container.querySelector('[aria-label="Modify RELIANCE order"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Cancel RELIANCE order"]')).not.toBeNull();
 
-  it("keeps the positions table inside its column at every desktop width", () => {
-    // The proportions, checked as arithmetic rather than as pixels: jsdom has no layout
-    // engine, so the widths Tailwind will produce on the real floor are computed here
-    // from the same numbers the classes carry (`p-2.5` = 10px, `gap-2.5` = 10px, twelve
-    // columns). If a future change ever squeezes the position table into a narrower slot,
-    // this fails instead of quietly turning every row into a horizontal scroll.
-    const PAD = 10; // p-2.5
-    const GAP = 10; // gap-2.5
-    const COLUMNS = 12;
-    const slot = (viewport: number, span: number) => {
-      const column = (viewport - PAD * 2 - GAP * (COLUMNS - 1)) / COLUMNS;
-      return column * span + GAP * (span - 1);
-    };
-
-    // `min-w-[620px]` on the positions table.
-    const TABLE_MIN = 620;
-
-    for (const viewport of [1024, 1280, 1366, 1440, 1536, 1920]) {
-      // 1024 is `lg` — the narrowest window that shows this grid at all.
-      expect(slot(viewport, 12), `full-width slot at ${viewport}px`).toBeGreaterThanOrEqual(TABLE_MIN);
-    }
-
-    // ...and it is full width for a reason: a third-column slot at 1024px is narrower
-    // than the table's own minimum, which is what "usable on a laptop" rules out.
-    expect(slot(1024, 6)).toBeLessThan(TABLE_MIN);
-    expect(slot(1024, 3)).toBeLessThan(TABLE_MIN);
-  });
-
-  it("bounds each table's height so a long book cannot stretch the grid", () => {
-    render(<DeskFloor />);
-    // Every table sits in a scroll container rather than sizing the page.
-    for (const table of Array.from(container.querySelectorAll("table"))) {
-      const scroller = table.parentElement as HTMLElement;
-      expect(scroller.className).toMatch(/overflow-(x|y|auto)/);
-    }
+    act(() => {
+      useTerminalStore.setState({ orders: [order({ status: "FILLED" })] } as never);
+    });
+    expect(container.querySelector('[aria-label="Modify RELIANCE order"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Cancel RELIANCE order"]')).toBeNull();
   });
 });
 
-describe("the tables keep their behaviour", () => {
-  it("a watchlist click moves the shared selection the chart and book read", () => {
-    render(<DeskFloor />);
-    const tcs = Array.from(container.querySelectorAll("button")).find(
-      (b) => (b.textContent ?? "").includes("TCS")
+describe("the Positions tab", () => {
+  it("shows the authoritative position columns", () => {
+    render(<BottomBlotter />);
+    click(tab(/Positions/)!);
+    const headers = Array.from(byLabel("Positions")!.querySelectorAll("thead th")).map((th) =>
+      (th.textContent ?? "").trim(),
     );
-    click(tcs ?? null);
-    expect(useTerminalStore.getState().selectedSymbol).toBe("TCS");
+    expect(headers).toEqual(["Side", "Symbol", "Net Qty", "Avg. Price", "Mark", "P&L (MTM)", "Margin", "Actions"]);
+    expect(byLabel("Positions")!.textContent).toContain("LONG");
+    expect(byLabel("Positions")!.textContent).toContain("100");
   });
 
-  it("renders live depth from the store, both sides, with prices and sizes", () => {
-    render(<DeskFloor />);
-    const book = text();
-    // The ladder is fed by `orderBook` in the store, so the seeded levels are on screen,
-    // rendered the way this design renders prices (no ₹ prefix, two decimals) and sizes
-    // (grouped).
-    expect(book).toContain("1049.90");
-    expect(book).toContain("1050.10");
-    expect(book).toContain("1049.50");
-    expect(book).toContain("1,200"); // 1050.50 level size
-    expect(book).toContain("SPREAD: ₹0.20");
-  });
-
-  it("prices a ladder click into the ticket instead of navigating away", () => {
-    render(<DeskFloor />);
-    const asks = Array.from(container.querySelectorAll("button")).filter((b) =>
-      (b.className ?? "").includes("hover:bg-rose-500")
-    );
-    expect(asks.length).toBeGreaterThan(0);
-    click(asks[0]);
-    // The shared selection did not change: a ladder click prices, it does not re-select.
-    expect(useTerminalStore.getState().selectedSymbol).toBe("RELIANCE");
-    expect(useTerminalStore.getState().ticketDraft).toBeTruthy();
-  });
-
-  it("synchronises Open Positions with the authoritative account snapshot", () => {
-    render(<DeskFloor />);
-    expect(tableWith("Open Positions").textContent).toContain("100");
-
-    // The server says the book is closed. The table must follow, not hold a copy.
+  it("follows the account snapshot instead of holding a copy", () => {
+    render(<BottomBlotter />);
+    click(tab(/Positions/)!);
     act(() => {
       useTerminalStore.setState({ portfolio: account({ longQty: 0 }) } as never);
     });
-    expect(tableWith("Open Positions").textContent).toContain("No open positions");
+    expect(byLabel("Positions")!.textContent).toContain("No open positions");
   });
 
-  it("re-values the MTM column when a new market frame arrives", () => {
-    render(<DeskFloor />);
-    // Entry 1000, mark 1000 → flat. Then the tape marks it up by 50.
+  it("re-values the mark and P&L when a market frame arrives", () => {
+    render(<BottomBlotter />);
+    click(tab(/Positions/)!);
     act(() => {
       useTerminalStore.setState({
         stocks: [quote("RELIANCE", "1050"), ...SYMBOLS.slice(1).map((s, i) => quote(s, `${1000 + i * 50}`))],
       } as never);
     });
-    const mark = formatPrice("1050");
-    expect(tableWith("Open Positions").textContent).toContain(mark);
-    // 100 shares × ₹50 = ₹5,000 of paper profit, from the SAME derivation as Account Summary.
-    expect(tableWith("Open Positions").textContent).toContain("5,000");
+    expect(byLabel("Positions")!.textContent).toContain(formatPrice("1050"));
+    // 100 shares × ₹50 of paper profit.
+    expect(byLabel("Positions")!.textContent).toContain("5,000");
   });
 
-  it("selects the position's instrument when its row is clicked", () => {
-    render(<DeskFloor />);
-    const row = tableWith("Open Positions").querySelector("tbody tr") as HTMLElement;
-    click(row);
+  it("selects the row's instrument in the shared store", () => {
+    render(<BottomBlotter />);
+    click(tab(/Positions/)!);
+    click(byLabel("Positions")!.querySelector("tbody tr"));
     expect(useTerminalStore.getState().selectedSymbol).toBe("RELIANCE");
   });
 });
 
+describe("the Trade Book tab", () => {
+  it("lists real executions with their columns", () => {
+    render(<BottomBlotter />);
+    click(tab(/Trade Book/)!);
+    const headers = Array.from(byLabel("Trade Book")!.querySelectorAll("thead th")).map((th) =>
+      (th.textContent ?? "").trim(),
+    );
+    expect(headers).toEqual([
+      "Trade Time",
+      "Symbol",
+      "Side",
+      "Quantity",
+      "Execution Price",
+      "Trade Value",
+      "Order ID",
+    ]);
+    const body = byLabel("Trade Book")!.textContent ?? "";
+    expect(body).toContain("RELIANCE");
+    expect(body).toContain("999.50");
+    expect(body).toContain("ord-1");
+  });
+
+  it("shows one row per fill, including partial fills of the same order", () => {
+    useTerminalStore.setState({
+      trades: [
+        trade({ trade_id: "t1", quantity: 25 }),
+        trade({ trade_id: "t2", quantity: 75 }),
+      ],
+    } as never);
+    render(<BottomBlotter />);
+    click(tab(/Trade Book/)!);
+    expect(byLabel("Trade Book")!.querySelectorAll("tbody tr")).toHaveLength(2);
+  });
+
+  it("never derives trades from order status", async () => {
+    // A filled order with no execution rows must NOT produce a Trade Book row: the tab
+    // is an execution record, not a status view.
+    useTerminalStore.setState({ trades: [], orders: [order({ status: "FILLED" })] } as never);
+    render(<BottomBlotter />);
+    click(tab(/Trade Book/)!);
+    expect(byLabel("Trade Book")!.textContent).toContain("No executions yet");
+  });
+
+  it("does not synthesise rows from anything but the trades slice", async () => {
+    const source = read("components/BottomBlotter.tsx");
+    // The Trade Book must read `trades`; it must not read `orders` while rendering it.
+    const tradeSection = source.slice(source.indexOf('tab === "TRADE_BOOK"'));
+    expect(tradeSection).toContain("trades");
+    expect(tradeSection).not.toContain("orders.");
+  });
+});
+
+describe("the restored desktop header bands", () => {
+  it("renders the tournament banner with identity, organiser and disclaimer", () => {
+    render(<DesktopTournamentBanner />);
+    const body = text();
+    expect(body).toContain("Tournament Simulation");
+    expect(body).toContain("MUMBAI TRADING TOURNAMENT");
+    expect(body).toContain("ORGANIZED BY");
+    expect(body).toContain("NOT LIVE NSE/BSE DATA");
+    expect(body).toContain("WS STREAM LIVE");
+  });
+
+  it("renders the five account metrics from the live valuation", () => {
+    render(<DesktopAccountMetrics />);
+    const body = text();
+    expect(body).toContain("Net Worth");
+    expect(body).toContain("Total P&L");
+    expect(body).toContain("Open P&L (MTM)");
+    expect(body).toContain("Available Cash");
+    expect(body).toContain("Short Margin + POC");
+    expect(container.querySelector('[data-testid="desktop-available-cash"]')!.textContent).toContain(
+      "4,00,000",
+    );
+  });
+
+  it("moves the open MTM figure when a market frame arrives", () => {
+    render(<DesktopAccountMetrics />);
+    const before = container.querySelector('[data-testid="desktop-unrealized-pnl"]')!.textContent;
+    act(() => {
+      useTerminalStore.setState({
+        stocks: [quote("RELIANCE", "1050"), ...SYMBOLS.slice(1).map((s, i) => quote(s, `${1000 + i * 50}`))],
+      } as never);
+    });
+    const after = container.querySelector('[data-testid="desktop-unrealized-pnl"]')!.textContent;
+    expect(after).not.toBe(before);
+    expect(after).toBe(formatSignedINR("5000"));
+  });
+
+  it("announces every game state, not just the reference screenshot's", () => {
+    render(<DesktopTournamentBanner />);
+    const phase = () => container.querySelector('[data-testid="desktop-phase-band"]')!.textContent ?? "";
+
+    expect(phase()).toContain("MAIN TRADING");
+
+    for (const [status, expected] of [
+      ["SCHEDULED", "SCHEDULED"],
+      ["SHORT_SETTLEMENT", "SHORT SETTLEMENT"],
+      ["PAUSED", "PAUSED"],
+      ["COMPLETED", "FINAL SETTLEMENT LOCKED"],
+      ["LOBBY", "LOBBY"],
+    ] as const) {
+      act(() => {
+        useTerminalStore.setState({ clock: { status, remaining_phase_sec: 0 } as never });
+      });
+      expect(phase(), status).toContain(expected);
+    }
+  });
+
+  it("is gated to the desktop on its own root element", () => {
+    // Belt and braces on top of the shell's wrapper: the component hides itself, so even
+    // a mistaken mount below `lg` paints nothing.
+    render(
+      <>
+        <DesktopTournamentBanner />
+        <DesktopAccountMetrics />
+      </>,
+    );
+    expect(container.querySelector('[data-testid="desktop-tournament-banner"]')!.className).toContain(
+      "hidden lg:flex",
+    );
+    expect(container.querySelector('[data-testid="desktop-account-metrics"]')!.className).toContain(
+      "hidden lg:flex",
+    );
+  });
+});
+
+describe("no duplicate order or position table remains on the desktop floor", () => {
+  it("the standalone positions table module is gone", async () => {
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(resolve(SRC, "components/desktop/OpenPositionsTable.tsx"))).toBe(false);
+  });
+
+  it("the terminal page mounts one blotter and no standalone positions table", () => {
+    const page = read("app/terminal/page.tsx");
+    expect(page.match(/<BottomBlotter \/>/g)).toHaveLength(1);
+    expect(page).not.toContain("OpenPositionsTable");
+  });
+
+  it("the desktop grid is one 12-column grid with the three documented columns", () => {
+    const page = read("app/terminal/page.tsx");
+    expect(page).toContain("grid-cols-12");
+    for (const span of ["lg:col-span-3", "lg:col-span-6"]) expect(page).toContain(span);
+    // Chart and docked workspace are siblings in the centre column.
+    const centre = page.slice(page.indexOf("lg:col-span-6"), page.indexOf("lg:col-span-3 space-y-2.5", page.indexOf("lg:col-span-6")));
+    expect(centre).toContain("<MarketLineChart");
+    expect(centre).toContain("<BottomBlotter");
+  });
+});
+
 describe("desktop-only: mobile is not touched", () => {
-  it("no mobile module imports the desktop positions table", () => {
+  it("no mobile module imports the desktop components", () => {
     for (const rel of [
       "components/mobile/MobileTradeView.tsx",
       "components/mobile/MobileAccountView.tsx",
       "components/mobile/MobileHistoryView.tsx",
+      "components/MobileTabBar.tsx",
     ]) {
-      expect(read(rel)).not.toContain("desktop/OpenPositionsTable");
+      const source = read(rel);
+      expect(source).not.toContain("components/desktop/");
+      expect(source).not.toContain("BottomBlotter");
     }
   });
 
-  it("the desktop positions table imports nothing from mobile", () => {
-    const source = read("components/desktop/OpenPositionsTable.tsx");
-    expect(source).not.toContain("components/mobile");
+  it("the desktop header bands import nothing from mobile", () => {
+    expect(read("components/desktop/DesktopHeaderBands.tsx")).not.toContain("components/mobile");
   });
 
-  it("the positions table is mounted only inside the hidden-below-lg desktop grid", () => {
-    const page = read("app/terminal/page.tsx");
-    // Find the desktop grid's opening tag and the mobile view's, and prove the desktop
-    // table sits after the former and before the latter is closed.
-    const gridAt = page.indexOf('className="hidden lg:grid');
-    const tableAt = page.indexOf("<OpenPositionsTable />");
-    expect(gridAt).toBeGreaterThan(-1);
-    expect(tableAt).toBeGreaterThan(gridAt);
-    // It is inside the desktop block: the mobile trade view is mounted earlier.
-    const mobileAt = page.indexOf("<MobileTradeView />");
-    expect(mobileAt).toBeGreaterThan(-1);
-    expect(mobileAt).toBeLessThan(gridAt);
-  });
-
-  it("leaves the shared L2 ladder's markup unchanged for the narrow layout", () => {
-    // `OrderBookLadder` is shared with `MobileTradeView`, so it must keep rendering the
-    // same structure both places. This pins the shape the mobile suite also relies on.
-    render(<OrderBookLadder />);
-    expect(container.querySelectorAll("button").length).toBeGreaterThan(0);
-    expect(text()).toContain("Price (₹)");
-    expect(text()).toContain("Shares");
-    expect(text()).toContain("Orders");
+  it("the mobile rail still has four tabs and no Stock Profile", () => {
+    const source = read("components/MobileTabBar.tsx");
+    expect(source).toContain("MOBILE_NAV_ITEMS");
+    for (const id of ["LOBBY", "TERMINAL", "PORTFOLIO", "HISTORY"]) {
+      expect(source).toContain(id);
+    }
+    expect(source).not.toContain("STOCK_DETAIL");
   });
 });

@@ -3,7 +3,10 @@
 import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
-import { OpenPositionsTable } from "@/components/desktop/OpenPositionsTable";
+import {
+  DesktopAccountMetrics,
+  DesktopTournamentBanner,
+} from "@/components/desktop/DesktopHeaderBands";
 import { MobileTabBar } from "@/components/MobileTabBar";
 import { TerminalStatusBar } from "@/components/TerminalStatusBar";
 import { MobileAccountView } from "@/components/mobile/MobileAccountView";
@@ -20,6 +23,7 @@ import { WatchlistPanel } from "@/components/WatchlistPanel";
 import { HistoryView } from "@/components/views/HistoryView";
 import { LobbyView } from "@/components/views/LobbyView";
 import { PortfolioView } from "@/components/views/PortfolioView";
+import { StockDetailView } from "@/components/views/StockDetailView";
 import { useAuthStore } from "@/store/authStore";
 import { useTerminalStore } from "@/store/terminalStore";
 
@@ -66,11 +70,25 @@ export default function TradingTerminalPage() {
     <div id="terminal-root" className="min-h-screen bg-terminal-bg flex flex-col">
       <SimulationBanner />
       <TopCommandBar />
+
+      {/*
+        DESKTOP HEADER BANDS — tournament identity and the account metrics strip.
+
+        Both components render `hidden lg:flex` on their own root, so the phone layout
+        never sees a pixel of them. They are mounted here, above the status rail, because
+        that is the order the old floor read in: identity first, then money, then state.
+
+        They are NOT folded into `SimulationBanner` or `TopCommandBar`: those two are
+        shared with the narrow layout, and the command bar's nav array is read by the
+        desktop only since `MobileTabBar` keeps its own list. Adding anything to either
+        shared component would have been a mobile change.
+      */}
+      <DesktopTournamentBanner />
+      <DesktopAccountMetrics />
+
       {/*
         ONE status rail for the whole shell: phase, countdown, the Phase-B and
-        read-only notices, and the WebSocket state. It replaces a header badge, a
-        WebSocket pill in the top strip and two full-width banners that each said the
-        same thing in a different type size.
+        read-only notices, and the WebSocket state.
       */}
       <TerminalStatusBar />
 
@@ -110,44 +128,46 @@ export default function TradingTerminalPage() {
           <>
           <MobileTradeView />
           {/*
-            DESKTOP TRADING FLOOR — THREE TABLES.
+            DESKTOP TRADING FLOOR.
 
-            Market Watch (left), L2 Order Book (right), Open Positions (across the
-            bottom). Everything else keeps the place it already had: the chart and the
-            working-order blotter in the middle column, the order ticket under the book,
-            the drawing tools under the watchlist.
+            Three columns, each scrolling on its own, inside ONE `grid-cols-12` so the
+            panel edges line up on the same column lines at every width.
 
-            This is ONE `grid-cols-12` so the alignment is literal: every table's left and
-            right edge lands on a column line of the same grid, and the bottom row starts
-            at column 1 and ends at column 13. `items-start` keeps every table at its
-            natural height instead of stretching a short book to match a tall neighbour.
+              LEFT  (3) Market Watch, then the chart-drawing tools.
+              CENTRE(6) The chart, then the TABBED WORKSPACE docked under it.
+              RIGHT (3) L2 order book, then order entry.
 
-            There is one breakpoint, `lg`, and it is the same one the narrow layout uses
-            (see the note above): the narrow screens hide themselves at `lg`, so this grid
-            has to appear at exactly `lg`. Nothing here is hidden at any larger size — the
-            columns simply grow, and every table keeps its own scroll container so a
-            narrow laptop and a wide monitor both stay usable.
+            THE CHART AND THE TABBED WORKSPACE ARE SIBLINGS on purpose. The workspace's
+            tab state is local to `BottomBlotter`, so switching between Order Book,
+            Positions and Trade Book re-renders the table inside that panel and nothing
+            else. If the docks had been nested inside a tab container, every tab click
+            would have unmounted and rebuilt the candlestick series — losing the viewport
+            the participant had set and the drawing layer bound to it.
+
+            Every panel sits at its natural height (`items-start`) and carries its own
+            scroll container, so a long order book cannot stretch the row and leave a
+            column of dead space under a short one.
           */}
           <div className="hidden lg:grid p-2.5 grid-cols-12 gap-2.5 items-start">
-            {/* ── Row 1 · left column (3 of 12) ────────────────────────────────────
+            {/* ── LEFT · 3 of 12 ──────────────────────────────────────────────────
                 Market Watch, then the drawing tools. The drawing panel lives HERE, not
-                beside the candles: opening it used to take 320 px off the chart, which
-                is exactly the width needed to place a line accurately. */}
+                beside the candles: opening it beside them used to take 320 px off the
+                chart, which is exactly the width needed to place a line accurately. */}
             <div className="lg:col-span-3 space-y-2.5 min-w-0">
               <WatchlistPanel />
               <DrawingsSidebar />
             </div>
 
-            {/* ── Row 1 · centre (6 of 12) ────────────────────────────────────────
-                Real-time chart, then the working-order blotter — the order they were
-                already in. Nothing in this column moves: the chart keeps its full width
-                and its height, whether or not the drawing panel is open. */}
+            {/* ── CENTRE · 6 of 12 ────────────────────────────────────────────────
+                Chart, then the docked three-tab workspace. Both keep full width: the
+                chart does not shrink for the drawing panel, and the workspace does not
+                sit beside the chart. */}
             <div className="lg:col-span-6 space-y-2.5 min-w-0">
               <MarketLineChart height={355} />
               <BottomBlotter />
             </div>
 
-            {/* ── Row 1 · right column (3 of 12) ──────────────────────────────────
+            {/* ── RIGHT · 3 of 12 ─────────────────────────────────────────────────
                 L2 depth, then the click-through ticket. */}
             <div className="lg:col-span-3 space-y-2.5 min-w-0">
               <OrderBookLadder />
@@ -165,18 +185,22 @@ export default function TradingTerminalPage() {
                 <OrderTicket />
               </div>
             </div>
-
-            {/* ── Row 2 · full width (12 of 12) ───────────────────────────────────
-                Open Positions spans the whole floor, directly under everything it is
-                about. It is the widest table on the floor on purpose: seven columns do
-                not need to be squeezed into a third of the screen, and at 1024–1279 px
-                a third of the screen is narrower than the table's own minimum, which
-                would make every row a horizontal scroll. */}
-            <div className="lg:col-span-12 min-w-0">
-              <OpenPositionsTable />
-            </div>
           </div>
           </>
+        )}
+
+        {/*
+          STOCK PROFILE — desktop only.
+
+          `MobileTabBar` has four tabs and no Stock Profile, so no phone can reach this
+          state and no mobile markup is involved. `hidden lg:block` is belt and braces:
+          if a stale persisted tab ever restored this branch on a narrow screen, the
+          branch renders nothing rather than drawing a desktop page on a phone.
+        */}
+        {activeTab === "STOCK_DETAIL" && (
+          <div className="hidden lg:block">
+            <StockDetailView />
+          </div>
         )}
 
         {activeTab === "PORTFOLIO" && (
