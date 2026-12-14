@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { BottomBlotter } from "@/components/BottomBlotter";
 import {
@@ -26,6 +26,8 @@ import { LobbyView } from "@/components/views/LobbyView";
 import { PortfolioView } from "@/components/views/PortfolioView";
 import { StockDetailView } from "@/components/views/StockDetailView";
 import { useAuthStore } from "@/store/authStore";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import EntryGatePage from "@/app/page";
 import { useTerminalStore } from "@/store/terminalStore";
 
 export default function TradingTerminalPage() {
@@ -35,15 +37,45 @@ export default function TradingTerminalPage() {
   const loadGamesAndSelectDefault = useTerminalStore((s) => s.loadGamesAndSelectDefault);
   const disconnectStream = useTerminalStore((s) => s.disconnectStream);
   const orderOverlayOpen = useTerminalStore((s) => s.orderOverlayOpen);
+  /*
+   * The SAME breakpoint the phone layout hides itself at — read from the shared hook, never
+   * re-typed, so this cannot drift from `lg:hidden` on the mobile views.
+   */
+  const isPhone = useIsMobileViewport();
+  /**
+   * False until the viewport has been read. `useIsMobileViewport` starts at `false` and updates
+   * in an effect, so this flips on the first post-mount render.
+   */
+  const [viewportReady, setViewportReady] = useState(false);
+  useEffect(() => setViewportReady(true), []);
 
   useEffect(() => {
     hydrate();
   }, [hydrate]);
 
+  /*
+   * WHERE DOES A PHONE GO WHEN IT HAS NO SESSION?
+   *
+   * The desktop answer was `/`: the left-hand briefing and the credential card are side by
+   * side there, so the sign-in form is already on screen. Below `lg` that page is one column,
+   * and bouncing every phone to it is what made the login feel buried — the visitor landed on a
+   * long page with the way in somewhere down it.
+   *
+   * So a phone now stays HERE, on the same `/terminal` URL, and is shown the entry gate itself
+   * instead of being redirected. Nothing about the URL contract changes (no new route, no new
+   * nav item, and a bookmarked `/terminal` still works after signing in), and the desktop keeps
+   * its redirect exactly as it was.
+   *
+   * `viewportReady` gates the redirect. `useIsMobileViewport` reports `false` on the first
+   * render (it must, to match the server) and delivers the real answer in its effect, so
+   * redirecting on that first frame would send every phone to `/` before the page had
+   * discovered it was a phone. The hook's effect is declared ABOVE this one and effects run in
+   * order, so by the time this runs the answer is final.
+   */
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || !viewportReady) return;
     if (!user) {
-      router.replace("/");
+      if (!isPhone) router.replace("/");
       return;
     }
     if (user.role !== "PLAYER") {
@@ -54,9 +86,25 @@ export default function TradingTerminalPage() {
     return () => {
       disconnectStream();
     };
-  }, [hydrated, user, router, loadGamesAndSelectDefault, disconnectStream]);
+  }, [hydrated, viewportReady, isPhone, user, router, loadGamesAndSelectDefault, disconnectStream]);
 
-  if (!hydrated || !user) {
+  if (!hydrated) {
+    return (
+      <div className="min-h-screen bg-terminal-bg flex items-center justify-center font-mono text-xs text-terminal-muted">
+        INITIALIZING MTT EXCHANGE TERMINAL...
+      </div>
+    );
+  }
+
+  if (!user) {
+    /*
+     * A phone with no session gets the entry gate here — same page component the root route
+     * renders, so there is no second login form to keep in step. Gated on `viewportReady` too:
+     * rendering the gate on the first frame and then redirecting would be a visible flash on a
+     * desktop, and on a phone it must be the gate from the first painted frame.
+     */
+    if (viewportReady && isPhone) return <EntryGatePage />;
+    // A desk still redirects (the effect above) while this frame is on screen.
     return (
       <div className="min-h-screen bg-terminal-bg flex items-center justify-center font-mono text-xs text-terminal-muted">
         INITIALIZING MTT EXCHANGE TERMINAL...

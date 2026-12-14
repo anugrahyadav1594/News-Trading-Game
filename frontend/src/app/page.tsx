@@ -101,8 +101,17 @@ export default function EntryGatePage() {
       </div>
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-        {/* Left 7 Cols: Tournament Briefing & Quick Demo Access */}
-        <div className="lg:col-span-7 space-y-6">
+        {/*
+          LEFT 7 COLS on a desk — but SECOND on a phone.
+
+          The layout is one column below `lg`, so DOM order *is* reading order there, and the
+          sign-in card used to come after the hero, the three spec cards and the four quick-seat
+          buttons: a visitor on a phone had to scroll past all of it to find the way in. The
+          `order` utilities put the form first on a phone and leave the desktop grid exactly as
+          it was (`lg:order-1` / `lg:order-2` restore the 7/5 columns' visual order there).
+          Only the visual order changes — nothing is duplicated, and no markup moves.
+        */}
+        <div className="lg:col-span-7 space-y-6 order-2 lg:order-1">
           <div className="space-y-3">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded bg-terminal-orange/15 border border-terminal-orange/40 text-terminal-orange font-mono text-xs font-bold">
               MUMBAI TRADING TOURNAMENT • ROUND 1 CHAMPIONSHIP
@@ -206,8 +215,8 @@ export default function EntryGatePage() {
           </div>
         </div>
 
-        {/* Right 5 Cols: Credential Sign-In / Competitor Registration Card */}
-        <div className="lg:col-span-5">
+        {/* Right 5 Cols on a desk; FIRST on a phone, so the way in is not below the fold. */}
+        <div className="lg:col-span-5 order-1 lg:order-2">
           <div className="bg-terminal-panel border border-terminal-borderBright rounded-xl p-6 shadow-2xl space-y-5">
             <div className="grid grid-cols-2 gap-1 bg-[#070A10] p-1 rounded border border-terminal-border font-mono text-xs">
               <button
