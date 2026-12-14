@@ -23,7 +23,7 @@ from sqlalchemy import select
 from app.models.market import MarketDataRecord, ReplayAuditTick
 from app.modules.market_data.audit import TickAudit, prune, record_tick, recent_ticks, summarise
 from app.modules.market_data.diagnostics import (
-    ANOMALY_IMPACT_WITHOUT_FILL,
+    ANOMALY_PRICE_DIVERGED_FROM_SOURCE,
     ANOMALY_NONE,
     ANOMALY_PRICE_MISMATCH,
     ANOMALY_SEQUENCE_GAP,
@@ -139,7 +139,7 @@ def test_a_served_price_that_is_not_the_source_close_is_an_engine_defect():
     assert verdict.is_engine_defect
 
 
-def test_impact_without_executed_flow_is_an_engine_defect():
+def test_price_divergence_is_an_engine_defect():
     verdict = classify(
         ReplayObservation(
             source_sequence=4,
@@ -153,10 +153,10 @@ def test_impact_without_executed_flow_is_an_engine_defect():
             net_executed_flow=Decimal("0"),
         )
     )
-    assert verdict.anomaly == ANOMALY_IMPACT_WITHOUT_FILL
+    assert verdict.anomaly == ANOMALY_PRICE_DIVERGED_FROM_SOURCE
 
 
-def test_impact_that_matches_executed_flow_is_not_an_anomaly():
+def test_executed_flow_does_not_excuse_price_divergence():
     verdict = classify(
         ReplayObservation(
             source_sequence=4,
@@ -170,11 +170,11 @@ def test_impact_that_matches_executed_flow_is_not_an_anomaly():
             net_executed_flow=Decimal("250"),
         )
     )
-    assert verdict.anomaly == ANOMALY_NONE
+    assert verdict.anomaly == ANOMALY_PRICE_DIVERGED_FROM_SOURCE
 
 
-def test_tick_sized_rounding_is_not_called_impact():
-    """A 4-decimal tick rounding must not be reported as invented price movement."""
+def test_price_difference_within_precision_tolerance_is_not_anomaly():
+    """The comparison permits one unit of four-decimal precision."""
     verdict = classify(
         ReplayObservation(
             source_sequence=4,
@@ -184,7 +184,7 @@ def test_tick_sized_rounding_is_not_called_impact():
             current_close=Decimal("1000"),
             served_price=Decimal("1000"),
             reference_price=Decimal("1000"),
-            live_price=Decimal("1000.05"),
+            live_price=Decimal("1000.0001"),
             net_executed_flow=Decimal("0"),
         )
     )
@@ -359,24 +359,7 @@ async def test_summary_separates_source_gaps_from_engine_defects(db_session):
 
 
 def test_a_forming_candle_is_not_an_engine_defect():
-    """THE FALSE POSITIVE THAT FLOODED THE LEDGER.
-
-    A candle is revealed second by second: its provisional close is a fraction of the
-    way from the open to the source record's close, so for nine seconds out of ten it
-    is legitimately different from that close. The served price, however, is the
-    source close from the very first second.
-
-    ``PRICE_MISMATCH`` compares the two. When it compared them against
-    ``current_close`` (the provisional candle) it therefore fired on 9 of every 10
-    ticks of every instrument in every game -- a defect report for the normal case.
-    That is what the record looked like: 50 anomalies in 10 ticks of a 5-instrument
-    harness, all of them ``PRICE_MISMATCH``, all of them healthy ticks. Each one also
-    forced an audit row and a prune query into the tick's transaction, so a false
-    alarm was paying real latency.
-
-    The comparison belongs against ``source_close``: the immutable record the tick is
-    meant to have served.
-    """
+    """The current close is authoritative even before the source candle finalizes."""
     verdict = classify(
         ReplayObservation(
             source_sequence=10,
@@ -387,9 +370,9 @@ def test_a_forming_candle_is_not_an_engine_defect():
             # the way to the record's 1002.0 close, and that is correct.
             current_close=Decimal("1000.4"),
             source_close=Decimal("1002"),
-            served_price=Decimal("1002"),
+            served_price=Decimal("1000.4"),
             reference_price=Decimal("1002"),
-            live_price=Decimal("1002"),
+            live_price=Decimal("1000.4"),
             net_executed_flow=Decimal("0"),
         )
     )

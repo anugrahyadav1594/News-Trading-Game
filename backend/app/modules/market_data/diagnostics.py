@@ -20,12 +20,9 @@ An **engine anomaly** is anything the source data does not explain:
 ``SEQUENCE_REPEAT``
     the same source record was consumed twice (a duplicated tick);
 ``PRICE_MISMATCH``
-    the price served to participants is not the stored source close. Compared
-    against ``source_final_ohlc``, never against the provisional forming candle,
-    whose close is meant to differ from the record until the candle completes;
-``IMPACT_WITHOUT_FILL``
-    the live price differs from the reference while the recorded executed flow is
-    zero (impact must only ever come from fills).
+    the served price differs from the visible forming candle close;
+``PRICE_DIVERGED_FROM_SOURCE``
+    a legacy live-price observation differs from the visible forming close.
 
 ``NONE`` means the tick is fully explained by the dataset.
 """
@@ -42,7 +39,7 @@ ANOMALY_SOURCE_GAP = "SOURCE_GAP"
 ANOMALY_SEQUENCE_GAP = "SEQUENCE_GAP"
 ANOMALY_SEQUENCE_REPEAT = "SEQUENCE_REPEAT"
 ANOMALY_PRICE_MISMATCH = "PRICE_MISMATCH"
-ANOMALY_IMPACT_WITHOUT_FILL = "IMPACT_WITHOUT_FILL"
+ANOMALY_PRICE_DIVERGED_FROM_SOURCE = "PRICE_DIVERGED_FROM_SOURCE"
 
 #: A discontinuity smaller than this is tick noise, not a gap. One tick on a
 #: 1 000-point instrument is 0.005 %; a real gap is orders of magnitude larger.
@@ -79,17 +76,7 @@ class ReplayObservation:
     reference_price: Decimal | None
     live_price: Decimal | None
     net_executed_flow: Decimal | None
-    #: The immutable dataset record's close for this tick (``source_final_ohlc``).
-    #:
-    #: This is what ``served_price`` must equal. ``current_close`` is deliberately
-    #: NOT used for that comparison: a forming candle is a partial reveal of the
-    #: source record, so for nine seconds out of ten its close legitimately differs
-    #: from the close the record will finalise to. Comparing against it flagged
-    #: every healthy tick as an engine defect and wrote a row per instrument per
-    #: second to say so.
-    #:
-    #: Defaults to ``None`` so a caller with no source record (a synthetic state)
-    #: keeps the old ``current_close`` behaviour.
+    #: Immutable final dataset close, retained for provenance, not price authority.
     source_close: Decimal | None = None
 
 
@@ -163,13 +150,8 @@ def classify(
                 ),
             )
 
-    # "Served" is checked against the SOURCE record, because that is the price the
-    # tick is supposed to have served. ``current_close`` is the provisional candle,
-    # which differs from the record on purpose while the candle is forming; using it
-    # here reported every non-final tick as an engine defect. Callers that have no
-    # source record (synthetic states) fall back to ``current_close``, preserving the
-    # old check for them.
-    expected_close = obs.source_close if obs.source_close is not None else obs.current_close
+    # The forming close, not the eventual source close, is the current price.
+    expected_close = obs.current_close
     if (
         obs.served_price is not None
         and expected_close is not None
@@ -178,24 +160,15 @@ def classify(
         return Discontinuity(
             ANOMALY_PRICE_MISMATCH,
             pct,
-            (
-                f"served {obs.served_price} but the source record's close is "
-                f"{expected_close}"
-            ),
+            f"served {obs.served_price} but the forming candle close is {expected_close}",
         )
 
-    if obs.reference_price is not None and obs.live_price is not None:
-        moved = abs(to_dec(obs.live_price) - to_dec(obs.reference_price))
-        flow = abs(to_dec(obs.net_executed_flow)) if obs.net_executed_flow is not None else Decimal("0")
-        if moved > impact_tolerance(obs.reference_price) and flow == 0:
-            return Discontinuity(
-                ANOMALY_IMPACT_WITHOUT_FILL,
-                pct,
-                (
-                    f"live {obs.live_price} differs from reference "
-                    f"{obs.reference_price} with zero executed flow"
-                ),
-            )
+    if (obs.live_price is not None and expected_close is not None
+            and abs(to_dec(obs.live_price) - to_dec(expected_close)) > PRICE_TOLERANCE):
+        return Discontinuity(
+            ANOMALY_PRICE_DIVERGED_FROM_SOURCE, pct,
+            f"observed price {obs.live_price} differs from forming close {expected_close}",
+        )
 
     # ---- then the data's own volatility --------------------------------------
     if pct is not None and abs(pct) >= gap_threshold_pct:

@@ -135,15 +135,15 @@ async def test_the_quote_advances_with_the_session_clock_from_the_tape(db_sessio
                 elapsed_sec=10 * step + 1, now=now, reference_row=ref, persist=False,
             )
             seen.append(Decimal(str(snap.market_price)))
-            # The replay price IS a row of the source file, in order.
+            # The visible close is authoritative; final source data is preserved.
             expected_index = mapping.historical_record_count + step
-            assert Decimal(str(snap.market_price)) == Decimal(
-                str(records[expected_index].close_price)
-            ), f"step {step} did not replay row {expected_index}"
+            assert snap.market_price == Decimal(str(snap.current["close"]))
+            assert Decimal(str(snap.current["source_final_ohlc"]["close"])) == records[expected_index].close_price
+            assert "live_price" not in snap.current
+            assert "impact" not in snap.current
 
     # Four different source rows, so the quote genuinely moves.
     assert len(seen) == 4
-    assert seen == _source_rows(records, mapping.historical_record_count, 4)
     assert len(set(seen)) > 1
 
 

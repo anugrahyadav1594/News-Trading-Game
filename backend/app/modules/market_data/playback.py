@@ -1061,8 +1061,7 @@ async def playback_stock(
         #   * ``open/high/low/close``-> the provisional candle for this second;
         #   * a persisted ``MarketCandle`` row is only ever written when the candle
         #     completes, and then it is the exact source record;
-        #   * ``reference_price``    -> the source close, used for execution;
-        #   * ``live_price``         -> reference + executed-flow impact (overlay).
+        #   * ``market_price``       -> the currently visible forming close.
         forming = _forming_candle(
             ctx=ctx,
             source=source_ohlc,
@@ -1100,39 +1099,12 @@ async def playback_stock(
         prior_close = to_dec(prev.close_price) if prev is not None else None
         previous_sequence_no = prev.source_sequence_no if prev is not None else None
 
-        # Market price = the price currently on the tape: the source record's own
-        # close, which is identical while forming and once finalised.
-        market_price = source_ohlc.close
+        # The visible forming candle close is the sole market price authority.
+        market_price = forming.close
 
     current["market_price"] = float(market_price)
     current["replay_state"] = position.state
     current["replay_position"] = position.as_payload()
-
-    # ---- Live simulation overlay -------------------------------------------
-    # The reference price is the historical record above. The live price adds a
-    # bounded function of *executed* participant flow and never writes back into
-    # the reference, so the historical series stays immutable no matter how much
-    # a participant trades.
-    reference_price = market_price
-    # ``impact_fills`` may be supplied by the caller, which already fetched the whole
-    # game's decay window in one statement. Falling back to the per-instrument read
-    # keeps every existing caller working unchanged.
-    if impact_fills is None:
-        impact_fills = await load_impact_fills(session, game=game, stock=stock, now=now)
-    live_quote = compute_live_price(
-        reference_price=reference_price,
-        fills=impact_fills,
-        now=now,
-        reference_flow=reference_flow_quantity(
-            dataset_volume=source_volume_value or 0,
-            initial_allocation_shares=stock.initial_allocation_shares or 0,
-        ),
-        alpha=impact_alpha_for(game),
-        tick_size=to_dec(stock.tick_size),
-    )
-    current["reference_price"] = float(live_quote.reference_price)
-    current["live_price"] = float(live_quote.live_price)
-    current["impact"] = live_quote.as_payload()
 
     has_trades = bool(reference_row.has_trades) if reference_row is not None else False
     ltp = (
@@ -1156,8 +1128,6 @@ async def playback_stock(
         market_elapsed_sec=elapsed_sec,
         historical_record_count=ctx.historical_record_count,
         prior_close=prior_close,
-        live_price=live_quote.live_price,
-        impact=live_quote,
         replay=position,
         source_sequence_no=(
             live_row.source_sequence_no if live_row is not None else source_seq
@@ -1300,17 +1270,11 @@ def snapshot_payload(
     change_pct = (change / Decimal(str(open_reference)) * 100) if Decimal(str(open_reference)) > 0 else Decimal("0")
 
     has_trades = bool(reference_row.has_trades) if reference_row is not None else False
-    impact = result.impact
     replay = result.replay
     return {
         "candle": current,
         "completed": completed,
         "market_price": str(current["market_price"]),
-        # Two independent representations, never merged: the immutable historical
-        # reference and the live price with participant impact on top of it.
-        "reference_price": str(impact.reference_price) if impact is not None else str(current["market_price"]),
-        "live_price": str(impact.live_price) if impact is not None else str(current["market_price"]),
-        "impact": impact.as_payload() if impact is not None else None,
         "replay": replay.as_payload() if replay is not None else None,
         "last_price": str(current["market_price"]),
         "candle_open": str(open_reference),

@@ -8,7 +8,7 @@ from decimal import Decimal
 
 logger = logging.getLogger(__name__)
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.decimal_utils import ONE, ZERO, round_to_tick, to_dec
@@ -823,14 +823,6 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     await acquire_stock_matching_lock(session, game_id, stock.id)
     stock = (await session.execute(select(Stock).where(Stock.id == stock.id).with_for_update())).scalar_one()
     if not stock.trading_enabled: raise StockHaltedError(f"Trading in {stock.symbol} is halted.")
-    # Serialise order submission per instrument so two simultaneous fills can never
-    # both consume the same one-second quote snapshot, and re-read the quote while
-    # holding the lock. This cannot deadlock with candle writes: the market-data
-    # worker is the only candle writer and it takes no order lock.
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-        {"key": f"order:{game_id}:{stock.id}"},
-    )
     ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game_id,
         MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
     if ref.best_bid is None or ref.best_ask is None: raise OrderValidationError("Scenario quotes are unavailable.")

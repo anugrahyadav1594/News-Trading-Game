@@ -134,19 +134,18 @@ async def test_a_genuine_engine_defect_is_still_flagged_from_floats(db_session, 
     assert row.anomaly == "PRICE_MISMATCH"
 
 
-async def test_zero_flow_means_reference_equals_live(db_session, ids):
+async def test_audit_preserves_source_close_and_forming_market_price(db_session, ids):
     game_id, stock_id = ids
-    impact = _Impact(reference="1000.0000", live="1000.0000", net="0.0000")
-    await _tick(
-        db_session, game_id=game_id, stock_id=stock_id, symbol="INFY",
-        state=_State(close=1000.0, impact=impact),
-    )
+    state = _State(close=1000.0)
+    state.current["source_final_ohlc"] = {"close": 1002.0}
+    await _tick(db_session, game_id=game_id, stock_id=stock_id, symbol="INFY", state=state)
     row = (
         await db_session.execute(
             select(ReplayAuditTick).where(ReplayAuditTick.game_id == game_id)
         )
     ).scalar_one()
-    assert row.reference_price == row.live_price
+    assert row.reference_price == Decimal("1002.0000")
+    assert row.live_price == Decimal("1000.0000")
     assert row.anomaly == "NONE"
 
 

@@ -65,7 +65,6 @@ from app.modules.market_data.diagnostics import ReplayObservation, classify
 from app.modules.market_data.playback import (
     CANDLE_INTERVAL_SEC,
     CANDLE_UPDATE_SEC,
-    load_impact_fills_for_game,
     market_elapsed_seconds,
     playback_stock,
     snapshot_payload,
@@ -607,12 +606,6 @@ class BackgroundEngineLoops:
                     mapped_stock_ids = await mapped_instruments(session, gid)
                     t = mark("lock_refs", t)
 
-                    # The executed-flow window that moves every live price, in one
-                    # statement for the whole game instead of one per instrument per
-                    # second. It is the same window for all of them.
-                    impact_fills = await load_impact_fills_for_game(
-                        session, game=game, now=now
-                    )
                     market_sec = market_elapsed_seconds(game, now)
                     # One pass over the recent trade tape for every instrument,
                     # instead of three trade queries per instrument below.
@@ -686,7 +679,6 @@ class BackgroundEngineLoops:
                             elapsed_sec=market_sec,
                             now=now,
                             reference_row=ref,
-                            impact_fills=impact_fills.get(st.id, []),
                             # This transaction holds every instrument's advisory lock
                             # already (see the lock-order block above), so the replay
                             # must not pay five more round trips to take them again.
@@ -706,26 +698,9 @@ class BackgroundEngineLoops:
                         )
                         if self.metrics.leader:
                             t = mark("audit", t)
-                        # Publish the two representations side by side. The reference
-                        # (historical record) stays in ``fundamental_ref_price``; the
-                        # live price with participant impact goes in its own columns, so
-                        # trading can never overwrite history.
-                        if candle_state.impact is not None:
-                            ref.fundamental_ref_price = candle_state.impact.reference_price
-                            ref.live_simulated_price = candle_state.impact.live_price
-                            ref.impact_net_quantity = candle_state.impact.net_executed_quantity
-                            ref.impact_buy_quantity = candle_state.impact.executed_buy_quantity
-                            ref.impact_sell_quantity = candle_state.impact.executed_sell_quantity
-                            ref.impact_alpha = candle_state.impact.impact_alpha
-                        # The official mark and the executable quotes are anchored to
-                        # the LIVE simulated price, so valuation, order book and fills
-                        # agree with what the player sees while the chart candles
-                        # themselves remain the untouched historical record.
-                        ref.official_mtm_price = (
-                            candle_state.live_price
-                            if candle_state.live_price is not None
-                            else candle_state.market_price
-                        )
+                        # The visible replay candle close drives the published mark.
+                        ref.fundamental_ref_price = candle_state.market_price
+                        ref.official_mtm_price = candle_state.market_price
                         quote_anchor_px = ref.official_mtm_price
                         if candle_state.last_traded_price is not None:
                             ref.last_traded_price = candle_state.last_traded_price
@@ -842,8 +817,7 @@ class BackgroundEngineLoops:
             return None if value is None else to_dec(str(value))
 
         def source_close() -> Decimal | None:
-            # The immutable dataset record behind the forming candle. This -- not the
-            # provisional close -- is what the served price has to match.
+            # Preserve the immutable final source close for audit provenance.
             if not state.current:
                 return None
             final = state.current.get("source_final_ohlc") or {}
@@ -859,13 +833,9 @@ class BackgroundEngineLoops:
                 current_close=candle_price("close"),
                 source_close=source_close(),
                 served_price=state.market_price,
-                reference_price=(
-                    state.impact.reference_price if state.impact is not None else None
-                ),
-                live_price=state.live_price,
-                net_executed_flow=(
-                    state.impact.net_executed_quantity if state.impact is not None else None
-                ),
+                reference_price=source_close(),
+                live_price=state.market_price,
+                net_executed_flow=None,
             )
             verdict = classify(observation)
             replay_tick = int(market_sec // CANDLE_INTERVAL_SEC)
@@ -901,12 +871,8 @@ class BackgroundEngineLoops:
                     reference_price=observation.reference_price,
                     live_price=observation.live_price,
                     net_executed_flow=observation.net_executed_flow,
-                    impact_fraction=(
-                        state.impact.impact_fraction if state.impact is not None else None
-                    ),
-                    impact_alpha=(
-                        state.impact.impact_alpha if state.impact is not None else None
-                    ),
+                    impact_fraction=None,
+                    impact_alpha=None,
                     gap_pct=verdict.gap_pct,
                     anomaly=verdict.anomaly,
                     anomaly_detail=verdict.detail,

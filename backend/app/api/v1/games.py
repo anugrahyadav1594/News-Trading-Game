@@ -157,13 +157,8 @@ async def build_stocks_watchlist(
         # The worker settles the stored book once per second; deriving the displayed
         # pair from the same candle price removes any visible lag between the chart,
         # the price strip and the order book.
-        # ``market_price`` on the candle is the *historical reference*: the exact
-        # replayed source price. The executable price is the live simulation --
-        # the reference plus this game's bounded participant-flow impact. The
-        # frontend draws the immutable historical candles and overlays the live
-        # price, so the two must never be conflated in one field.
-        reference_px = to_dec(candle_state["market_price"])
-        shown_px = to_dec(candle_state.get("live_price") or reference_px)
+        # The displayed price is the visible replay candle close.
+        shown_px = to_dec(candle_state["market_price"])
         # The PUBLISHED quote, read from the columns the market worker writes once
         # per tick. This used to be re-derived here from the live price with a
         # hardcoded 12 bps, which meant the watchlist could quote a different bid
@@ -191,9 +186,6 @@ async def build_stocks_watchlist(
                 "initial_allocation_shares": st.initial_allocation_shares,
                 "fundamental_ref_price": str(to_dec(ref.fundamental_ref_price)),
                 "market_price": str(shown_px),
-                "reference_price": str(reference_px),
-                "live_price": str(shown_px),
-                "impact": candle_state.get("impact"),
                 "replay": candle_state.get("replay"),
                 "candle_open": str(candle_state["candle_open"]),
                 "last_price": str(shown_px),
