@@ -219,3 +219,69 @@ describe("active list", () => {
     expect(text).toMatch(/approximation|not tick|no trade-level volume/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// The desktop variant is unchanged by the mobile presentation
+// ---------------------------------------------------------------------------
+describe("the inline (desktop) presentation is the default and is not degraded", () => {
+  /**
+   * `IndicatorsPanel` gained a `variant` prop so the phone can render it in a bottom sheet.
+   * The risk of a change like that is silent desktop drift: a class that becomes conditional
+   * and loses its value on the branch nobody re-checked. These assertions pin the desktop
+   * branch's distinguishing features, so a regression there fails a test rather than being
+   * discovered by eye.
+   *
+   * The default matters on its own: `DesktopIndicatorSidebar` renders `<IndicatorsPanel />`
+   * with no props and must keep getting the sidebar presentation.
+   */
+  const FIRST_ADD = () => container.querySelector("[aria-label^='Add ']")!;
+
+  it("defaults to the sidebar presentation", () => {
+    render(<IndicatorsPanel />);
+    // The catalogue keeps its own bounded scroll box on the desk, because the sidebar column
+    // also holds Market Watch and Chart Drawings.
+    const catalogue = container.querySelector('[data-testid="indicator-catalogue"]')!;
+    expect(catalogue.className).toContain("max-h-[280px]");
+    expect(catalogue.className).toContain("overflow-y-auto");
+
+    // Desktop type and target sizes.
+    const search = container.querySelector('[data-testid="indicator-search"]') as HTMLInputElement;
+    expect(search.className).toContain("text-[11px]");
+    expect(search.className).not.toContain("text-base");
+    expect(search.className).not.toContain("min-h-[40px]");
+
+    const add = FIRST_ADD();
+    expect(add.className).not.toContain("min-h-[40px]");
+    expect(add.className).toContain("p-1");
+  });
+
+  it("matches the explicit inline variant exactly", () => {
+    render(<IndicatorsPanel />);
+    const implicit = container.innerHTML;
+    act(() => root.render(<IndicatorsPanel variant="inline" />));
+    expect(container.innerHTML).toBe(implicit);
+  });
+
+  it("renders the sheet variant with the mobile affordances instead", () => {
+    act(() => root.render(<IndicatorsPanel variant="sheet" />));
+    const catalogue = container.querySelector('[data-testid="indicator-catalogue"]')!;
+    // No nested scroller: the sheet body is the scroller.
+    expect(catalogue.className).not.toContain("max-h-[280px]");
+    const search = container.querySelector('[data-testid="indicator-search"]') as HTMLInputElement;
+    expect(search.className).toContain("text-base");
+    expect(FIRST_ADD().className).toContain("min-h-[40px]");
+  });
+
+  it("keeps the sidebar entry point working with the sheet variant in existence", () => {
+    render(<DesktopIndicatorSidebar />);
+    // Collapsed: one row, no panel.
+    expect(container.querySelector('[data-testid="indicators-sidebar-collapsed"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="indicators-panel"]')).toBeNull();
+
+    act(() => useIndicatorStore.getState().openPanel(true));
+    expect(container.querySelector('[data-testid="indicators-panel"]')).not.toBeNull();
+    // And that panel is the INLINE one.
+    const catalogue = container.querySelector('[data-testid="indicator-catalogue"]')!;
+    expect(catalogue.className).toContain("max-h-[280px]");
+  });
+});

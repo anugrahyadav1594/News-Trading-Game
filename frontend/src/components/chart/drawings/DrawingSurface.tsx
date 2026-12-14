@@ -20,6 +20,8 @@ import { DrawingToolbar } from "./DrawingToolbar";
 import { DrawingLayer, type DrawingLayerHandle } from "./DrawingLayer";
 import { useDrawings } from "./useDrawings";
 import { useDrawingUiStore } from "@/store/drawingUiStore";
+import { useIsDesktopViewport } from "@/hooks/useIsDesktopViewport";
+import { useMobileIndicatorsStore } from "@/store/mobileIndicatorsStore";
 import { useIndicatorStore } from "@/store/indicatorStore";
 import { useTerminalStore } from "@/store/terminalStore";
 import type { Drawing, DrawingTool } from "@/lib/drawings/types";
@@ -105,8 +107,34 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
   const openPanel = useDrawingUiStore((s) => s.openPanel);
   const resetUi = useDrawingUiStore((s) => s.reset);
   const [confirmClear, setConfirmClear] = useState(false);
-  const indicatorsOpen = useIndicatorStore((s) => s.panelOpen);
-  const toggleIndicators = useIndicatorStore((s) => s.togglePanel);
+  /*
+   * THE INDICATORS BUTTON HAS TWO PRESENTATIONS, AND IT MUST PICK ONE.
+   *
+   * On a desktop the button expands the Indicators section of the left sidebar. On a phone
+   * that column is not on screen, so the same button must raise the bottom sheet. Calling
+   * `togglePanel()` on a phone flipped an invisible sidebar flag and nothing happened — the
+   * reported "the Indicators button does nothing on mobile".
+   *
+   * The *styling* still comes from the side the participant is actually looking at, so the
+   * button's active state is honest in both layouts. The indicator DATA is the same store
+   * either way: this chooses a presentation, never a second source of truth.
+   */
+  const isDesktopViewport = useIsDesktopViewport();
+  const sidebarOpen = useIndicatorStore((s) => s.panelOpen);
+  const togglePanel = useIndicatorStore((s) => s.togglePanel);
+  const mobileSheetOpen = useMobileIndicatorsStore((s) => s.sheetOpen);
+  const openMobileSheet = useMobileIndicatorsStore((s) => s.open);
+  const closeMobileSheet = useMobileIndicatorsStore((s) => s.close);
+  const indicatorsOpen = isDesktopViewport ? sidebarOpen : mobileSheetOpen;
+  const toggleIndicators = useCallback(() => {
+    if (!isDesktopViewport) {
+      // The phone's sheet is exclusive with the others, so a tap on an open sheet closes it.
+      if (useMobileIndicatorsStore.getState().sheetOpen) closeMobileSheet();
+      else openMobileSheet();
+      return;
+    }
+    togglePanel();
+  }, [closeMobileSheet, isDesktopViewport, openMobileSheet, togglePanel]);
   const indicatorCount = useIndicatorStore((s) => s.instances.length);
 
   const setActiveTool = useCallback((tool: DrawingTool | null) => armTool(tool), [armTool]);

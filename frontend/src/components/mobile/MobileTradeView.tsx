@@ -35,10 +35,13 @@ import {
   TrendingUp,
   Wallet,
 } from "lucide-react";
+import { Activity } from "lucide-react";
 import { MarketLineChart } from "@/components/MarketLineChart";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
 import { DrawingPanel } from "@/components/chart/drawings/DrawingPanel";
+import { IndicatorsPanel } from "@/components/chart/indicators/IndicatorsPanel";
+import { MOBILE_PANE_HEIGHT } from "@/components/chart/indicators/useIndicatorCharts";
 import { MobileSheet } from "@/components/mobile/MobileSheet";
 import { useDrawings } from "@/components/chart/drawings/useDrawings";
 import {
@@ -54,6 +57,8 @@ import {
 import { useStableStocks } from "@/lib/selectors";
 import { useAccountValuation } from "@/lib/useAccountValuation";
 import { useDrawingUiStore } from "@/store/drawingUiStore";
+import { useIndicatorStore } from "@/store/indicatorStore";
+import { useMobileIndicatorsStore } from "@/store/mobileIndicatorsStore";
 import { useTerminalStore } from "@/store/terminalStore";
 import type { OrderAction } from "@/types/exchange";
 
@@ -79,6 +84,19 @@ export function MobileTradeView() {
   const armDrawingTool = useDrawingUiStore((s) => s.arm);
   const selectDrawing = useDrawingUiStore((s) => s.select);
   const drawings = useDrawings();
+
+  /*
+   * INDICATORS — data from the SHARED store, presentation from the phone's own flag.
+   *
+   * `instances` here is the same array `MarketLineChart` renders from, so an indicator added
+   * in this sheet is on the chart before the sheet is closed, and there is nothing to "sync".
+   * Only the sheet's visibility is mobile-specific (see `mobileIndicatorsStore` for why the
+   * desktop `panelOpen` must not be reused as a modal flag).
+   */
+  const indicatorSheetOpen = useMobileIndicatorsStore((s) => s.sheetOpen);
+  const openIndicatorSheet = useMobileIndicatorsStore((s) => s.open);
+  const closeIndicatorSheet = useMobileIndicatorsStore((s) => s.close);
+  const indicatorCount = useIndicatorStore((s) => s.instances.length);
 
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
   const status = clock?.status || activeGame?.status || "LOBBY";
@@ -109,7 +127,46 @@ export function MobileTradeView() {
    */
   const openTicket = (action: OrderAction) => {
     setTicketAction(action);
+    closeIndicatorSheet();
     setSheet("ticket");
+  };
+
+  /*
+   * ONE SHEET AT A TIME.
+   *
+   * The existing sheets are addressed by this local union, but the drawings sheet is ALSO
+   * driven by the shared `drawingUiStore.panelOpen` (so the chart's own Draw button works on a
+   * phone). Two flags for one sheet means opening Indicators had to actively close the
+   * drawings flag as well, or both panels would be mounted at once — the "opening one opens
+   * the other" class of bug.
+   *
+   * Every entry point routes through here, so exclusivity is asserted in one place rather
+   * than re-derived at each button. Closing Indicators never touches drawings or the armed
+   * tool, and closing drawings never touches indicators: only the *other* sheet is dismissed.
+   */
+  /**
+   * The Indicators button toggles, like the desktop toolbar's does. Tapping it while the
+   * sheet is up closes it — the alternative (open-only) leaves the participant hunting for
+   * the ✕ when the button they just pressed is still on screen behind the backdrop.
+   */
+  const toggleIndicatorSheet = () => {
+    if (useMobileIndicatorsStore.getState().sheetOpen) {
+      closeIndicatorSheet();
+      return;
+    }
+    openSheet("indicators");
+  };
+
+  const openSheet = (target: "book" | "drawings" | "indicators") => {
+    if (target === "indicators") {
+      openDrawingPanel(false);
+      setSheet(null);
+      openIndicatorSheet();
+      return;
+    }
+    closeIndicatorSheet();
+    if (target === "drawings") openDrawingPanel(true);
+    setSheet(target);
   };
 
   return (
@@ -184,7 +241,7 @@ export function MobileTradeView() {
         <div className="flex gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => setSheet("book")}
+            onClick={() => openSheet("book")}
             className="min-h-[36px] px-2 rounded border border-terminal-border text-terminal-muted flex items-center gap-1 text-[10px]"
             aria-label="Open L2 order book"
             data-testid="mobile-open-book"
@@ -193,13 +250,48 @@ export function MobileTradeView() {
           </button>
           <button
             type="button"
-            onClick={() => openDrawingPanel(true)}
-            className="min-h-[36px] px-2 rounded border border-terminal-border text-terminal-muted flex items-center gap-1 text-[10px]"
+            onClick={() => openSheet("drawings")}
+            className={`min-h-[36px] px-2 rounded border flex items-center gap-1 text-[10px] ${
+              sheet === "drawings" || drawingPanelOpen
+                ? "border-terminal-orange bg-terminal-orange/12 text-terminal-orange"
+                : "border-terminal-border text-terminal-muted"
+            }`}
             aria-label="Open drawing tools"
+            aria-pressed={sheet === "drawings" || drawingPanelOpen}
             data-testid="mobile-open-drawings"
           >
             <PencilRuler className="w-3.5 h-3.5" />
             {drawings.summary.total > 0 ? drawings.summary.total : ""}
+          </button>
+
+          {/*
+            INDICATORS.
+
+            This used to be missing entirely: the chart's own toolbar has an Indicators button,
+            but that button toggles `indicatorStore.panelOpen`, which expands the desktop
+            sidebar section — a column that does not exist below `lg`. So on a phone the button
+            was either absent or, when reached through the shared toolbar, flipped a flag with
+            no observable effect.
+
+            It opens the sheet below, which renders the SAME `IndicatorsPanel` against the
+            SAME store. The count is the shared instance count, so it always matches what the
+            chart is drawing.
+          */}
+          <button
+            type="button"
+            onClick={toggleIndicatorSheet}
+            className={`min-h-[36px] px-2 rounded border flex items-center gap-1 text-[10px] ${
+              indicatorSheetOpen
+                ? "border-terminal-orange bg-terminal-orange/12 text-terminal-orange"
+                : "border-terminal-border text-terminal-muted"
+            }`}
+            aria-label="Open indicators"
+            aria-pressed={indicatorSheetOpen}
+            aria-expanded={indicatorSheetOpen}
+            data-testid="mobile-open-indicators"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            {indicatorCount > 0 ? indicatorCount : ""}
           </button>
         </div>
       </div>
@@ -212,7 +304,14 @@ export function MobileTradeView() {
         every moment, including while a drawing is being placed.
       */}
       <div className="px-0 py-1.5">
-        <MarketLineChart height={300} />
+        {/*
+          `paneHeight` and `mobileTouchScroll` are the only mobile differences on the chart:
+          lower panes are 132 px instead of 110 px, and a vertical finger drag scrolls the
+          PAGE rather than panning a price scale that is pinned anyway. Without the second one
+          the panes below the fold could not be reached at all — every vertical swipe was
+          swallowed by the chart. Both are opt-in props, so the desktop path is untouched.
+        */}
+        <MarketLineChart height={300} paneHeight={MOBILE_PANE_HEIGHT} mobileTouchScroll />
       </div>
 
       {/* ---- F. open positions summary ------------------------------------- */}
@@ -403,6 +502,33 @@ export function MobileTradeView() {
             onStyleChange={(id, patch) => drawings.setStyle(id, patch)}
             onClose={() => openDrawingPanel(false)}
           />
+        </div>
+      </MobileSheet>
+
+      {/*
+        INDICATORS SHEET.
+
+        Same primitive as the book, ticket and drawings sheets, so keyboard handling, focus
+        restoration, backdrop dismissal, safe-area padding and scroll locking are the ones
+        already tested. The body is the scroll container (no inner scroll box), which is what
+        lets a finger flick through a long catalogue without catching on a nested region.
+
+        `h-[72dvh]` gives the catalogue room to be readable while still leaving the chart
+        visible above the sheet — `dvh`, not `vh`, so the on-screen keyboard shrinks the sheet
+        instead of hiding its controls behind itself. `overflow-x-hidden` is belt and braces
+        against a long indicator name: every row already truncates, and horizontal scrolling
+        inside a bottom sheet is a trap, not a feature.
+      */}
+      <MobileSheet
+        open={indicatorSheetOpen}
+        onClose={closeIndicatorSheet}
+        title="Indicators"
+        meta={selectedSymbol}
+        bodyClassName="px-1 pt-1 pb-2 overflow-x-hidden"
+        testId="mobile-indicators-sheet"
+      >
+        <div className="h-[72dvh] flex flex-col" data-testid="mobile-indicators-sheet-body">
+          <IndicatorsPanel variant="sheet" />
         </div>
       </MobileSheet>
     </div>

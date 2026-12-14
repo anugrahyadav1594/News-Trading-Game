@@ -25,7 +25,32 @@ import { useIndicatorCharts } from "@/components/chart/indicators/useIndicatorCh
 import { useIndicatorStore } from "@/store/indicatorStore";
 import type { OhlcvBar } from "@/lib/indicators/types";
 
-interface Props { height?: number }
+interface Props {
+  height?: number;
+  /**
+   * Height of each LOWER INDICATOR PANE, in px. Omitted on the desktop, which keeps the
+   * existing 110 px; the phone layout passes a taller value because there the page scrolls
+   * instead of a fixed column having to fit.
+   *
+   * It is a prop rather than a breakpoint inside the chart for the same reason the drawing
+   * overlay is: the chart is shared by both layouts and must not consult the viewport itself,
+   * so nothing about the desktop rendering depends on a media query.
+   */
+  paneHeight?: number;
+  /**
+   * Let a vertical finger drag scroll the PAGE instead of panning the chart's price scale.
+   *
+   * False on the desktop (a mouse drag pans nothing vertically there anyway) and TRUE on the
+   * phone, where a chart plus three 132 px indicator panes is far taller than the screen. With
+   * the library's default (`vertTouchDrag: true`) every vertical swipe that began on a chart
+   * panned the price axis and the page never moved, so the panes below the fold were
+   * unreachable — the "can't scroll through the indicator panes" report.
+   *
+   * Passed as a prop for the same reason as `paneHeight`: the chart must not consult the
+   * viewport, so the desktop path is decided by the caller and stays exactly as it was.
+   */
+  mobileTouchScroll?: boolean;
+}
 
 /**
  * Chart coordinate origin. Candle times are synthetic "record ordinals"
@@ -47,7 +72,7 @@ const WINDOWS: Array<{ id: CandleWindow; label: string }> = [
 
 const recordLabel = candleRecordLabel;
 
-export function MarketLineChart({ height = 320 }: Props) {
+export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = false }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
@@ -246,6 +271,9 @@ export function MarketLineChart({ height = 320 }: Props) {
     bars: indicatorBars,
     profileBars: indicatorProfileBars,
     width: chartWidth,
+    // `undefined` falls back to `PANE_HEIGHT` inside the hook, so the desktop value is
+    // decided in exactly one place.
+    paneHeight,
   });
 
   const datasetIsCurrent = datasetMatches(chartDataset, {
@@ -301,6 +329,29 @@ export function MarketLineChart({ height = 320 }: Props) {
         timeFormatter: (time: Time) =>
           candleRecordLabel(typeof time === "number" ? time : 0),
       },
+      /*
+        TOUCH: horizontal gestures stay the chart's, vertical ones belong to the page.
+
+        A chart on a phone is taller than the viewport once indicator panes are under it, and
+        the library's default takes BOTH axes of a touch drag (`vertTouchDrag: true`). The
+        result looked like a frozen page: swiping up over the candles panned the price scale
+        (which is pinned anyway) and the panes below the fold could not be reached.
+
+        `horzTouchDrag` stays on so panning through history still works with a finger, pinch
+        zoom is untouched, and the desktop branch is the library default — this block only
+        changes anything when the caller asks for it.
+      */
+      ...(mobileTouchScroll
+        ? {
+            handleScroll: {
+              mouseWheel: true,
+              pressedMouseMove: true,
+              horzTouchDrag: true,
+              vertTouchDrag: false,
+            },
+            kineticScroll: { mouse: false, touch: true },
+          }
+        : {}),
     });
     const series = chart.addCandlestickSeries({
       upColor: "#22C55E",
@@ -889,7 +940,15 @@ export function MarketLineChart({ height = 320 }: Props) {
                   </span>
                 )}
               </span>
-              <div ref={registerPane(instance.id)} className="w-full" style={{ height: 110 }} />
+              <div
+                ref={registerPane(instance.id)}
+                // The horizontal pans stay with the pane's own time scale, so the synced
+                // viewport is untouched; a vertical finger drag is left to the page, for the
+                // same reason as `vertTouchDrag: false` above.
+                className="w-full"
+                style={{ height: paneHeight ?? 110 }}
+                data-testid={`indicator-pane-${instance.kind.toLowerCase()}`}
+              />
             </div>
           ))}
         </div>

@@ -63,8 +63,19 @@ const BASE_OPTIONS = {
   handleScale: { mouseWheel: false, pinch: false, axisPressedMouseMove: false, axisDoubleClickReset: false },
 } as const;
 
-/** The logical depth of each lower pane, in px. Chosen so three coexist inside ~430 px. */
-const PANE_HEIGHT = 110;
+/**
+ * The logical depth of each lower pane, in px.
+ *
+ * 110 px is the desktop figure: three panes (Volume + an oscillator + ATR is a common
+ * combination) fit inside the chart column without the page growing a scrollbar. A phone has
+ * no such constraint in that direction — the page scrolls — so a pane there is allowed to be
+ * taller, which is the only way an RSI with its 70/50/30 reference lines stays legible at
+ * arm's length. The price scale of each pane is independent, so the extra height does not
+ * touch the candles.
+ */
+export const PANE_HEIGHT = 110;
+/** The phone's pane depth. Taller, because the page scrolls rather than a column fitting. */
+export const MOBILE_PANE_HEIGHT = 132;
 
 const toTime = (time: number) => time as UTCTimestamp;
 
@@ -84,6 +95,11 @@ export interface IndicatorChartsOptions {
   instances: readonly IndicatorInstance[];
   /** Prepared candles — the same array the candle series is drawn from. */
   bars: readonly OhlcvBar[];
+  /**
+   * Height for each lower pane, in px. Defaults to `PANE_HEIGHT` (110). The phone layout asks
+   * for a taller pane, because there the page scrolls rather than the column having to fit.
+   */
+  paneHeight?: number;
   /** Bars inside the visible range, for Volume Profile's "visible" mode. */
   profileBars?: readonly OhlcvBar[];
   /** Container width, so lower panes match the price chart exactly. */
@@ -119,6 +135,7 @@ export function useIndicatorCharts({
   bars,
   profileBars,
   width,
+  paneHeight = PANE_HEIGHT,
 }: IndicatorChartsOptions): IndicatorChartsResult {
   const overlayRef = useRef<ISeriesApi<"Line"> | null>(null);
   const overlayEntriesRef = useRef<OverlaySeriesEntry[]>([]);
@@ -353,7 +370,7 @@ export function useIndicatorCharts({
         const created = createChart(container, {
           ...BASE_OPTIONS,
           width: Math.max(1, container.clientWidth || width || 1),
-          height: PANE_HEIGHT,
+          height: paneHeight,
           rightPriceScale: { borderColor: "#1C2536", scaleMargins: { top: 0.18, bottom: 0.12 } },
           timeScale: {
             borderColor: "#1C2536",
@@ -372,14 +389,19 @@ export function useIndicatorCharts({
         registerPaneSync(created, chart, syncingRef, paneUnsubsRef, fanOutRef);
       }
 
-      entry.chart.applyOptions({ width: Math.max(1, container.clientWidth || width || 1) });
+      entry.chart.applyOptions({
+        width: Math.max(1, container.clientWidth || width || 1),
+        // Re-applied rather than assumed: a layout that changes `paneHeight` (the phone's
+        // taller panes) must resize an ALREADY-CREATED pane chart as well as a new one.
+        height: paneHeight,
+      });
       renderLowerPane(entry.chart, instance, bars);
     }
 
     return () => {
       /* reconciled above */
     };
-  }, [instances, bars, width, instanceKey, dataKey, chart]);
+  }, [instances, bars, width, instanceKey, dataKey, chart, paneHeight]);
 
   /*
    * THE VIEWPORT FAN-OUT.

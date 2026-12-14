@@ -33,7 +33,16 @@ import { PRECISION_NOTE } from "@/lib/indicators/volumeProfile";
 /** The four default periods the brief asks for, offered as one-click presets. */
 const MA_PRESETS = [20, 50, 100, 200];
 
-export function IndicatorsPanel() {
+/**
+ * How the panel is presented. `inline` is the desktop sidebar section, unchanged. `sheet`
+ * is the phone's bottom sheet: same catalogue, same store, same settings forms — only the
+ * things that do not survive a small touch screen are different (see the notes at each use
+ * below). No second catalogue and no second settings form exist.
+ */
+export type IndicatorsPanelVariant = "inline" | "sheet";
+
+export function IndicatorsPanel({ variant = "inline" }: { variant?: IndicatorsPanelVariant } = {}) {
+  const dense = variant === "sheet";
   const instances = useIndicatorStore((s) => s.instances);
   const add = useIndicatorStore((s) => s.add);
   const addPreset = useIndicatorStore((s) => s.addPreset);
@@ -107,7 +116,12 @@ export function IndicatorsPanel() {
               clearAll();
               setConfirmClear(false);
             }}
-            className="text-[10px] font-mono uppercase tracking-wide text-terminal-muted hover:text-rose-300"
+            className={
+              dense
+                ? "min-h-[36px] px-2 rounded border border-terminal-border text-[11px] font-mono uppercase tracking-wide text-terminal-muted active:text-rose-300"
+                : "text-[10px] font-mono uppercase tracking-wide text-terminal-muted hover:text-rose-300"
+            }
+            style={dense && confirmClear ? { borderColor: "rgba(244,63,94,0.6)", color: "#FDA4AF" } : undefined}
             title="Remove every active indicator"
           >
             {confirmClear ? "Click again to clear" : "Clear all"}
@@ -123,7 +137,14 @@ export function IndicatorsPanel() {
           onChange={(event) => setQuery(event.target.value)}
           placeholder="Search indicators…"
           aria-label="Search indicators"
-          className="w-full bg-[#070A10] border border-terminal-border rounded px-2 py-1 font-mono text-[11px] text-white placeholder:text-terminal-muted focus:outline-none focus:border-terminal-orange"
+          data-testid="indicator-search"
+          className={
+            dense
+              ? // 16px, because iOS Safari zooms the whole page when a focused field is
+                // smaller than that, which leaves the sheet misaligned under the keyboard.
+                "w-full min-h-[40px] bg-[#070A10] border border-terminal-border rounded px-3 py-2 font-mono text-base text-white placeholder:text-terminal-muted focus:outline-none focus:border-terminal-orange"
+              : "w-full bg-[#070A10] border border-terminal-border rounded px-2 py-1 font-mono text-[11px] text-white placeholder:text-terminal-muted focus:outline-none focus:border-terminal-orange"
+          }
         />
       </div>
 
@@ -137,6 +158,7 @@ export function IndicatorsPanel() {
             {instances.map((instance) => (
               <ActiveIndicatorRow
                 key={instance.id}
+                dense={dense}
                 instance={instance}
                 expanded={settingsFor === instance.id}
                 onToggle={() => toggleVisible(instance.id)}
@@ -159,7 +181,13 @@ export function IndicatorsPanel() {
       )}
 
       {/* ------------------------------------------------------ the catalogue */}
-      <div className="max-h-[280px] overflow-y-auto">
+      {/*
+        On the desk the catalogue gets its own 280 px scroll box, because the sidebar column
+        also holds Market Watch and Chart Drawings. In the sheet the BODY is the scroller:
+        nesting a second scroll region inside it would trap a finger's flick in the smaller
+        one and make the active list feel unreachable.
+      */}
+      <div className={dense ? "" : "max-h-[280px] overflow-y-auto"} data-testid="indicator-catalogue">
         {groups.length === 0 && (
           <p className="px-2.5 py-4 text-center text-[11px] text-terminal-muted">No indicator matches “{query}”.</p>
         )}
@@ -172,24 +200,32 @@ export function IndicatorsPanel() {
               <div key={definition.kind} className="px-2.5 py-1.5 border-t border-terminal-border/40">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="text-[11px] font-bold text-white">{definition.label}</div>
-                    <p className="text-[10px] leading-snug text-terminal-muted">{definition.description}</p>
+                    <div className={`font-bold text-white ${dense ? "text-[12px]" : "text-[11px]"}`}>
+                      {definition.label}
+                    </div>
+                    <p className={`leading-snug text-terminal-muted ${dense ? "text-[11px]" : "text-[10px]"}`}>
+                      {definition.description}
+                    </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => tryAdd(definition.kind)}
                     aria-label={`Add ${definition.label}`}
                     title={`Add ${definition.label}`}
-                    className="shrink-0 p-1 rounded border border-terminal-border text-terminal-muted hover:text-terminal-orange hover:border-terminal-orange"
+                    className={
+                      dense
+                        ? "shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center rounded border border-terminal-border text-terminal-muted active:text-terminal-orange active:border-terminal-orange"
+                        : "shrink-0 p-1 rounded border border-terminal-border text-terminal-muted hover:text-terminal-orange hover:border-terminal-orange"
+                    }
                   >
-                    <Plus className="h-3 w-3" />
+                    <Plus className={dense ? "h-4 w-4" : "h-3 w-3"} />
                   </button>
                 </div>
 
                 {/* The four default MA periods are one click each, which is how a
                     participant usually wants them; the plain + adds the current default. */}
                 {(definition.kind === "EMA" || definition.kind === "SMA") && (
-                  <div className="flex items-center gap-1 mt-1 font-mono text-[10px]">
+                  <div className={`flex items-center gap-1 mt-1 font-mono ${dense ? "text-[12px]" : "text-[10px]"}`}>
                     {MA_PRESETS.map((period) => (
                       <button
                         key={period}
@@ -199,7 +235,11 @@ export function IndicatorsPanel() {
                         // tests): the period means nothing without the indicator it belongs to.
                         aria-label={`Add ${definition.label} ${period}`}
                         title={`Add ${definition.label} ${period}`}
-                        className="px-1.5 py-0.5 rounded border border-terminal-border text-terminal-muted hover:text-white hover:border-slate-500"
+                        className={
+                          dense
+                            ? "min-h-[36px] min-w-[44px] rounded border border-terminal-border text-terminal-muted active:text-white active:border-slate-500"
+                            : "px-1.5 py-0.5 rounded border border-terminal-border text-terminal-muted hover:text-white hover:border-slate-500"
+                        }
                       >
                         {period}
                       </button>
@@ -224,6 +264,7 @@ export function IndicatorsPanel() {
 function ActiveIndicatorRow({
   instance,
   expanded,
+  dense,
   onToggle,
   onRemove,
   onSettings,
@@ -231,6 +272,8 @@ function ActiveIndicatorRow({
 }: {
   instance: IndicatorInstance;
   expanded: boolean;
+  /** Sheet presentation: bigger targets, larger type. */
+  dense: boolean;
   onToggle: () => void;
   onRemove: () => void;
   onSettings: () => void;
@@ -240,21 +283,31 @@ function ActiveIndicatorRow({
   const parameters = describeParameters(instance.kind, instance.config);
 
   return (
-    <li className="px-2.5 py-1" data-testid={`indicator-row-${instance.id}`}>
+    <li className={dense ? "px-3 py-1" : "px-2.5 py-1"} data-testid={`indicator-row-${instance.id}`}>
       <div className="flex items-center gap-1.5">
         <button
           type="button"
           onClick={onSettings}
           aria-expanded={expanded}
           aria-label={`${instance.kind} settings`}
-          className="text-terminal-muted hover:text-white shrink-0"
+          className={
+            dense
+              ? "min-h-[40px] min-w-[36px] text-terminal-muted active:text-white shrink-0 flex items-center justify-center"
+              : "text-terminal-muted hover:text-white shrink-0"
+          }
         >
           {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         </button>
-        <span className={`text-[11px] font-bold ${instance.visible ? "text-white" : "text-terminal-muted line-through"}`}>
+        {/* `truncate` + `min-w-0`: a long parameter description must wrap-free fit the
+            sheet width rather than pushing the eye/settings/remove controls off-screen. */}
+        <span
+          className={`min-w-0 truncate font-bold ${
+            dense ? "text-[12px]" : "text-[11px]"
+          } ${instance.visible ? "text-white" : "text-terminal-muted line-through"}`}
+        >
           {parameters || definition.label}
         </span>
-        <span className="text-[9px] uppercase tracking-wide text-terminal-muted">{definition.label}</span>
+        <span className="shrink-0 text-[9px] uppercase tracking-wide text-terminal-muted">{definition.label}</span>
         <div className="ml-auto flex items-center gap-0.5">
           <button
             type="button"
@@ -262,7 +315,13 @@ function ActiveIndicatorRow({
             aria-pressed={instance.visible}
             aria-label={instance.visible ? `Hide ${instance.kind}` : `Show ${instance.kind}`}
             title={instance.visible ? "Hide this indicator" : "Show this indicator"}
-            className={`p-1 ${instance.visible ? "text-slate-200" : "text-terminal-muted"}`}
+            className={
+              dense
+                ? `min-h-[40px] min-w-[36px] flex items-center justify-center ${
+                    instance.visible ? "text-slate-200" : "text-terminal-muted"
+                  }`
+                : `p-1 ${instance.visible ? "text-slate-200" : "text-terminal-muted"}`
+            }
           >
             {instance.visible ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
           </button>
@@ -271,7 +330,11 @@ function ActiveIndicatorRow({
             onClick={onSettings}
             aria-label={`Configure ${instance.kind}`}
             title="Settings"
-            className="p-1 text-terminal-muted hover:text-white"
+            className={
+              dense
+                ? "min-h-[40px] min-w-[36px] flex items-center justify-center text-terminal-muted active:text-white"
+                : "p-1 text-terminal-muted hover:text-white"
+            }
           >
             <Settings2 className="h-3 w-3" />
           </button>
@@ -280,14 +343,14 @@ function ActiveIndicatorRow({
             onClick={onRemove}
             aria-label={`Remove ${instance.kind}`}
             title="Remove"
-            className="p-1 text-rose-400"
+            className={dense ? "min-h-[40px] min-w-[36px] flex items-center justify-center text-rose-400" : "p-1 text-rose-400"}
           >
             <Trash2 className="h-3 w-3" />
           </button>
         </div>
       </div>
 
-      {expanded && <SettingsForm instance={instance} onChange={onChange} />}
+      {expanded && <SettingsForm instance={instance} dense={dense} onChange={onChange} />}
     </li>
   );
 }
@@ -295,9 +358,12 @@ function ActiveIndicatorRow({
 /** A compact settings form: only the fields this definition actually honours. */
 function SettingsForm({
   instance,
+  dense,
   onChange,
 }: {
   instance: IndicatorInstance;
+  /** Sheet presentation: taller fields, larger type, no iOS focus zoom. */
+  dense: boolean;
   onChange: (patch: Partial<IndicatorConfig>) => void;
 }) {
   const definition = definitionFor(instance.kind);
@@ -310,7 +376,7 @@ function SettingsForm({
     opts: { min?: number; max?: number; step?: number } = {},
   ) => (
     <label className="flex items-center justify-between gap-2">
-      <span className="text-[10px] text-terminal-muted">{label}</span>
+      <span className={dense ? "text-[12px] text-terminal-muted" : "text-[10px] text-terminal-muted"}>{label}</span>
       <input
         type="number"
         min={opts.min ?? 1}
@@ -319,7 +385,11 @@ function SettingsForm({
         value={String(config[key] ?? "")}
         onChange={(event) => onChange({ [key]: Number(event.target.value) } as Partial<IndicatorConfig>)}
         aria-label={`${instance.kind} ${label}`}
-        className="w-16 bg-[#070A10] border border-terminal-border rounded px-1.5 py-0.5 font-mono text-[10px] text-white"
+        className={
+          dense
+            ? "w-20 min-h-[40px] bg-[#070A10] border border-terminal-border rounded px-2 py-1 font-mono text-base text-white"
+            : "w-16 bg-[#070A10] border border-terminal-border rounded px-1.5 py-0.5 font-mono text-[10px] text-white"
+        }
       />
     </label>
   );
@@ -330,12 +400,16 @@ function SettingsForm({
       {shows("stdDev") && numberInput("stdDev", "Std dev", { min: 0.1, max: 10, step: 0.1 })}
       {shows("source") && (
         <label className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-terminal-muted">Source</span>
+          <span className={dense ? "text-[12px] text-terminal-muted" : "text-[10px] text-terminal-muted"}>Source</span>
           <select
             value={config.source}
             onChange={(event) => onChange({ source: event.target.value as IndicatorConfig["source"] })}
             aria-label={`${instance.kind} source`}
-            className="bg-[#070A10] border border-terminal-border rounded px-1 py-0.5 font-mono text-[10px] text-white"
+            className={
+              dense
+                ? "min-h-[40px] bg-[#070A10] border border-terminal-border rounded px-2 py-1 font-mono text-base text-white"
+                : "bg-[#070A10] border border-terminal-border rounded px-1 py-0.5 font-mono text-[10px] text-white"
+            }
           >
             {["close", "open", "high", "low", "hl2", "hlc3", "ohlc4"].map((source) => (
               <option key={source} value={source}>
@@ -352,12 +426,16 @@ function SettingsForm({
       {shows("valueAreaPct") && numberInput("valueAreaPct", "Value area %", { min: 1, max: 100 })}
       {shows("mode") && (
         <label className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-terminal-muted">Range</span>
+          <span className={dense ? "text-[12px] text-terminal-muted" : "text-[10px] text-terminal-muted"}>Range</span>
           <select
             value={config.mode}
             onChange={(event) => onChange({ mode: event.target.value as IndicatorConfig["mode"] })}
             aria-label={`${instance.kind} range mode`}
-            className="bg-[#070A10] border border-terminal-border rounded px-1 py-0.5 font-mono text-[10px] text-white"
+            className={
+              dense
+                ? "min-h-[40px] bg-[#070A10] border border-terminal-border rounded px-2 py-1 font-mono text-base text-white"
+                : "bg-[#070A10] border border-terminal-border rounded px-1 py-0.5 font-mono text-[10px] text-white"
+            }
           >
             <option value="visible">Visible range</option>
             <option value="session">Full session</option>
@@ -366,29 +444,31 @@ function SettingsForm({
       )}
       {shows("showPoc") && (
         <label className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-terminal-muted">Show POC</span>
+          <span className={dense ? "text-[12px] text-terminal-muted" : "text-[10px] text-terminal-muted"}>Show POC</span>
           <input
             type="checkbox"
             checked={config.showPoc}
             onChange={(event) => onChange({ showPoc: event.target.checked })}
             aria-label={`${instance.kind} show POC`}
+            className={dense ? "h-5 w-5" : undefined}
           />
         </label>
       )}
       {shows("showValueArea") && (
         <label className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-terminal-muted">Show VAH / VAL</span>
+          <span className={dense ? "text-[12px] text-terminal-muted" : "text-[10px] text-terminal-muted"}>Show VAH / VAL</span>
           <input
             type="checkbox"
             checked={config.showValueArea}
             onChange={(event) => onChange({ showValueArea: event.target.checked })}
             aria-label={`${instance.kind} show value area`}
+            className={dense ? "h-5 w-5" : undefined}
           />
         </label>
       )}
       {shows("color") && (
         <label className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-terminal-muted">Colour</span>
+          <span className={dense ? "text-[12px] text-terminal-muted" : "text-[10px] text-terminal-muted"}>Colour</span>
           <input
             type="color"
             value={config.color}
