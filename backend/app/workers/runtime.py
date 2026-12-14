@@ -630,6 +630,10 @@ class BackgroundEngineLoops:
                             now=now,
                             reference_row=ref,
                             impact_fills=impact_fills.get(st.id, []),
+                            # This transaction holds every instrument's advisory lock
+                            # already (see the lock-order block above), so the replay
+                            # must not pay five more round trips to take them again.
+                            lock_held=True,
                         )
                         if self.metrics.leader:
                             t = mark("replay", t)

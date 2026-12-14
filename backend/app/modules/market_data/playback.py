@@ -851,6 +851,7 @@ async def playback_stock(
     persist: bool = True,
     prefetched_candles: dict[int, Any] | None = None,
     impact_fills: list[FlowFill] | None = None,
+    lock_held: bool | None = None,
 ) -> PlaybackResult:
     """Resolve every due candle, persist it, and return the provisional candle.
 
@@ -871,7 +872,16 @@ async def playback_stock(
     rows deadlocked against each other. Read-only (``persist=False``) calls take no
     lock at all; they cannot advance the tape.
     """
-    if persist:
+    # ``lock_held`` lets the authoritative tick tell this function "I already took
+    # this instrument's advisory lock for this transaction". It did: the tick locks
+    # every instrument, in symbol order, before it touches any row. Re-acquiring a
+    # lock the same transaction already holds is free in PostgreSQL but it is NOT free
+    # here -- it is a round trip, and it was five of them per tick.
+    #
+    # This is not a lock being skipped. A writing call with ``lock_held=None`` (every
+    # caller outside the tick) still takes it, ``persist=False`` still takes nothing,
+    # and the tick's own acquisition is unchanged and still happens before any row.
+    if persist and not lock_held:
         await acquire_stock_matching_lock(session, game.id, stock.id)
     ctx = await load_context(session, game, stock)
     index = candle_index_for(elapsed_sec)
