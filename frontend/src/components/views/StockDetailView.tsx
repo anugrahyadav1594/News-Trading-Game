@@ -41,7 +41,8 @@ export function StockDetailView() {
       : 0;
 
   const chg = toNum(stock?.change_pct_from_open, 0);
-  const marketPrice = stock?.market_price ?? stock?.official_mtm_price;
+  // The MARK is the authority, matching the chart header and per-position marks.
+  const marketPrice = stock?.official_mtm_price ?? stock?.market_price;
 
   return (
     <div className="p-3 space-y-3" data-testid="stock-profile">
@@ -63,7 +64,7 @@ export function StockDetailView() {
                   : "bg-terminal-panel border-terminal-border text-slate-300 hover:border-slate-500"
               }`}
             >
-              {st.symbol} • {formatPrice(st.market_price ?? st.official_mtm_price)}
+              {st.symbol} • {formatPrice(st.official_mtm_price ?? st.market_price)}
             </button>
           );
         })}

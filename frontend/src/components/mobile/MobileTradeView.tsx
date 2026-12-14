@@ -114,7 +114,8 @@ export function MobileTradeView() {
 
   // The same convention the desktop uses for the headline price: the market/MTM price,
   // with LTP shown separately and labelled.
-  const markPrice = toNum(stock?.market_price || stock?.official_mtm_price, 0);
+  // The MARK first, matching every other surface; `market_price` is the fallback.
+  const markPrice = toNum(stock?.official_mtm_price || stock?.market_price, 0);
   const ltp = stock?.has_trades ? stock.last_traded_price : null;
   const candleOpen = toNum(stock?.candle_open, 0);
   const changePct = candleOpen > 0 ? ((markPrice - candleOpen) / candleOpen) * 100 : 0;
@@ -180,7 +181,7 @@ export function MobileTradeView() {
       >
         {stocks.map((item) => {
           const active = item.symbol === selectedSymbol;
-          const px = toNum(item.market_price || item.official_mtm_price, 0);
+          const px = toNum(item.official_mtm_price || item.market_price, 0);
           const open = toNum(item.candle_open, 0);
           const pct = open > 0 ? ((px - open) / open) * 100 : 0;
           return (

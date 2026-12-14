@@ -126,7 +126,7 @@ function seed() {
 }
 
 beforeEach(() => {
-  setViewportWidth(VIEWPORTS.desktop);
+  setViewportWidth(VIEWPORTS.laptop);
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);

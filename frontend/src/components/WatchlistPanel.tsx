@@ -33,7 +33,10 @@ export function WatchlistPanel() {
           const chg = toNum(st.change_pct_from_open, 0);
           // Market price is the candle price on the tape. LTP is a separate,
           // real-execution-only value and is labelled explicitly.
-          const marketPrice = st.market_price ?? st.official_mtm_price;
+          // The MARK first, so the watchlist row shows the same number as the chart
+          // header and the account valuation (which both read `official_mtm_price`).
+          // `market_price` is the fallback for an older snapshot that lacks the mark.
+          const marketPrice = st.official_mtm_price ?? st.market_price;
           const ltp = st.has_trades ? st.last_traded_price : null;
           const forming = Number(st.candle_formation_sec ?? 0);
           return (
