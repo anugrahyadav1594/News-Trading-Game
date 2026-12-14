@@ -106,8 +106,15 @@ class TickMetrics:
     period_window: list[float] = field(default_factory=list)
     work_window: list[float] = field(default_factory=list)
     overruns: int = 0
+    #: Lifetime skipped slots, and the per-tick skips that make up the rolling window.
+    #: ``skipped_ticks`` is what the timer has dropped since start; ``skipped_window``
+    #: answers "is the loop dropping slots NOW", which is the question a lag report
+    #: asks. A lifetime counter can only ever grow, so it cannot show a recovery.
     skipped_ticks: int = 0
+    skipped_window: list[int] = field(default_factory=list)
+    last_skipped_delta: int = 0
     broadcast_ms: float = 0.0
+    broadcast_window: list[float] = field(default_factory=list)
     broadcast_frames: int = 0
     candle_completions: int = 0
     db_queries: int = 0
@@ -133,16 +140,27 @@ class TickMetrics:
         if len(self.period_window) > 60:
             del self.period_window[:-60]
             del self.work_window[:-60]
+        self.skipped_window.append(self.last_skipped_delta)
+        if len(self.skipped_window) > 60:
+            del self.skipped_window[:-60]
         if period_ms > (TICK_INTERVAL_SEC + TICK_OVERRUN_WARN_SEC) * 1000.0:
             self.overruns += 1
 
     @staticmethod
     def _pct(values: list[float], q: float) -> float:
+        """Nearest-rank percentile: the smallest value with at least q of the sample
+        at or below it (``ceil(q * n)``, not the interpolated ``round(q * (n - 1))``).
+
+        The difference matters for the tail this telemetry exists to show. On a
+        60-tick window, ``round(0.99 * 59)`` is index 58 -- the second-worst tick --
+        so a single bad tick never appears in p99 at all. Nearest-rank puts it there,
+        which is what "p99 of the last 60 ticks" should mean.
+        """
         if not values:
             return 0.0
         ordered = sorted(values)
-        idx = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
-        return round(ordered[idx], 1)
+        rank = max(1, min(len(ordered), int(-(-q * len(ordered) // 1))))  # ceil(q * n)
+        return round(ordered[rank - 1], 1)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -156,12 +174,15 @@ class TickMetrics:
                 "last": round(self.last_period_ms, 1),
                 "p50": self._pct(self.period_window, 0.5),
                 "p95": self._pct(self.period_window, 0.95),
+                "p99": self._pct(self.period_window, 0.99),
                 "max": round(max(self.period_window), 1) if self.period_window else 0.0,
             },
             "tick_work_ms": {
                 "last": round(self.last_work_ms, 1),
                 "p50": self._pct(self.work_window, 0.5),
                 "p95": self._pct(self.work_window, 0.95),
+                "p99": self._pct(self.work_window, 0.99),
+                "max": round(max(self.work_window), 1) if self.work_window else 0.0,
             },
             "tick_phase_ms": {k: round(v, 1) for k, v in self.last_phases.items()},
             "tick_phase_p50_ms": {
@@ -170,8 +191,19 @@ class TickMetrics:
             "tick_phase_p95_ms": {
                 k: self._pct(v, 0.95) for k, v in self.phase_window.items()
             },
+            "tick_phase_p99_ms": {
+                k: self._pct(v, 0.99) for k, v in self.phase_window.items()
+            },
             "tick_overruns": self.overruns,
             "skipped_ticks": self.skipped_ticks,
+            "skipped_ticks_recent": sum(self.skipped_window),
+            "skipped_ticks_window_ticks": len(self.skipped_window),
+            "broadcast_ms": {
+                "last": round(self.broadcast_ms, 2),
+                "p50": self._pct(self.broadcast_window, 0.5),
+                "p95": self._pct(self.broadcast_window, 0.95),
+                "p99": self._pct(self.broadcast_window, 0.99),
+            },
             "broadcast_ms_last": round(self.broadcast_ms, 2),
             "broadcast_frames_last": self.broadcast_frames,
             "candle_completions": self.candle_completions,
@@ -380,7 +412,9 @@ class BackgroundEngineLoops:
 
             work_ms = (time.monotonic() - tick_started) * 1000.0
             elapsed_ms = await timer.sleep_until_next()
-            self.metrics.skipped_ticks = timer.skipped
+            skipped_now = timer.skipped
+            self.metrics.last_skipped_delta = skipped_now - self.metrics.skipped_ticks
+            self.metrics.skipped_ticks = skipped_now
             self.metrics.record(period_ms=elapsed_ms, work_ms=work_ms, phases=phases)
 
             if work_ms > TICK_INTERVAL_SEC * 1000.0:
@@ -393,13 +427,36 @@ class BackgroundEngineLoops:
                 last_metrics_log = now_mono
                 snap = self.metrics.snapshot()
                 logger.info(
-                    "sim metrics period_p50=%.0fms period_p95=%.0fms work_p50=%.0fms "
-                    "work_p95=%.0fms overruns=%d skipped=%d ws_pending=%d phases=%s",
+                    "sim metrics period_p50=%.0fms period_p95=%.0fms period_p99=%.0fms "
+                    "work_p50=%.0fms work_p95=%.0fms work_p99=%.0fms overruns=%d "
+                    "skipped=%d skipped_recent=%d ws_pending=%d ws_delivery_p95=%.1fms "
+                    "redis_p99=%.2fms phases=%s",
                     snap["tick_period_ms"]["p50"], snap["tick_period_ms"]["p95"],
+                    snap["tick_period_ms"]["p99"],
                     snap["tick_work_ms"]["p50"], snap["tick_work_ms"]["p95"],
+                    snap["tick_work_ms"]["p99"],
                     snap["tick_overruns"], snap["skipped_ticks"],
-                    snap["websocket"]["pending_frames_total"], snap["tick_phase_ms"],
+                    snap["skipped_ticks_recent"],
+                    snap["websocket"]["pending_frames_total"],
+                    snap["websocket"].get("delivery_ms", {}).get("p95", 0.0),
+                    self._redis_p99_ms(),
+                    snap["tick_phase_ms"],
                 )
+
+    @staticmethod
+    def _redis_p99_ms() -> float:
+        """The worst Redis operation p99 in the rolling window, in ms.
+
+        A helper rather than an inline lookup because the metrics log must never
+        raise: telemetry that can break the loop is not telemetry.
+        """
+        try:
+            from app.core.redis_bus import redis_bus
+
+            ops = redis_bus.stats().get("operations", {})
+            return round(max((v.get("p99", 0.0) for v in ops.values()), default=0.0), 2)
+        except Exception:  # noqa: BLE001 - logging must never affect the tape
+            return 0.0
 
     # -- one tick --------------------------------------------------------
     async def _run_tick(self, factory, phases: dict[str, float], mark) -> None:
@@ -1020,7 +1077,11 @@ class BackgroundEngineLoops:
                     )
                     frames += 1
 
-        self.metrics.broadcast_ms = (time.monotonic() - t) * 1000.0
+        broadcast_elapsed = (time.monotonic() - t) * 1000.0
+        self.metrics.broadcast_ms = broadcast_elapsed
+        self.metrics.broadcast_window.append(broadcast_elapsed)
+        if len(self.metrics.broadcast_window) > 60:
+            del self.metrics.broadcast_window[:-60]
         self.metrics.broadcast_frames = frames
         mark("broadcast", t)
 

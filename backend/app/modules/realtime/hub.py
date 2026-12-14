@@ -2,8 +2,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -31,6 +32,25 @@ def _serialize_default(obj: Any) -> Any:
 DEFAULT_CLIENT_QUEUE_SIZE = 256
 SLOW_CLIENT_DROP_AFTER = 3
 
+#: How many recent delivery latencies a connection remembers. The queue-plus-writer
+#: latency is the transport leg of the 1 s tick; it is the number that grows when a
+#: browser falls behind, so it has to be visible without a load test running.
+DELIVERY_WINDOW = 120
+
+
+def _pct(values: "deque[float] | list[float]", q: float) -> float:
+    """Nearest-rank percentile of a small window, in ms, rounded for the wire.
+
+    Nearest-rank (``ceil(q * n)``) rather than interpolation: with a 120-frame
+    window an interpolated p99 is the second-worst frame, so one slow write is
+    invisible. This is telemetry for exactly that frame.
+    """
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    rank = max(1, min(len(ordered), int(-(-q * len(ordered) // 1))))
+    return round(ordered[rank - 1], 2)
+
 
 class ClientConnection:
     def __init__(
@@ -46,7 +66,13 @@ class ClientConnection:
         self.user_id = user_id
         self.role = role
         self.game_participant_id = game_participant_id
+        # The queue keeps its plain-string contract: every consumer (the writer task,
+        # the tests) drains frames, not envelopes. The enqueue timestamps live beside
+        # it in FIFO order, which is what makes "offer -> written to the socket"
+        # measurable per connection. Bounded to the queue's own depth, so a queue that
+        # is drained by hand (as in a test) cannot grow it without limit.
         self.queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=queue_size)
+        self._offer_ts: deque[float] = deque(maxlen=queue_size)
         self.dropped_frames = 0
         #: Cumulative count of frames this client could not accept. ``dropped_frames``
         #: above is the *consecutive* streak used to detect a dead socket; this one
@@ -55,6 +81,9 @@ class ClientConnection:
         self.closed = False
         self._writer: asyncio.Task | None = None
         self._sent = 0
+        #: offer -> writer-completed latency in ms (rolling), and the high-water mark.
+        self.delivery_ms: deque[float] = deque(maxlen=DELIVERY_WINDOW)
+        self.delivery_max_ms: float = 0.0
 
     # -- writer task -----------------------------------------------------
     def start_writer(self) -> None:
@@ -66,9 +95,15 @@ class ClientConnection:
             item = await self.queue.get()
             if item is None:
                 return
+            enqueued_at = self._offer_ts.popleft() if self._offer_ts else None
             try:
                 await self.websocket.send_text(item)
                 self._sent += 1
+                if enqueued_at is not None:
+                    waited = (time.monotonic() - enqueued_at) * 1000.0
+                    self.delivery_ms.append(waited)
+                    if waited > self.delivery_max_ms:
+                        self.delivery_max_ms = waited
             except Exception:
                 self.closed = True
                 return
@@ -79,6 +114,7 @@ class ClientConnection:
             return False
         try:
             self.queue.put_nowait(raw_message)
+            self._offer_ts.append(time.monotonic())
             self.dropped_frames = 0
             return True
         except asyncio.QueueFull:
@@ -123,6 +159,15 @@ class ClientConnection:
             "dropped_frames": self.dropped_total,
             "role": self.role,
             "game_participant_id": str(self.game_participant_id) if self.game_participant_id else None,
+            # Transport leg of the tick: offer -> written to the socket. p95 is what
+            # tells you a browser is falling behind before its queue overflows.
+            "delivery_ms": {
+                "p50": _pct(self.delivery_ms, 0.5),
+                "p95": _pct(self.delivery_ms, 0.95),
+                "p99": _pct(self.delivery_ms, 0.99),
+                "max": round(self.delivery_max_ms, 2),
+                "samples": len(self.delivery_ms),
+            },
         }
 
 
@@ -279,19 +324,45 @@ class RealtimeGameHub:
     def stats(self) -> dict[str, Any]:
         """Broadcast/queue telemetry for /api/v1/health/metrics."""
         games: dict[str, dict[str, Any]] = {}
+        all_delivery: list[float] = []
         for game_id, conns in self._connections_by_game.items():
             pending = sum(c.queue.qsize() for c in conns)
+            for conn in conns:
+                all_delivery.extend(conn.delivery_ms)
             games[str(game_id)] = {
                 "connections": len(conns),
                 "pending_frames": pending,
                 "max_pending_frames": max((c.queue.qsize() for c in conns), default=0),
                 "dropped_frames": sum(c.dropped_total for c in conns),
                 "sent_frames": sum(c._sent for c in conns),
+                "delivery_ms": {
+                    "p50": _pct(all_delivery, 0.5),
+                    "p95": _pct(all_delivery, 0.95),
+                    "p99": _pct(all_delivery, 0.99),
+                    "max": round(
+                        max((c.delivery_max_ms for c in conns), default=0.0), 2
+                    ),
+                },
             }
         return {
             "connections_total": sum(g["connections"] for g in games.values()),
             "pending_frames_total": sum(g["pending_frames"] for g in games.values()),
             "dropped_frames_total": sum(g["dropped_frames"] for g in games.values()),
+            # One summary across every socket, so a single slow client is visible in
+            # the fleet number instead of hidden behind an average.
+            "delivery_ms": {
+                "p50": _pct(all_delivery, 0.5),
+                "p95": _pct(all_delivery, 0.95),
+                "p99": _pct(all_delivery, 0.99),
+                "max": round(
+                    max(
+                        (c.delivery_max_ms for conns in self._connections_by_game.values() for c in conns),
+                        default=0.0,
+                    ),
+                    2,
+                ),
+                "samples": len(all_delivery),
+            },
             "games": games,
         }
 

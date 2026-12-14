@@ -71,6 +71,7 @@ async def simulation_metrics() -> dict:
     actual tick interval, where a tick spends its time, WebSocket backlog, candle
     finalisation count and process CPU/memory.
     """
+    from app.core.redis_bus import redis_bus
     from app.modules.market_data.playback import playback_context_cache_size
     from app.modules.realtime.hub import ws_hub
     from app.workers.runtime import background_loops
@@ -79,5 +80,9 @@ async def simulation_metrics() -> dict:
     snapshot["active_simulation_tasks"] = background_loops.task_count
     snapshot["playback_context_cache_entries"] = playback_context_cache_size()
     snapshot["websocket"] = ws_hub.stats()
+    # Redis is non-authoritative, but it sits on the tick's broadcast path (INCR +
+    # PUBLISH per frame) and on every request's rate limit, so its latency is part
+    # of the tick's real cost. Measured, not assumed.
+    snapshot["redis"] = redis_bus.stats()
     snapshot["process"] = _process_stats()
     return snapshot

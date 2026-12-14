@@ -375,6 +375,7 @@ async def _sync_measurement(factory, game_id, seat_ids, *, sample: int = 25):
             "latency_ms": {
                 "p50": _pct(latencies, 0.5),
                 "p95": _pct(latencies, 0.95),
+                "p99": _pct(latencies, 0.99),
                 "max": round(max(latencies), 2) if latencies else 0.0,
             },
             "dropped_frames_total": stats["dropped_frames_total"],
@@ -489,6 +490,23 @@ async def _tick_measurement(factory, game_id, *, ticks: int):
     event.remove(sync_engine, "after_cursor_execute", _after)
 
     snapshot = runtime.metrics.snapshot()
+    # Redis latency during the same measured window: the tick's frames go through
+    # INCR + PUBLISH, so this is part of the tick's true cost, measured rather than
+    # assumed.
+    try:
+        from app.core.redis_bus import redis_bus
+
+        redis_ops = redis_bus.stats()
+        snapshot["redis"] = {
+            "p99": round(
+                max((v.get("p99", 0.0) for v in redis_ops.get("operations", {}).values()), default=0.0),
+                3,
+            ),
+            "operations": redis_ops.get("operations", {}),
+            "total_calls": redis_ops.get("total_calls", 0),
+        }
+    except Exception:
+        snapshot["redis"] = {"p99": 0.0, "operations": {}, "total_calls": 0}
     snapshot["harness_wall_sec"] = round(time.perf_counter() - started, 2)
     snapshot["ticks_requested"] = ticks
     snapshot["tick_budget_ms"] = TICK_INTERVAL_SEC * 1000.0
@@ -548,7 +566,12 @@ async def run_size(factory, size: int, *, per_seat: int, ticks: int, concurrency
             "work_ms": tick_stats["tick_work_ms"],
             "phase_p50_ms": tick_stats["tick_phase_p50_ms"],
             "phase_p95_ms": tick_stats["tick_phase_p95_ms"],
+            "phase_p99_ms": tick_stats.get("tick_phase_p99_ms"),
             "overruns": tick_stats["tick_overruns"],
+            "skipped_ticks": tick_stats.get("skipped_ticks"),
+            "skipped_ticks_recent": tick_stats.get("skipped_ticks_recent"),
+            "broadcast_ms": tick_stats.get("broadcast_ms"),
+            "redis": tick_stats.get("redis"),
             "broadcast_frames_last": tick_stats["broadcast_frames_last"],
             "candle_completions": tick_stats["candle_completions"],
             "websocket": tick_stats["websocket"],
@@ -591,7 +614,7 @@ def render(results: list[dict], meta: dict) -> str:
         "",
         "## Account sync (PORTFOLIO_SNAPSHOT)",
         "",
-        "| Participants | snapshot build p50/p95 ms | publish ms | WS latency p50/p95 ms | dropped (healthy) | dropped (backed up) | REST calls avoided |",
+        "| Participants | snapshot build p50/p95 ms | publish ms | WS latency p50/p95/p99 ms | dropped (healthy) | dropped (backed up) | REST calls avoided |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in results:
@@ -601,9 +624,10 @@ def render(results: list[dict], meta: dict) -> str:
         build = sy["snapshot_build_ms"]
         healthy = sy["healthy_client"]
         slow = sy["backed_up_client"]
+        lat = healthy["latency_ms"]
         lines.append(
             f"| {row['participants']} | {build['p50']}/{build['p95']} | {healthy['publish_ms']} "
-            f"| {healthy['latency_ms']['p50']}/{healthy['latency_ms']['p95']} "
+            f"| {lat['p50']}/{lat['p95']}/{lat.get('p99', '-')} "
             f"| {healthy['dropped_frames_total']} | {slow['dropped_frames_total']} "
             f"| {sy['rest_calls_avoided']} |"
         )
@@ -617,18 +641,24 @@ def render(results: list[dict], meta: dict) -> str:
         "",
         "## Replay tick (the engine's own instrumentation)",
         "",
-        "| Participants | Ticks | period p50/p95 ms | work p50/p95 ms | overruns | wall s "
-        "| SQL stmts/tick | SQL ms/tick | SQL share of work |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Participants | Ticks | period p50/p95/p99 ms | work p50/p95/p99 ms | overruns "
+        "| skipped (recent) | wall s | SQL stmts/tick | SQL ms/tick | SQL share of work "
+        "| Redis p99 ms | WS delivery p95 ms |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in results:
         t = row["tick"]
         sql = t.get("sql") or {}
+        ws = t.get("websocket") or {}
+        redis = t.get("redis") or {}
         lines.append(
-            f"| {row['participants']} | {t['count']} | {t['period_ms']['p50']}/{t['period_ms']['p95']} "
-            f"| {t['work_ms']['p50']}/{t['work_ms']['p95']} | {t['overruns']} | {t['harness_wall_sec']} "
+            f"| {row['participants']} | {t['count']} "
+            f"| {t['period_ms']['p50']}/{t['period_ms']['p95']}/{t['period_ms'].get('p99', '-')} "
+            f"| {t['work_ms']['p50']}/{t['work_ms']['p95']}/{t['work_ms'].get('p99', '-')} "
+            f"| {t['overruns']} | {t.get('skipped_ticks_recent', '-')} | {t['harness_wall_sec']} "
             f"| {sql.get('statements_per_tick', '-')} | {sql.get('sql_ms_per_tick', '-')} "
-            f"| {sql.get('sql_share_of_work_pct', '-')}% |"
+            f"| {sql.get('sql_share_of_work_pct', '-')}% "
+            f"| {redis.get('p99', 0.0)} | {ws.get('delivery_ms', {}).get('p95', 0.0)} |"
         )
     lines += [
         "",
@@ -645,7 +675,13 @@ def render(results: list[dict], meta: dict) -> str:
         "",
         "The tick target is a 1000 ms period. `work p95` is the number that matters: if it",
         "approaches the period, the loop cannot keep time and every participant sees a",
-        "stale tape. `overruns` counts periods that exceeded the target.",
+        "stale tape. `overruns` counts periods that exceeded the target; `skipped (recent)`",
+        "is the slots the timer dropped inside its rolling 60-tick window, so a recovery is",
+        "visible and not hidden by a lifetime counter. `Redis p99 ms` is the worst rolling",
+        "p99 across Redis operations (INCR/PUBLISH on the broadcast path, the rate limiter).",
+        "`WS delivery p95 ms` is offer-to-socket-write across every connection: this tick",
+        "harness drives the engine with no WebSocket clients attached, so it reads 0.0 here;",
+        "the account-sync table above measures the same path with real connections.",
         "",
         "## Integrity",
         "",
