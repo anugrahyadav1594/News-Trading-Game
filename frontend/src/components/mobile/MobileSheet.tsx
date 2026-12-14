@@ -41,10 +41,83 @@
  * every render, so the listener reads the latest callback while the effect itself only
  * re-runs when the sheet actually opens or closes. Parents may still memoise their
  * callbacks; the sheet does not depend on it.
+ *
+ * THE SECOND REGRESSION: A HIDDEN SHEET IS STILL A MODAL
+ * ------------------------------------------------------
+ * `lg:hidden` hides this component with CSS on a desktop — it does not unmount it, and it
+ * never did. The component below `lg:hidden` is `<div className="lg:hidden ...">`: everything
+ * inside it — the focus effect, the capture-phase Escape listener, the `body.overflow =
+ * "hidden"` lock — ran whenever `open` was true, whatever the window width.
+ *
+ * `MobileTradeView` is mounted at every width (hidden, not unmounted, so the phone layout
+ * costs the desktop nothing at runtime), and its drawings sheet is `open={sheet ===
+ * "drawings" || drawingPanelOpen}` — deliberately, so the chart's own Draw button raises it
+ * on a phone. `panelOpen` is SHARED with the desktop `DrawingsSidebar`, by design. So on a
+ * desktop, opening Chart Drawings in the left column also "opened" an invisible modal and
+ * locked the whole page: the reported "the site becomes unscrollable".
+ *
+ * The fix is to make the lifecycle ask whether the sheet is genuinely on screen, and to
+ * answer again whenever that changes:
+ *
+ *   * `effectiveOpen = open && isMobile`. Focus, Escape, scroll locking and the dismissal
+ *     target all key off it, so a sheet CSS has hidden is not a modal.
+ *   * It follows `useIsMobileViewport`, which subscribes to the `lg` media query — widening
+ *     the window while a sheet is up releases the lock on the spot instead of stranding it.
+ *   * The modal wrapper renders only when `effectiveOpen`, so a hidden sheet also leaves no
+ *     backdrop over the desktop chart.
+ *
+ * What the mobile experience does is unchanged: on a phone `isMobile` is true, `effectiveOpen`
+ * is just `open`, and every behaviour is the one that was already tested.
  */
 
 import React, { useCallback, useEffect, useId, useRef } from "react";
 import { X } from "lucide-react";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+
+/**
+ * THE PAGE LOCK, AS A COUNTED RESOURCE
+ * ------------------------------------
+ * `document.body` is global, and this page can have more than one sheet on screen at the same
+ * time — the phone's Trading Floor alone mounts a drawings sheet and an indicators sheet side
+ * by side. A lock that is owned by each component independently cannot be correct with two
+ * owners: whichever sheet closes first restores the value it captured, which is `"hidden"` if
+ * it opened second, and the page stays locked forever.
+ *
+ * That is not hypothetical. Measured with two sheets, before this was counted:
+ *
+ *     both open                 → "hidden"   (correct)
+ *     close one, other still up → ""         (early unlock — the page scrolls behind a modal)
+ *     close both                → "hidden"   (permanently locked)
+ *
+ * So the lock is reference-counted here, at module scope, exactly where the global it guards
+ * lives. The first activation saves the original value and locks; the last release restores
+ * what was saved; releases in between only decrement. `previousOverflow` is therefore always
+ * the value from BEFORE any sheet touched it, never a value some other sheet had already
+ * overwritten.
+ */
+let activeLocks = 0;
+let overflowBeforeLock = "";
+
+function acquireBodyScrollLock(): void {
+  if (typeof document === "undefined") return;
+  if (activeLocks === 0) overflowBeforeLock = document.body.style.overflow;
+  activeLocks += 1;
+  document.body.style.overflow = "hidden";
+}
+
+function releaseBodyScrollLock(): void {
+  if (typeof document === "undefined") return;
+  if (activeLocks === 0) return;
+  activeLocks -= 1;
+  // Only the LAST release restores. Restoring on every release would unlock the page while
+  // another sheet is still up.
+  if (activeLocks === 0) document.body.style.overflow = overflowBeforeLock;
+}
+
+/** The count, for tests that need to prove the lock is balanced. */
+export function __activeBodyScrollLocks(): number {
+  return activeLocks;
+}
 
 export interface MobileSheetProps {
   open: boolean;
@@ -71,6 +144,20 @@ export function MobileSheet({
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
 
+  /**
+   * The breakpoint is `lg` (1024 px), read from the one shared hook — never a second literal.
+   * `false` on the server and on the first client render, which is the safe direction: a sheet
+   * that has not yet been proven to be on a phone does not lock anything.
+   */
+  const isMobileViewport = useIsMobileViewport();
+  /**
+   * THE gate for every modal behaviour. `open` says "the caller wants this sheet"; this says
+   * "and it is actually on screen". Below `lg` the two are the same. At desktop widths a
+   * request to open must not lock the page, steal focus or claim Escape, because `lg:hidden`
+   * means the participant cannot see what is claiming them.
+   */
+  const effectiveOpen = open && isMobileViewport;
+
   // The latest close handler, for the Escape listener. Updating a ref does not re-run
   // the effect below, so a changed callback identity cannot disturb focus.
   const closeRef = useRef(onClose);
@@ -84,7 +171,7 @@ export function MobileSheet({
   }, []);
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!effectiveOpen) return undefined;
 
     restoreFocusRef.current = document.activeElement as HTMLElement | null;
 
@@ -114,21 +201,34 @@ export function MobileSheet({
     };
     window.addEventListener("keydown", onKey, { capture: true });
 
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    acquireBodyScrollLock();
 
     return () => {
       // This cleanup runs when the sheet CLOSES, or on unmount — never on a parent
       // rerender, because `open` is the only dependency.
       window.clearTimeout(timer);
       window.removeEventListener("keydown", onKey, { capture: true });
-      document.body.style.overflow = previousOverflow;
+      // Balanced with the `acquireBodyScrollLock()` above: the last sheet out restores the
+      // page, and a sheet closing while another is still up leaves the lock in place.
+      releaseBodyScrollLock();
       restoreFocusRef.current?.focus?.({ preventScroll: true });
       restoreFocusRef.current = null;
     };
-  }, [open]);
+    /*
+     * `effectiveOpen` rather than `open`: the list now also re-runs when the VIEWPORT
+     * changes, which is the required behaviour. Widening the window while a sheet is up
+     * flips `isMobile` to false, this cleanup runs, and `body.overflow` is restored —
+     * immediately, rather than at the next open/close cycle. Narrowing again re-arms the
+     * whole lifecycle with a fresh listener and a fresh saved-overflow value, so no listener
+     * or focus target is left behind from the previous activation.
+     *
+     * The cleanup pairing is what makes this safe in both directions: every activation's
+     * cleanup runs before the next activation's setup, so `previousOverflow` is never read
+     * from a body that is already locked by an earlier run of this same effect.
+     */
+  }, [effectiveOpen]);
 
-  if (!open) return null;
+  if (!effectiveOpen) return null;
 
   return (
     <div

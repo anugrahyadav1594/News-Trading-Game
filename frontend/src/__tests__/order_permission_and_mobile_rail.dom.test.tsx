@@ -26,6 +26,7 @@ import React from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetViewport, setViewportWidth, VIEWPORTS } from "./helpers/viewport";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -229,6 +230,8 @@ function seed({ status = "MAIN_TRADING", clock, portfolio = {}, preview }: Setup
 }
 
 beforeEach(() => {
+  // A sheet only behaves modally on a phone; declare the viewport being tested.
+  setViewportWidth(VIEWPORTS.phone);
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -236,6 +239,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetViewport();
   act(() => root.unmount());
   document.body.innerHTML = "";
   vi.restoreAllMocks();

@@ -37,6 +37,7 @@ import React from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetViewport, setViewportWidth, VIEWPORTS } from "./helpers/viewport";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -99,6 +100,8 @@ let root: Root;
 /** Re-renders are mounted once; a test that swaps layouts reassigns `root`. */
 
 beforeEach(() => {
+  // The phone: this suite is about a sheet, which is only a sheet below `lg`.
+  setViewportWidth(VIEWPORTS.phone);
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -136,6 +139,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   document.body.innerHTML = "";
+  resetViewport();
   useIndicatorStore.getState().reset();
   useMobileIndicatorsStore.getState().reset();
   vi.useRealTimers();
@@ -650,16 +654,39 @@ describe("the desktop sidebar remains the default presentation", () => {
    * phone) would break the desktop toolbar button in exactly those cases, so the assumption is
    * asserted rather than left implicit.
    */
-  it("opens the sidebar section from the chart toolbar when the viewport is unknown", () => {
-    render();
-    expect(typeof window.matchMedia).toBe("undefined");
-    const toolbarButton = byTestId("mobile-open-indicators");
-    // The mobile header button is unconditional — it is the phone's own control and must work
-    // whatever the viewport says.
-    click(toolbarButton);
-    expect(byTestId("mobile-indicators-sheet")).not.toBeNull();
-    // ...and it did NOT reach for the desktop sidebar flag.
-    expect(useIndicatorStore.getState().panelOpen).toBe(false);
+  it("treats an undetectable viewport as desktop and does not raise the sheet", () => {
+    /*
+     * An environment that cannot answer a media query at all — an old browser, or jsdom with
+     * no stub. There is no way to tell a phone from a desk, so the sheet does NOT activate.
+     *
+     * This is the deliberate trade-off, and it is the safe direction: every modal behaviour
+     * the sheet owns (body scroll lock, capture-phase Escape, focus theft) is a HAZARD when
+     * the sheet turns out not to be on screen, and merely a missing feature when it is. A
+     * browser without `matchMedia` — none has shipped in over a decade — therefore loses a
+     * phone convenience rather than gaining a page that will not scroll.
+     *
+     * The desktop side of the same rule is pinned in `desktop_scroll_lock.dom.test.tsx`.
+     */
+    const saved = window.matchMedia;
+    // @ts-expect-error deliberately removing the API for this test
+    delete window.matchMedia;
+    try {
+      render();
+      expect(typeof window.matchMedia).toBe("undefined");
+
+      click(byTestId("mobile-open-indicators"));
+      // The request was recorded — the button is not dead —
+      expect(useMobileIndicatorsStore.getState().sheetOpen).toBe(true);
+      // ...but nothing modal was mounted, and the page is still scrollable.
+      expect(byTestId("mobile-indicators-sheet")).toBeNull();
+      expect(document.body.style.overflow).not.toBe("hidden");
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: saved,
+      });
+    }
   });
 
   it("leaves the desktop panel's own state entirely alone", () => {

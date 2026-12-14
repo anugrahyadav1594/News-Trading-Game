@@ -40,6 +40,7 @@ import React from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetViewport, setViewportWidth, VIEWPORTS } from "./helpers/viewport";
 
 import { MobileSheet } from "../components/mobile/MobileSheet";
 
@@ -49,12 +50,15 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  // A sheet only behaves modally on a phone; declare the viewport being tested.
+  setViewportWidth(VIEWPORTS.phone);
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
 });
 
 afterEach(() => {
+  resetViewport();
   act(() => root.unmount());
   document.body.innerHTML = "";
   vi.useRealTimers();

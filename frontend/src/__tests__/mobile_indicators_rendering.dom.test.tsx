@@ -26,6 +26,7 @@ import React from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetViewport, setViewportWidth, VIEWPORTS } from "./helpers/viewport";
 
 interface FakeSeries {
   kind: string;
@@ -200,26 +201,14 @@ if (typeof globalThis.ResizeObserver === "undefined") {
   } as unknown as typeof ResizeObserver;
 }
 /*
- * Declare the viewport. jsdom has no `matchMedia`, and the shared chart toolbar's Indicators
- * button asks the viewport which presentation it should open — desktop when it cannot tell.
- * Stubbing a phone-sized query is what makes this file a PHONE test; without it the toolbar
- * button would (correctly) open the desktop sidebar section and the last assertion below
- * would be measuring the wrong layout.
+ * Declare the viewport, honestly.
+ *
+ * This file is a PHONE test, and two things now ask what width they are on: the shared chart
+ * toolbar's Indicators button (sidebar or sheet?) and `MobileSheet` (may this be a modal?).
+ * `helpers/viewport` answers the media query as a browser would rather than returning one
+ * blanket `matches` value — a blanket `false` reads as "mobile" to `(min-width: 1024px)` and
+ * as "desktop" to `(max-width: 1023px)`, which is the same question from opposite sides.
  */
-Object.defineProperty(window, "matchMedia", {
-  configurable: true,
-  writable: true,
-  value: (query: string) => ({
-    matches: false, // 390 px wide: nothing from `(min-width: 1024px)` matches
-    media: query,
-    onchange: null,
-    addEventListener: () => undefined,
-    removeEventListener: () => undefined,
-    addListener: () => undefined,
-    removeListener: () => undefined,
-    dispatchEvent: () => false,
-  }),
-});
 
 // jsdom lays nothing out. A phone-sized box makes the "390 px wide, no horizontal overflow"
 // assertions mean something, and gives the pane charts a width to size themselves against.
@@ -288,6 +277,8 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  // 390 px: the phone layout, where a sheet is genuinely the on-screen presentation.
+  setViewportWidth(VIEWPORTS.phone);
   createChartCalls = 0;
   charts.length = 0;
   container = document.createElement("div");
@@ -340,6 +331,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   document.body.innerHTML = "";
+  resetViewport();
   useIndicatorStore.getState().reset();
   useMobileIndicatorsStore.getState().reset();
 });
