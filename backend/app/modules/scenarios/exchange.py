@@ -31,6 +31,74 @@ from app.modules.matching.service import serialize_order
 from app.modules.pricing.quote import quote_from_reference
 
 
+# ---------------------------------------------------------------------------
+# Emergency restriction: SELL LIMIT submissions.
+#
+# A kill switch for the SELL LIMIT product itself, enforced by the BACKEND. It
+# exists so the venue can stay open -- SELL MARKET, BUY MARKET, BUY LIMIT all keep
+# working -- while a SELL LIMIT defect is being investigated. It is a containment
+# measure, never a fix: with the limit-integrity guard in place the switch should
+# stay off.
+#
+# What "on" means, precisely:
+#   * a new SELL LIMIT submission is refused with a clear, machine-readable code;
+#   * a resting SELL LIMIT that was already in the book is NOT filled by the dealer
+#     on the tick while the switch is on (it is also not cancelled or deleted --
+#     the participant's order stays theirs, it simply cannot print through the
+#     restricted path);
+#   * SELL MARKET orders are unaffected, subject to their own checks;
+#   * the switch is reported to the frontend (see ``sell_limit_gate_state``) and an
+#     admin can see it is active.
+# ---------------------------------------------------------------------------
+SELL_LIMIT_EMERGENCY_ENV = "EMERGENCY_DISABLE_SELL_LIMIT"
+
+
+def sell_limit_emergency_active() -> bool:
+    """True when SELL LIMIT is switched off for this process.
+
+    Read from the environment on every call rather than cached at import, so an
+    operator can lift the restriction by restarting with the variable unset and a
+    long-running worker cannot keep a stale value.
+    """
+    import os
+
+    return os.getenv(SELL_LIMIT_EMERGENCY_ENV, "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+class SellLimitRestrictedError(OrderValidationError):
+    """SELL LIMIT is temporarily disabled by the venue."""
+
+    code = "SELL_LIMIT_TEMPORARILY_DISABLED"
+
+
+def sell_limit_gate_state() -> dict:
+    """What the API/frontend/admin show as the current SELL LIMIT availability."""
+    active = sell_limit_emergency_active()
+    return {
+        "disabled": active,
+        "detail": (
+            "SELL LIMIT orders are temporarily disabled while an execution issue is "
+            "investigated. SELL MARKET orders continue to work."
+            if active
+            else "SELL LIMIT orders are available."
+        ),
+        "scope": "SELL_LIMIT",
+    }
+
+
+def assert_sell_limit_allowed(*, price_type: str, side: str) -> None:
+    """Refuse a SELL LIMIT submission while the emergency switch is on."""
+    if not sell_limit_emergency_active():
+        return
+    if price_type == OrderPriceType.LIMIT.value and side == OrderSide.SELL.value:
+        raise SellLimitRestrictedError(
+            "SELL LIMIT orders are temporarily disabled. Use a SELL MARKET order, "
+            "or try again shortly."
+        )
+
+
 @dataclass
 class SimulatedTradeNotice:
     id: uuid.UUID
@@ -45,18 +113,127 @@ class SimulatedTradeNotice:
 
 
 def _fill_price(order_side: str, price_type: str, limit: Decimal | None, quote: Decimal) -> Decimal:
-    """The price a dealer fill prints at, given the quote and the limit.
+    """The price a dealer fill prints at: ALWAYS the executable quote.
 
-    A limit order executes at the quote when the quote is inside the limit, and at
-    the limit itself when the market has *improved past* it -- never beyond the
-    limit in the participant's disfavour. Market orders have no limit, so they
-    take the quote.
+    A limit is a BOUND, never a price. The participant trades at the dealer's
+    quote, which is the only price that exists; the limit can only decide whether
+    the order may trade at all.
+
+    This function used to answer differently -- ``min(quote, limit)`` for a buy and
+    ``max(quote, limit)`` for a sell. On an eligible order that was already the same
+    thing as the quote (a buy only triggers when ``ask <= limit``, a sell only when
+    ``bid >= limit``). On an INELIGIBLE order it was catastrophic: with a bid of
+    1,000 and a SELL LIMIT of 1,100, ``max(1000, 1100)`` returned 1,100 -- the limit
+    itself, a price no counterparty was offering -- and the order printed there.
+    That is a SELL LIMIT filling ~100 above the market, which is exactly how a
+    participant can manufacture a price by typing a limit they know is untouchable.
+    Because every caller had already checked eligibility, the bad branch was
+    unreachable in the happy path and invisible in review; it only needed one caller
+    to get the check slightly wrong or out of order.
+
+    It is now impossible to return anything but the quote, and the eligibility and
+    limit-integrity rules are enforced independently (``_is_triggered`` and
+    ``assert_limit_integrity``), so no caller ordering can turn a limit into a price.
     """
-    if price_type == OrderPriceType.MARKET.value or limit is None:
-        return quote
-    if order_side == OrderSide.BUY.value:
-        return min(quote, limit)
-    return max(quote, limit)
+    return quote
+
+
+#: Execution routes, for diagnostics and for the limit guard's error record.
+ROUTE_SUBMISSION = "SUBMISSION_DEALER"
+ROUTE_RESTING_TICK = "RESTING_TICK_DEALER"
+ROUTE_DEALER_TOPUP = "DEALER_TOPUP"
+ROUTE_PARTICIPANT = "PARTICIPANT_BOOK"
+ROUTE_PROMISED = "PROMISED"
+
+
+class LimitPriceViolationError(OrderValidationError):
+    """An execution would have printed on the wrong side of the order's limit.
+
+    Fail-closed by design: the guard raises BEFORE any ledger row is written, so a
+    violation leaves the order, the cash, the shares and the executions exactly as
+    they were. It is never clamped -- a silently corrected price would still be a
+    trade the participant did not have on the book.
+    """
+
+    code = "LIMIT_PRICE_VIOLATION"
+
+
+def assert_limit_integrity(
+    *,
+    order: Order,
+    execution_price: Decimal,
+    route: str,
+    executable_quote: Decimal | None = None,
+    promised_price: Decimal | None = None,
+    reference_price: Decimal | None = None,
+) -> None:
+    """THE LAST LINE OF DEFENCE: no LIMIT order may print outside its limit.
+
+    Called immediately before the money moves, on EVERY execution route -- immediate
+    dealer fill, resting-order tick, dealer top-up, participant matching and a
+    promised-price fill. It re-reads nothing and trusts nothing: it compares the
+    price that is about to be booked against the order's own stored limit, in
+    ``Decimal``.
+
+        BUY  LIMIT:  execution_price <= limit_price
+        SELL LIMIT:  execution_price >= limit_price
+
+    There is deliberately no tolerance. A clock tick, a rounding step or a spread
+    can never legitimately push a print through its own limit, so a violation is a
+    defect to stop, not to smooth over.
+    """
+    if order.price_type != OrderPriceType.LIMIT.value:
+        return
+    limit = to_dec(order.limit_price) if order.limit_price is not None else None
+    if limit is None:
+        raise LimitPriceViolationError(
+            "A LIMIT order reached execution without a limit price.",
+            details={"order_id": str(order.id), "route": route},
+        )
+    price = to_dec(execution_price)
+    side_ok = (
+        price <= limit if order.side == OrderSide.BUY.value else price >= limit
+    )
+    if side_ok:
+        return
+    details = {
+        "order_id": str(order.id),
+        "game_participant_id": str(order.game_participant_id),
+        "symbol": getattr(order, "_symbol", None),
+        "side": order.side,
+        "intent": order.intent,
+        "price_type": order.price_type,
+        "limit_price": str(limit),
+        "execution_price": str(price),
+        "executable_quote": str(executable_quote) if executable_quote is not None else None,
+        "promised_price": str(promised_price) if promised_price is not None else None,
+        "reference_price": str(reference_price) if reference_price is not None else None,
+        "execution_path": route,
+    }
+    logger.error("LIMIT_PRICE_VIOLATION %s", details)
+    from app.modules.observability import trading_events as obs
+
+    try:
+        obs.order_rejected(
+            game_id=order.game_id,
+            symbol=str(details["symbol"] or ""),
+            participant_id=order.game_participant_id,
+            code="LIMIT_PRICE_VIOLATION",
+            reason=(
+                f"{order.side} LIMIT at {limit} cannot print at {price} on route {route}"
+            ),
+            quantity=order.remaining_quantity,
+            intent=order.intent,
+        )
+    except Exception:  # noqa: BLE001 - logging must never mask the refusal
+        pass
+    raise LimitPriceViolationError(
+        (
+            f"Execution refused: a {order.side} LIMIT at {limit} cannot print at {price} "
+            f"(route {route})."
+        ),
+        details=details,
+    )
 
 
 def fee_for(game: Game, gross: Decimal) -> Decimal:
@@ -74,14 +251,36 @@ def fee_for(game: Game, gross: Decimal) -> Decimal:
     return to_dec(to_dec(gross) * rate)
 
 
-def _is_triggered(intent: str, price_type: str, limit: Decimal | None, bid: Decimal, ask: Decimal) -> bool:
+def _is_triggered(
+    intent: str,
+    price_type: str,
+    limit: Decimal | None,
+    bid: Decimal,
+    ask: Decimal,
+    *,
+    side: str | None = None,
+) -> bool:
+    """Is this order eligible to trade against the dealer's touch right now?
+
+    A BUY is eligible when the offer is at or below its limit; a SELL when the bid
+    is at or above its limit. Market orders have no limit to test.
+
+    The side is resolved from ``side`` when given, otherwise from ``intent``. It is
+    resolved the same way the EXECUTION path resolves it -- a trigger tested on one
+    side and filled on the other is how a sell gets measured against the wrong
+    quote. The only case where ``intent`` alone is not enough is a unified SELL
+    whose intent has not been resolved yet (it is empty at that point); callers that
+    can be in that state pass ``side`` explicitly.
+    """
     if price_type == OrderPriceType.MARKET.value:
         return True
     if limit is None:
         return False
-    if intent in (OrderIntent.BUY_LONG.value, OrderIntent.BUY_TO_COVER.value):
-        return ask <= limit
-    return bid >= limit
+    if side is not None:
+        is_buy = side == OrderSide.BUY.value
+    else:
+        is_buy = intent in (OrderIntent.BUY_LONG.value, OrderIntent.BUY_TO_COVER.value)
+    return ask <= limit if is_buy else bid >= limit
 
 
 async def _accounts(session: AsyncSession, pid: uuid.UUID, sid: uuid.UUID):
@@ -200,7 +399,40 @@ async def _cancel_unfunded_short(session: AsyncSession, order: Order, game: Game
 async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock,
                    ref: MarketReferencePrice, pf: PlayerPortfolio, holding: PlayerStockHolding,
                    short: ShortPosition, pool: BorrowingPoolInventory,
-                   price: Decimal, now: datetime) -> SimulatedTradeNotice:
+                   price: Decimal, now: datetime, *,
+                   route: str = "UNKNOWN",
+                   executable_quote: Decimal | None = None,
+                   promised_price: Decimal | None = None) -> SimulatedTradeNotice:
+    # ---- THE LIMIT GUARD, before a single financial row is touched ----------
+    #
+    # This is the one place every dealer execution funnels through, so it is where
+    # the invariant is enforced unconditionally. ``assert_limit_integrity`` raises
+    # on a violation -- nothing below this line has run yet, so cash, reservations,
+    # shares, short inventory, margin collateral, filled quantity, average fill,
+    # the trade row and the execution row are all untouched.
+    assert_limit_integrity(
+        order=order,
+        execution_price=price,
+        route=route,
+        executable_quote=executable_quote,
+        promised_price=promised_price,
+        reference_price=(
+            to_dec(ref.fundamental_ref_price) if ref.fundamental_ref_price is not None else None
+        ),
+    )
+    # One structured record per dealer print, BEFORE the mutation. When a price is
+    # ever questioned this line already holds every number needed to answer it,
+    # including the quote revision the fill was priced against.
+    logger.info(
+        "DEALER_FILL_ATTEMPT order_id=%s participant_id=%s symbol=%s side=%s intent=%s "
+        "price_type=%s limit=%s tape_ref=%s best_bid=%s best_ask=%s executable_quote=%s "
+        "promised=%s exec_price=%s route=%s quote_version=%s quote_ts=%s",
+        order.id, order.game_participant_id, stock.symbol, order.side, order.intent,
+        order.price_type, order.limit_price, ref.fundamental_ref_price,
+        ref.best_bid, ref.best_ask, executable_quote,
+        promised_price if promised_price is not None else order.promised_price,
+        price, route, getattr(ref, "updated_at", None), getattr(ref, "updated_at", None),
+    )
     qty = order.remaining_quantity; gross = to_dec(price * qty); realized = ZERO
     # One ledger entry per fill, not per order: a partial fill followed by another
     # fill must produce two entries, and a retried call for the same fill must
@@ -348,9 +580,20 @@ def _promised_price_or_touch(
     current touch (never a stale one) and the caller reports the new price as the
     actual fill. Nothing here invents a price, and nothing silently executes at a
     price the participant never saw.
+
+    A PROMISE MAY NOT OVERRIDE A LIMIT BOUND. The promise exists only to stop the
+    quote being re-framed under a closing MARKET order; it was never a licence to
+    print outside a participant's own limit. A promise on a LIMIT order returns
+    the touch (the limit bound still governs, via the caller and the guard), and a
+    promised price that would violate the limit is refused outright at the guard
+    rather than clamped to it.
     """
     promised = to_dec(order.promised_price) if order.promised_price is not None else None
     if promised is None or promised <= ZERO:
+        return touch
+    if order.price_type == OrderPriceType.LIMIT.value and order.limit_price is not None:
+        # A LIMIT order's price is the quote, bounded by its limit -- a promise adds
+        # nothing and could only move the print off the executable price.
         return touch
     fingerprint = order.promised_quote_fingerprint
     if fingerprint is not None:
@@ -400,6 +643,62 @@ def executable_edges(
     return best_bid, best_ask
 
 
+#: How far the DEALER's side of the quote may sit from the tape reference before it
+#: is treated as stale and refused as an execution counterparty.
+#:
+#: This is not a market-data tolerance; it is a sanity bound on the dealer's own
+#: quote, and it is deliberately the same number the close-liquidity policy already
+#: publishes (``liquidity.STALE_QUOTE_TOLERANCE_PCT``): the dealer quotes off the
+#: tape at a spread of tens of basis points, so anything past 5 % is a quote
+#: defect, never a market move. A participant's own resting order is NOT subject to
+#: this rule -- a real counterparty is executable liquidity at its own price.
+DEALER_QUOTE_MAX_DEVIATION_PCT = Decimal("5.0")
+
+
+def dealer_quote_is_executable(
+    *,
+    ref: MarketReferencePrice,
+    stock: Stock,
+    side: str,
+    now: datetime,
+) -> tuple[Decimal | None, str]:
+    """``(executable_price, reason)`` for a DEALER execution on ``side``.
+
+    A SELL meets the dealer's BID; a BUY meets the dealer's ASK. Never the other
+    side -- using the wrong side is how a sell gets the offer's price.
+
+    The returned price is ``None`` (with a reason) when the dealer cannot be
+    traded against right now:
+
+      * that side of the quote is missing or not positive -> ``NO_QUOTE``;
+      * the quote is crossed beyond one tick -> ``CROSSED_QUOTE``;
+      * that side sits further than ``DEALER_QUOTE_MAX_DEVIATION_PCT`` from the
+        tape reference -> ``STALE_QUOTE``.
+
+    A refusal leaves the order resting; it is never a reason to substitute another
+    price (the mark, the reference, or the participant's limit).
+    """
+    bid_raw = to_dec(ref.best_bid) if ref.best_bid is not None else None
+    ask_raw = to_dec(ref.best_ask) if ref.best_ask is not None else None
+    tick = to_dec(stock.tick_size) if getattr(stock, "tick_size", None) else Decimal("0.05")
+    quote = bid_raw if side == OrderSide.SELL.value else ask_raw
+    other = ask_raw if side == OrderSide.SELL.value else bid_raw
+    if quote is None or quote <= ZERO:
+        return None, "NO_QUOTE"
+    if bid_raw is not None and ask_raw is not None and bid_raw - ask_raw > tick:
+        return None, "CROSSED_QUOTE"
+    reference = (
+        to_dec(ref.fundamental_ref_price)
+        if getattr(ref, "fundamental_ref_price", None) is not None
+        else None
+    )
+    if reference is not None and reference > ZERO:
+        deviation_pct = abs(quote - reference) / reference * Decimal("100")
+        if deviation_pct > DEALER_QUOTE_MAX_DEVIATION_PCT:
+            return None, "STALE_QUOTE"
+    return quote, "OK"
+
+
 async def try_dealer_fill(
     session: AsyncSession,
     *,
@@ -437,24 +736,34 @@ async def try_dealer_fill(
         )
         return None
     side = order.side
-    quote = to_dec(ref.best_ask) if side == OrderSide.BUY.value else to_dec(ref.best_bid)
-    if quote <= ZERO:
+    # THE DEALER'S EXECUTABLE SIDE. A SELL meets the bid, a BUY meets the ask, and
+    # that side has to be a live quote -- not missing, not crossed, not stale.
+    quote, why = dealer_quote_is_executable(ref=ref, stock=stock, side=side, now=now)
+    if quote is None:
+        logger.warning(
+            "dealer fill declined for %s order %s: %s (bid=%s ask=%s ref=%s)",
+            stock.symbol, order.id, why, ref.best_bid, ref.best_ask,
+            ref.fundamental_ref_price,
+        )
         return None
     limit = to_dec(order.limit_price) if order.limit_price is not None else None
-    if order.price_type == OrderPriceType.LIMIT.value and limit is not None:
-        # A marketable limit (buy limit >= ask, sell limit <= bid) is executable now
-        # and fills against the dealer at the touch, never worse than its limit.
-        # A limit the quote has not reached is NOT executable: it stays in the book
-        # and keeps its place in the queue.
+    if order.price_type == OrderPriceType.LIMIT.value:
+        if limit is None:
+            return None
+        # The limit bound, checked on the side that will actually trade.
         if side == OrderSide.BUY.value and quote > limit:
             return None
         if side == OrderSide.SELL.value and quote < limit:
             return None
     price = _fill_price(side, order.price_type, limit, quote)
+    promised = to_dec(order.promised_price) if order.promised_price is not None else None
     price = _promised_price_or_touch(order, ref, price, stock)
     return await _execute(
         session, order, game, stock, ref, submitter_pf,
         submitter_holding, submitter_short, pool, price, now,
+        route=ROUTE_DEALER_TOPUP,
+        executable_quote=quote,
+        promised_price=promised,
     )
 
 
@@ -492,6 +801,9 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     tif = TimeInForce.IOC.value if price_type == OrderPriceType.MARKET.value else req.time_in_force.upper()
     if tif not in {v.value for v in TimeInForce}:
         raise OrderValidationError("Unsupported time-in-force.")
+    # Emergency restriction. Refused here, before the game row or any account is
+    # touched, so a refused submission has no side effects at all.
+    assert_sell_limit_allowed(price_type=price_type, side=side)
     game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
     if game is None: raise ResourceNotFoundError("Game not found.")
     if game.status == GameStatus.SHORT_SETTLEMENT.value:
@@ -549,14 +861,18 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     quote = ask if side == OrderSide.BUY.value else bid
     pct = to_dec(game.market_order_collar_pct)
     collar = round_to_tick(quote*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
-    triggered = _is_triggered(intent, price_type, limit, bid, ask)
-    # A limit order that is not marketable stays in the book; a *market* order has
-    # no limit to test, so it fills at the quote even when the dealer's spread
-    # straddles the collar anchor (the collar is a bound, not a resting rule).
-    execution_price = _fill_price(side, price_type, limit, quote)
+    # Is this order eligible to trade against the dealer's touch right now? The
+    # side that will trade is ``quote`` (ask for a buy, bid for a sell), and the
+    # limit bound is checked on THAT side -- see ``_is_triggered``.
+    triggered = _is_triggered(intent, price_type, limit, bid, ask, side=side)
     if triggered and limit is not None:
         if side == OrderSide.BUY.value and quote > limit: triggered = False
         if side == OrderSide.SELL.value and quote < limit: triggered = False
+    # The price an eligible order prints at is the touch, NEVER the limit. This is
+    # computed unconditionally so the value is well defined for the reservation
+    # below, but it is only ever booked when ``triggered`` is true -- and even then
+    # ``assert_limit_integrity`` re-checks it immediately before the ledger moves.
+    execution_price = _fill_price(side, price_type, limit, quote)
     now = datetime.now(timezone.utc); seq = stock.next_order_seq; stock.next_order_seq += 1
     order = Order(game_id=game_id, game_participant_id=game_participant_id, stock_id=stock.id,
         client_order_id=client_id, sequence_num=seq, intent=intent, side=side, price_type=price_type,
@@ -602,7 +918,13 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
         if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, execution_price, now):
             pass
         else:
-            notices.append(await _execute(session, order, game, stock, ref, pf, holding, short, pool, execution_price, now))
+            notices.append(await _execute(
+                session, order, game, stock, ref, pf, holding, short, pool,
+                execution_price, now,
+                route=ROUTE_SUBMISSION,
+                executable_quote=quote,
+                promised_price=to_dec(order.promised_price) if order.promised_price is not None else None,
+            ))
     elif tif == TimeInForce.IOC.value:
         await _release(session, order, game, stock, pf, holding, short, pool, "ioc_unfilled")
         order.status = OrderStatus.CANCELLED.value; order.cancel_reason = "LIMIT_NOT_MARKETABLE"; order.updated_at = now
@@ -750,10 +1072,31 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
             continue
         if order.remaining_quantity <= 0:
             continue
-        # The side of the book this order must meet. A quote missing on that side
-        # means there is nothing to trade against *now*, which is not a fill.
-        executable = ask if order.side == OrderSide.BUY.value else bid
+        # EMERGENCY GATE: while SELL LIMIT is restricted, a resting SELL LIMIT does
+        # not fill through the affected dealer path. It is left exactly as it is --
+        # not cancelled, not erased -- and resumes when the restriction is lifted.
+        if (
+            sell_limit_emergency_active()
+            and order.side == OrderSide.SELL.value
+            and order.price_type == OrderPriceType.LIMIT.value
+        ):
+            continue
+        # THE DEALER'S EXECUTABLE QUOTE FOR THIS ORDER'S SIDE, validated. A SELL
+        # meets the bid, a BUY meets the ask; that side must exist, must not be
+        # crossed and must not sit further from the tape reference than the dealer
+        # quote policy allows. A quote that fails any of those is not an executable
+        # price -- the order stays resting rather than printing against a quote that
+        # is not live. (Participant orders are not subject to this rule: they are
+        # real resting liquidity at their own price.)
+        executable, why = dealer_quote_is_executable(
+            ref=ref, stock=stock, side=order.side, now=now
+        )
         if executable is None:
+            if order.limit_price is not None:
+                logger.info(
+                    "resting order %s left unfilled on %s: dealer quote %s",
+                    order.id, stock.symbol, why,
+                )
             continue
         # The rule itself lives in ONE place, shared with the submission path: a BUY
         # needs ask <= limit, a SELL needs bid >= limit. A quote missing on a side is
@@ -765,11 +1108,16 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
             order.limit_price,
             bid if bid is not None else executable,
             executable,
+            side=order.side,
         ):
             continue
         price = _fill_price(order.side, order.price_type, order.limit_price, executable)
         if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, price, now):
             continue
-        out.append(await _execute(session, order, game, stock, ref, pf, holding, short, pool, price, now))
+        out.append(await _execute(
+            session, order, game, stock, ref, pf, holding, short, pool, price, now,
+            route=ROUTE_RESTING_TICK,
+            executable_quote=executable,
+        ))
     await session.flush()
     return out

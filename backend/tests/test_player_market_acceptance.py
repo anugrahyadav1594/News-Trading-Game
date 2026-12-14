@@ -243,6 +243,13 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
             ).with_for_update())).scalar_one()
             scenario_quote.best_bid = resting_limit - scenario_stock.tick_size
             scenario_quote.best_ask = resting_limit
+            # The quote policy validates a dealer quote against the tape reference: a
+            # quote far from the reference is treated as stale and cannot print. The
+            # resting limit was set at 50% of the opening tape, so the tape must have
+            # moved to that price for the quote to be a live one. Move the reference
+            # with the quote -- which is what a real 50% move would be -- rather than
+            # leaving a synthetic quote that the policy would (correctly) refuse.
+            scenario_quote.fundamental_ref_price = resting_limit
             fills = await process_scenario_open_orders(session, game=scenario_game,
                 stock=scenario_stock, now=datetime.now(timezone.utc))
             assert any(fill.order_id == uuid.UUID(resting.json()["id"]) and fill.price == resting_limit

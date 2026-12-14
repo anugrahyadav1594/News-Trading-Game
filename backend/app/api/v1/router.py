@@ -15,12 +15,27 @@ api_v1_router.include_router(admin_router)
 
 
 @api_v1_router.get("/health", tags=["system"])
-async def health_check() -> dict[str, str]:
+async def health_check() -> dict:
     return {
         "status": "ok",
         "service": "NEWS TRADING — MTT Exchange Engine",
         "simulation_mode": "ACTIVE",
+        # Venue-wide order availability. The frontend reads this to disable the
+        # SELL LIMIT control and to tell the participant why, instead of letting
+        # them submit an order the backend will refuse.
+        "order_restrictions": order_restrictions_state(),
     }
+
+
+def order_restrictions_state() -> dict:
+    """Which order types the venue is currently accepting, and why.
+
+    The emergency SELL LIMIT switch is enforced by the backend; this is its public
+    read-out, so a UI or an operator sees exactly what the engine is enforcing.
+    """
+    from app.modules.scenarios.exchange import sell_limit_gate_state
+
+    return {"sell_limit": sell_limit_gate_state()}
 
 
 def _process_stats() -> dict:

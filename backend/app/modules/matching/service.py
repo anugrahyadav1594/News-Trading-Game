@@ -344,6 +344,13 @@ async def place_order(
     elif tif not in (TimeInForce.GTC.value, TimeInForce.IOC.value, TimeInForce.GTD.value):
         raise OrderValidationError(f"Unsupported time_in_force '{req.time_in_force}'.")
 
+    # Emergency restriction on SELL LIMIT, enforced by the backend on BOTH order
+    # paths. Refused here, before the game row or any account is touched, so a
+    # refused submission has no side effects at all. Flagged for the import cycle.
+    from app.modules.scenarios.exchange import assert_sell_limit_allowed
+
+    assert_sell_limit_allowed(price_type=price_type, side=side)
+
     # The game row is the ROOT of the canonical lock order, so it is taken here
     # before the instrument, the book or any participant row. Every other path
     # (cancel, square-off, expiry) does the same, which is what makes the order
@@ -783,6 +790,21 @@ async def place_order(
 
         fill_qty = min(order.remaining_quantity, resting.remaining_quantity)
         exec_price = to_dec(resting.limit_price)  # Always execute at resting order's price!
+        # ---- the one invariant that must hold on the participant route too -----
+        #
+        # The book query already bounds each side (a BUY only meets a resting SELL
+        # at or below its bound; a SELL only meets a resting BUY at or above it), so
+        # this can only fire if that query is ever wrong. That is exactly when a
+        # silent print would be catastrophic, so the bound is re-asserted here,
+        # against BOTH orders, before a single ledger row is written.
+        #
+        # A genuine participant counterparty is still executable liquidity at its
+        # own resting price. This is not the dealer stale-quote rule; it is only the
+        # limit invariant, which no counterparty can waive.
+        from app.modules.scenarios.exchange import ROUTE_PARTICIPANT, assert_limit_integrity
+
+        assert_limit_integrity(order=order, execution_price=exec_price, route=ROUTE_PARTICIPANT)
+        assert_limit_integrity(order=resting, execution_price=exec_price, route=ROUTE_PARTICIPANT)
         gross_val = to_dec(exec_price * Decimal(fill_qty))
 
         buy_order = order if side == OrderSide.BUY.value else resting
