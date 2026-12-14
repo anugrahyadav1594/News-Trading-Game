@@ -590,6 +590,71 @@ describe("Volume Profile bars", () => {
   });
 });
 
+describe("the toolbar button and the sidebar section share one store", () => {
+  it("opens the sidebar section from the chart's own Indicators button", async () => {
+    const { DesktopIndicatorSidebar } = await import("../components/chart/indicators/IndicatorsPanel");
+    // Both places on the real page: the button lives in the chart's toolbar, the section
+    // lives in the left column. They are not parent and child, so the only thing that can
+    // connect them is the store — which is exactly what this asserts.
+    act(() =>
+      root.render(
+        <div>
+          <MarketLineChart height={320} />
+          <DesktopIndicatorSidebar />
+        </div>,
+      ),
+    );
+
+    const button = container.querySelector('[data-testid="chart-indicators-button"]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector('[data-testid="indicators-sidebar-collapsed"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="indicators-panel"]')).toBeNull();
+
+    act(() => button.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+
+    expect(useIndicatorStore.getState().panelOpen).toBe(true);
+    expect(container.querySelector('[data-testid="indicators-panel"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="indicators-sidebar-collapsed"]')).toBeNull();
+    // The button reflects the state it caused, so the two can never disagree.
+    expect(
+      (container.querySelector('[data-testid="chart-indicators-button"]') as HTMLElement).getAttribute("aria-expanded"),
+    ).toBe("true");
+
+    // Closing from the button collapses the section again.
+    act(() =>
+      (container.querySelector('[data-testid="chart-indicators-button"]') as HTMLElement).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      ),
+    );
+    expect(useIndicatorStore.getState().panelOpen).toBe(false);
+    expect(container.querySelector('[data-testid="indicators-sidebar-collapsed"]')).not.toBeNull();
+  });
+
+  it("shows the active count on the toolbar button", () => {
+    act(() => {
+      useIndicatorStore.getState().add("EMA", { period: 20 });
+      useIndicatorStore.getState().add("RSI");
+      useIndicatorStore.getState().add("ATR");
+    });
+    render();
+    const button = container.querySelector('[data-testid="chart-indicators-button"]')!;
+    expect(button.textContent).toContain("3");
+  });
+
+  it("never covers the chart: opening the panel leaves the canvas mounted", () => {
+    render();
+    const canvases = () => container.querySelectorAll("canvas").length;
+    const before = canvases();
+    act(() => useIndicatorStore.getState().openPanel(true));
+    // No portal, no dialog, no full-screen scrim.
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.querySelector("[aria-modal]")).toBeNull();
+    expect(canvases()).toBe(before);
+    expect(priceChart().removed).toBe(false);
+  });
+});
+
 describe("data lifecycle", () => {
   it("takes a new candle without duplicating the previous one", () => {
     render();
