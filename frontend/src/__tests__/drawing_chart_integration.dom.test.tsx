@@ -135,6 +135,10 @@ vi.mock("lightweight-charts", () => {
     };
     const chart = {
       timeScale: () => timeScale,
+      // The live price is drawn as its own line series so it can never rewrite a
+      // candle's close. These tests are about drawing-tool geometry and chart
+      // instance stability, not about which series received which call, so the line
+      // series shares the same recorder as the candlestick one.
       addCandlestickSeries: () => {
         const series: FakeSeries = {
           options: {},
@@ -163,6 +167,7 @@ vi.mock("lightweight-charts", () => {
         record.series.push(series);
         return series;
       },
+      addLineSeries: () => chart.addCandlestickSeries(),
       applyOptions: () => undefined,
       remove: () => {
         record.removed = true;

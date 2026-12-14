@@ -92,6 +92,8 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
    */
   const ltpLineRef = useRef<IPriceLine | null>(null);
   const liveLineRef = useRef<IPriceLine | null>(null);
+  /** The live tradable price, drawn as a line over the historical candles. */
+  const liveSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const loadedSymbolRef = useRef<string>("");
   /** Which candle window the series currently holds (a change is a fresh fit). */
   const loadedWindowRef = useRef<string>("");
@@ -178,6 +180,21 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
   const setCandleWindow = useTerminalStore((s) => s.setCandleWindow);
 
   const stock = stocks.find((s) => s.symbol === selectedSymbol);
+
+  /**
+   * THE ONE NUMBER EVERY PANEL SHOWS AS "the price right now".
+   *
+   * `official_mtm_price` is the official mark the worker publishes -- the same field
+   * the watchlist row and the account valuation use. `market_price` is the fallback
+   * for an older snapshot; it is written from the same source, so it cannot disagree
+   * in practice, but the order is stated rather than left implicit: the mark is the
+   * authority, the display field is the fallback, never the other way round.
+   *
+   * This is what the live overlay line is drawn at. It is deliberately NOT a candle
+   * close: the candles are the historical record and their close belongs to the
+   * dataset, so overlaying the live price by rewriting a close would corrupt the bar.
+   */
+  const livePriceNow = toNum(stock?.official_mtm_price ?? stock?.market_price, 0);
 
   const sorted = useMemo(
     () =>
@@ -366,6 +383,24 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
       lastValueVisible: true,
       title: "Simulated OHLC",
     });
+    // THE LIVE PRICE, AS ITS OWN SERIES.
+    //
+    // The candles must stay the historical record: a completed bar is immutable and
+    // a forming bar is a deterministic projection of the source record. So the live
+    // tradable price is NOT drawn by moving a candle's close -- that would rewrite
+    // open/high/low around it and break `low <= min(open, close)` on the left-hand
+    // wicks. It is drawn as a separate line on top of the same time axis, in its own
+    // colour, with its own scale label, so a participant can see the two numbers at
+    // once and tell them apart without having to trust a caption.
+    const liveSeries = chart.addLineSeries({
+      color: "#38BDF8",
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      crosshairMarkerVisible: false,
+      title: "Live (tradable)",
+    });
+    liveSeriesRef.current = liveSeries;
     chartRef.current = chart;
     candleSeriesRef.current = series;
     setChartHandle({ chart, series });
@@ -408,6 +443,7 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
       setChartHandle(null);
       ltpLineRef.current = null;
       liveLineRef.current = null;
+      liveSeriesRef.current = null;
       loadedSymbolRef.current = "";
       loadedWindowRef.current = "";
       loadedGenerationRef.current = -1;
@@ -598,6 +634,14 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
       // snapshot) is a genuinely new series: a clean `setData`, then ONE fit. After
       // this the viewport is the participant's.
       series.setData(data);
+      // The overlay belongs to the instrument on screen. Clearing it here -- in the
+      // same branch that replaces the candles -- means a line from the previous
+      // symbol can never be left hanging over a new instrument's history.
+      liveSeriesRef.current?.setData([]);
+      liveSeriesRef.current?.update({
+        time: (visible.length ? visible[visible.length - 1].time : 0) as UTCTimestamp,
+        value: livePriceNow,
+      });
       loadedSymbolRef.current = selectedSymbol;
       loadedWindowRef.current = candleWindow;
       loadedGenerationRef.current = chartDataset.generation;
@@ -629,6 +673,14 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
           high: point.high,
           low: point.low,
           close: point.close,
+        });
+      }
+      // Keep the live overlay pinned to the newest bar. Same `update` discipline as
+      // the candles: one point, not a redraw, so the two stay in step frame by frame.
+      if (visible.length) {
+        liveSeriesRef.current?.update({
+          time: visible[visible.length - 1].time as UTCTimestamp,
+          value: livePriceNow,
         });
       }
       lastTimeRef.current = visible[visible.length - 1].time;
@@ -670,16 +722,38 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
     candleWindow,
     chartDataset,
     datasetIsCurrent,
+    // ``official_mtm_price`` FIRST: it is what the overlay is drawn at and what the
+    // header reads out. It was missing from this list, so a revision that moved only
+    // the mark -- the common case, since the candles do not change between fills --
+    // left the live line and the readout on the previous price until something else
+    // happened to re-run the effect.
+    livePriceNow,
     stock?.last_traded_price,
     stock?.has_trades,
     stock?.live_price,
     stock?.market_price,
+    stock?.reference_price,
   ]);
 
   // ------------------------------------------------------------------ readouts
-  const marketPrice = toNum(stock?.market_price ?? stock?.official_mtm_price, 0);
+  // The header's live readout IS the official mark -- the same field the watchlist
+  // row and the account valuation are built from, so the three cannot drift apart by
+  // construction rather than by coincidence.
+  const marketPrice = livePriceNow;
   // Two numbers, never merged: what the dataset says, and what the tape says.
-  const referencePrice = toNum(stock?.reference_price ?? stock?.market_price, marketPrice);
+  //
+  // `reference_price` is the historical record's close for this position on the tape
+  // (reference plus nothing). The fallback chain ends at the source-of-truth
+  // `source_final_ohlc.close` and only then at the live price, because a chart with no
+  // reference of its own has nothing historical to compare against -- showing the live
+  // number in the "Historical ref" slot would be worse than showing the live number
+  // twice, and it is labelled either way.
+  const referencePrice = toNum(
+    stock?.reference_price ??
+      latest?.source_final_ohlc?.close ??
+      stock?.market_price,
+    marketPrice,
+  );
   const lowerPanes = useMemo(
     () =>
       indicatorInstances.filter(
@@ -724,10 +798,32 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
             <div className="text-[11px] text-terminal-muted">
               {stock?.company_name} · simulated OHLC
             </div>
+            {/*
+              THE LEGEND IS THE DISTINCTION, not a decoration.
+
+              Two colours are on the chart at once: the candles (the historical record,
+              immutable once a bar completes) and the live line (the price actually
+              tradable now). A reader who cannot tell which is which has the exact
+              ambiguity this chart was rebuilt to remove, so both are named here in the
+              same swatch shape and the same order they are drawn in.
+            */}
+            <div className="flex items-center gap-3 text-[10px] text-terminal-muted">
+              <span className="flex items-center gap-1">
+                <span className="inline-block h-2 w-3 rounded-sm bg-terminal-bid" aria-hidden="true" />
+                <span className="inline-block h-2 w-3 rounded-sm bg-terminal-ask" aria-hidden="true" />
+                Historical OHLC
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="inline-block h-0.5 w-3.5 rounded-sm bg-[#38BDF8]" aria-hidden="true" />
+                Live (tradable)
+              </span>
+            </div>
           </div>
           <div className="h-7 w-px bg-terminal-border" />
           <div className="font-mono">
-            <div className="text-[10px] text-terminal-muted uppercase">Live price</div>
+            <div className="text-[10px] text-terminal-muted uppercase" title="Official mark: the same number the watchlist and your account are valued at">
+              Live price
+            </div>
             <div className="text-sm font-bold text-white">
               {formatPrice(marketPrice)}
               <span className={`ml-1 text-xs ${changePct > 0.01 ? "text-terminal-bid" : changePct < -0.01 ? "text-terminal-ask" : "text-slate-400"}`}>

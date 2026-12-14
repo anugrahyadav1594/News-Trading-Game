@@ -77,7 +77,11 @@ vi.mock("lightweight-charts", () => {
     };
     const chart = {
       timeScale: () => timeScale,
-      addCandlestickSeries: () => {
+      // The live price is its own line series now (it must never be drawn by moving a
+      // candle's close). It records into the same list, so a test that asserts on
+      // "the series the chart drew" still sees exactly the calls the component made,
+      // whichever series made them.
+      addLineSeries: () => {
         const series: FakeSeries = {
           data: [],
           setDataCalls: 0,
@@ -103,6 +107,7 @@ vi.mock("lightweight-charts", () => {
         record.series.push(series);
         return series;
       },
+      addCandlestickSeries: () => chart.addLineSeries(),
       applyOptions: () => undefined,
       remove: () => {
         record.removed = true;

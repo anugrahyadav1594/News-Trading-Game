@@ -105,6 +105,20 @@ function makeSeries(kind: string, record: ChartRecord): FakeSeries {
   return series;
 }
 
+/**
+ * The chart now draws the LIVE PRICE as a line series of its own, above the candles.
+ * It is a line series with a data point from the first tick, so an assertion that
+ * says "every line series is an indicator overlay" is no longer true -- and would
+ * pass or fail for a reason that has nothing to do with indicators.
+ *
+ * These are the indicator overlays: line series the indicator layer created, which
+ * are the ones carrying a `title` that is not the live overlay's.
+ */
+function isIndicatorOverlay(series: FakeSeries): boolean {
+  const title = (series.options as { title?: string } | undefined)?.title;
+  return series.kind === "line" && title !== "Live (tradable)";
+}
+
 function makeTimeScale(record: ChartRecord) {
   return {
     width: () => STATE.width,
@@ -423,7 +437,7 @@ describe("overlays land on the price chart with the candle timestamps", () => {
     const id = useIndicatorStore.getState().instances[0].id;
     act(() => useIndicatorStore.getState().toggleVisible(id));
     // Hiding takes the overlay off the chart; the candle series and the chart survive.
-    const overlays = chart.series.filter((series) => series.kind === "line");
+    const overlays = chart.series.filter(isIndicatorOverlay);
     expect(overlays.length).toBeGreaterThan(0);
     for (const series of overlays) expect(series.removed).toBe(true);
     expect(chart.series.find((series) => series.kind === "candlestick")!.removed).toBeFalsy();
@@ -431,7 +445,7 @@ describe("overlays land on the price chart with the candle timestamps", () => {
 
     // Showing it again creates a fresh overlay rather than reviving a disposed one.
     act(() => useIndicatorStore.getState().toggleVisible(id));
-    const revived = priceChart().series.filter((series) => series.kind === "line");
+    const revived = priceChart().series.filter(isIndicatorOverlay);
     expect(revived.some((series) => series.data.length > 0 && !series.removed)).toBe(true);
   });
 });
@@ -568,7 +582,9 @@ describe("Volume Profile bars", () => {
     expect(chart.primitives).toHaveLength(1);
     // No new series was created: the profile is an annotation, not price data, so it must
     // not enter the price scale and disturb the candles' autoscale.
-    expect(chart.created.filter((kind) => kind === "line")).toHaveLength(0);
+    // No indicator series was created. The chart's own live-price overlay is not an
+    // indicator and is not counted here; it is created once, when the chart is built.
+    expect(chart.series.filter(isIndicatorOverlay)).toHaveLength(0);
     expect(chart.created.filter((kind) => kind === "custom")).toHaveLength(0);
   });
 
