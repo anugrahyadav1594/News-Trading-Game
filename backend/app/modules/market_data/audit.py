@@ -46,6 +46,43 @@ REPLAY_AUDIT_ENABLED = os.getenv("REPLAY_AUDIT_ENABLED", "true").strip().lower()
     "no",
 }
 
+#: Write every Nth tick per instrument. 1 = every tick (the old behaviour).
+#:
+#: WHY SAMPLING EXISTS. The ledger used to be written for every instrument on every
+#: tick: five instruments x one second is five INSERTs, five SAVEPOINT pairs and a
+#: retention query per instrument per minute, all inside the authoritative
+#: transaction that every order also has to wait behind. Measured on the load
+#: harness, that was 10-15 of the ~114 statements a tick issued and a large share
+#: of its 74 ms of SQL.
+#:
+#: Sampling is safe for the purpose the ledger exists for -- investigating a price
+#: gap or a replay defect after the fact -- because the evidence that matters is
+#: kept: see ``replay_tick_should_record``.
+REPLAY_AUDIT_SAMPLE_EVERY = max(1, int(os.getenv("REPLAY_AUDIT_SAMPLE_EVERY", "10")))
+
+#: An anomaly is never sampled away.
+#:
+#: A tick whose classifier returned anything other than "clean" is exactly what the
+#: ledger is for, so it is always written. That keeps a defect fully reconstructable
+#: even at a 10:1 sample rate, and it means turning the rate down cannot hide a
+#: problem -- it only thins the uneventful tape around it.
+def replay_tick_should_record(replay_tick: int, *, anomaly: str | None, is_engine_defect: bool, is_source: bool) -> bool:
+    # Never drop a defect or a source gap: those are the rows an investigation needs.
+    if is_engine_defect or is_source or anomaly:
+        return True
+    if REPLAY_AUDIT_SAMPLE_EVERY <= 1:
+        return True
+    return replay_tick % REPLAY_AUDIT_SAMPLE_EVERY == 0
+
+
+#: Prune once every N audit writes per instrument rather than every 60 ticks.
+#:
+#: ``prune`` is a SELECT (find the cutoff) followed by a DELETE; running it on a
+#: schedule adds two statements per instrument per minute for a table that is
+#: already bounded. Amortising it changes the steady-state size of the ledger by a
+#: few ticks and removes it from the per-tick budget almost entirely.
+REPLAY_AUDIT_PRUNE_EVERY = max(1, int(os.getenv("REPLAY_AUDIT_PRUNE_EVERY", "600")))
+
 _WORKER_ID = f"{os.getpid()}@{os.uname().nodename}" if hasattr(os, "uname") else str(os.getpid())
 
 

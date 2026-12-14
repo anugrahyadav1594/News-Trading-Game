@@ -437,6 +437,34 @@ async def _tick_measurement(factory, game_id, *, ticks: int):
     runtime.metrics.instance_id = "load-harness"
     runtime.metrics.leader = True
 
+    # ------------------------------------------------------------------
+    # SQL statement accounting, per tick.
+    #
+    # "The device feels slow" is untestable; "the tick issues N statements and
+    # spends X ms in them" is not. Counting through SQLAlchemy's own `before_cursor_execute`
+    # hook keeps the measurement inside the same engine the tick uses, so it counts the
+    # real statements including the ones inside savepoints and the audit upserts.
+    # ------------------------------------------------------------------
+    from sqlalchemy import event
+    import app.db.session as db_session
+
+    sql_statements = 0
+    sql_time_ms = 0.0
+
+    def _before(conn, cursor, statement, params, context, executemany):
+        conn.info["stmt_started"] = time.monotonic()
+
+    def _after(conn, cursor, statement, params, context, executemany):
+        nonlocal sql_statements, sql_time_ms
+        sql_statements += 1
+        started_at = conn.info.pop("stmt_started", None)
+        if started_at is not None:
+            sql_time_ms += (time.monotonic() - started_at) * 1000.0
+
+    sync_engine = db_session._engine.sync_engine
+    event.listen(sync_engine, "before_cursor_execute", _before)
+    event.listen(sync_engine, "after_cursor_execute", _after)
+
     started = time.perf_counter()
     previous = started
     for _ in range(ticks):
@@ -457,10 +485,21 @@ async def _tick_measurement(factory, game_id, *, ticks: int):
         )
         previous = tick_start
 
+    event.remove(sync_engine, "before_cursor_execute", _before)
+    event.remove(sync_engine, "after_cursor_execute", _after)
+
     snapshot = runtime.metrics.snapshot()
     snapshot["harness_wall_sec"] = round(time.perf_counter() - started, 2)
     snapshot["ticks_requested"] = ticks
     snapshot["tick_budget_ms"] = TICK_INTERVAL_SEC * 1000.0
+    snapshot["sql"] = {
+        "statements_total": sql_statements,
+        "statements_per_tick": round(sql_statements / max(1, ticks), 1),
+        "sql_ms_per_tick": round(sql_time_ms / max(1, ticks), 1),
+        "sql_share_of_work_pct": round(
+            100.0 * (sql_time_ms / max(1, ticks)) / max(0.1, snapshot["tick_work_ms"]["p50"]), 1
+        ),
+    }
     return snapshot
 
 
@@ -514,6 +553,7 @@ async def run_size(factory, size: int, *, per_seat: int, ticks: int, concurrency
             "candle_completions": tick_stats["candle_completions"],
             "websocket": tick_stats["websocket"],
             "harness_wall_sec": tick_stats["harness_wall_sec"],
+            "sql": tick_stats.get("sql"),
         },
         "integrity": integrity,
     }

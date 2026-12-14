@@ -356,3 +356,88 @@ async def test_summary_separates_source_gaps_from_engine_defects(db_session):
     assert summary["engine_defects"] == 1
     assert summary["ticks"] >= 4
     assert summary["first_tick"] <= 200
+
+
+def test_a_forming_candle_is_not_an_engine_defect():
+    """THE FALSE POSITIVE THAT FLOODED THE LEDGER.
+
+    A candle is revealed second by second: its provisional close is a fraction of the
+    way from the open to the source record's close, so for nine seconds out of ten it
+    is legitimately different from that close. The served price, however, is the
+    source close from the very first second.
+
+    ``PRICE_MISMATCH`` compares the two. When it compared them against
+    ``current_close`` (the provisional candle) it therefore fired on 9 of every 10
+    ticks of every instrument in every game -- a defect report for the normal case.
+    That is what the record looked like: 50 anomalies in 10 ticks of a 5-instrument
+    harness, all of them ``PRICE_MISMATCH``, all of them healthy ticks. Each one also
+    forced an audit row and a prune query into the tick's transaction, so a false
+    alarm was paying real latency.
+
+    The comparison belongs against ``source_close``: the immutable record the tick is
+    meant to have served.
+    """
+    verdict = classify(
+        ReplayObservation(
+            source_sequence=10,
+            previous_sequence=9,
+            previous_close=Decimal("1000"),
+            current_open=Decimal("1000"),
+            # Two seconds into a ten-second candle: the provisional close is 20% of
+            # the way to the record's 1002.0 close, and that is correct.
+            current_close=Decimal("1000.4"),
+            source_close=Decimal("1002"),
+            served_price=Decimal("1002"),
+            reference_price=Decimal("1002"),
+            live_price=Decimal("1002"),
+            net_executed_flow=Decimal("0"),
+        )
+    )
+    assert verdict.anomaly == ANOMALY_NONE, (
+        "a forming candle's provisional close differs from the source record by "
+        "design; comparing against it reported every healthy tick as a defect"
+    )
+    assert not verdict.is_engine_defect
+
+
+def test_a_served_price_that_is_not_the_source_close_is_still_a_defect():
+    """Fixing the false positive must not make a real one invisible.
+
+    Same forming candle, but now the engine served a price that is not the record's
+    close. That is a genuine defect and must still be reported.
+    """
+    verdict = classify(
+        ReplayObservation(
+            source_sequence=10,
+            previous_sequence=9,
+            previous_close=Decimal("1000"),
+            current_open=Decimal("1000"),
+            current_close=Decimal("1000.4"),
+            source_close=Decimal("1002"),
+            served_price=Decimal("1010"),
+            reference_price=Decimal("1010"),
+            live_price=Decimal("1010"),
+            net_executed_flow=Decimal("0"),
+        )
+    )
+    assert verdict.anomaly == ANOMALY_PRICE_MISMATCH
+    assert verdict.is_engine_defect
+
+
+def test_a_caller_without_a_source_record_keeps_the_current_close_check():
+    """Fallback: a synthetic state has no record, so ``current_close`` is the only
+    price to hold the served price against. That check must not be lost."""
+    verdict = classify(
+        ReplayObservation(
+            source_sequence=None,
+            previous_sequence=None,
+            previous_close=None,
+            current_open=Decimal("1000"),
+            current_close=Decimal("1000"),
+            served_price=Decimal("1030"),
+            reference_price=Decimal("1030"),
+            live_price=Decimal("1030"),
+            net_executed_flow=Decimal("0"),
+        )
+    )
+    assert verdict.anomaly == ANOMALY_PRICE_MISMATCH

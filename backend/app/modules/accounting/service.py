@@ -301,18 +301,37 @@ async def compute_participant_valuation(
         ).scalars().all()
     }
 
+    # THE DATABASE MAP IS THE BASELINE; THE OVERRIDE ONLY REFINES IT.
+    #
+    # ``price_map_override`` is the authoritative marks the worker published for the
+    # tick it is syncing. It used to REPLACE this map outright, which made it an
+    # all-or-nothing argument: any instrument the caller had not put in the dict was
+    # valued by ``mark_prices.get(stock_id, ZERO)`` at ZERO. A partially built
+    # override therefore wrote a position's market value, its unrealised P&L, the
+    # participant's net worth and the margin it had used from nothing but the fact
+    # that one key was missing -- and because an override was present, the
+    # ``final_settlement_price`` branch below was skipped as well, so a settled game
+    # could be valued at its live mark instead of its settlement price.
+    #
+    # Building the baseline first and merging the override on top keeps both
+    # properties: an override still wins where it speaks (it is fresher than a plain
+    # read), and an omission can no longer mean "worth zero".
+    mark_prices: dict = {}
+    ref_by_stock: dict = {}
+    for r in refs:
+        if use_final_settlement_price and r.final_settlement_price is not None:
+            mark_prices[r.stock_id] = to_dec(r.final_settlement_price)
+        else:
+            mark_prices[r.stock_id] = to_dec(r.official_mtm_price)
+        ref_by_stock[r.stock_id] = r
+
     if price_map_override is not None:
-        mark_prices = price_map_override
-        ref_by_stock = {r.stock_id: r for r in refs}
-    else:
-        mark_prices = {}
-        ref_by_stock = {}
-        for r in refs:
-            if use_final_settlement_price and r.final_settlement_price is not None:
-                mark_prices[r.stock_id] = to_dec(r.final_settlement_price)
-            else:
-                mark_prices[r.stock_id] = to_dec(r.official_mtm_price)
-            ref_by_stock[r.stock_id] = r
+        for stock_id, price in price_map_override.items():
+            if price is None:
+                # An omitted/none mark is not a mark. Leave the committed value in
+                # place rather than valuing the position at nothing.
+                continue
+            mark_prices[stock_id] = to_dec(price)
 
     holdings = (
         await session.execute(

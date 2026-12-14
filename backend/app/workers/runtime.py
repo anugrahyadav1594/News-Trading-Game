@@ -51,7 +51,14 @@ from app.modules.accounting.sync import (
 )
 from app.modules.matching.service import get_order_book_depth
 from app.core.decimal_utils import to_dec
-from app.modules.market_data.audit import TickAudit, prune, record_tick, worker_identity
+from app.modules.market_data.audit import (
+    REPLAY_AUDIT_PRUNE_EVERY,
+    TickAudit,
+    prune,
+    record_tick,
+    replay_tick_should_record,
+    worker_identity,
+)
 from app.modules.observability.trading_events import replay_anomaly, source_gap
 from app.modules.market_data.diagnostics import ReplayObservation, classify
 from app.modules.market_data.playback import (
@@ -533,12 +540,6 @@ class BackgroundEngineLoops:
                         ).scalars().all()
                     }
                     t = mark("lock_refs", t)
-                    # The tick is the publisher; hand its marks to the account sync
-                    # instead of making every snapshot re-read them.
-                    published_prices = {
-                        stock_id: to_dec(ref.official_mtm_price)
-                        for stock_id, ref in refs.items()
-                    }
 
                     market_sec = market_elapsed_seconds(game, now)
                     # One pass over the recent trade tape for every instrument,
@@ -566,6 +567,8 @@ class BackgroundEngineLoops:
                             quote_anchor=None, sync_history=False,
                             trade_aggregates=trade_aggregates,
                         )
+                        if self.metrics.leader:
+                            t = mark("metrics_pre", t)
                         # ---- resting-order matching ------------------------
                         # This must run for EVERY instrument with a published
                         # quote, not only for scenario games.
@@ -582,6 +585,8 @@ class BackgroundEngineLoops:
                         fills = await process_scenario_open_orders(
                             session, game=game, stock=st, now=now
                         )
+                        if self.metrics.leader:
+                            t = mark("resting_match", t)
                         if fills:
                             scenario_fills.extend((st.symbol, fill) for fill in fills)
                             changed_market_symbols.append(st.symbol)
@@ -609,6 +614,8 @@ class BackgroundEngineLoops:
                             now=now,
                             reference_row=ref,
                         )
+                        if self.metrics.leader:
+                            t = mark("replay", t)
                         # --- replay diagnostics (P7) -------------------------------
                         # One append-only row per instrument per tick: the source
                         # record served, the reference/live price, the executed flow
@@ -619,6 +626,8 @@ class BackgroundEngineLoops:
                             session, game=game, stock=st, ref=ref,
                             state=candle_state, market_sec=market_sec, now=now,
                         )
+                        if self.metrics.leader:
+                            t = mark("audit", t)
                         # Publish the two representations side by side. The reference
                         # (historical record) stays in ``fundamental_ref_price``; the
                         # live price with participant impact goes in its own columns, so
@@ -648,6 +657,8 @@ class BackgroundEngineLoops:
                             now=now, quote_anchor=quote_anchor_px,
                             sync_history=False, trade_aggregates=trade_aggregates,
                         )
+                        if self.metrics.leader:
+                            t = mark("metrics_post", t)
                         if candle_state.completed:
                             self.metrics.candle_completions += len(candle_state.completed)
                         completed_candles.extend(
@@ -660,6 +671,33 @@ class BackgroundEngineLoops:
                             candle_state, elapsed_sec=market_sec, reference_row=ref
                         )
                         changed_market_symbols.append(st.symbol)
+                        # ----------------------------------------------------------
+                        # THE AUTHORITATIVE MARK, AFTER EVERYTHING THAT CAN MOVE IT.
+                        #
+                        # This map is handed to ``publish_pending_account_syncs`` as
+                        # ``price_map_override``, which REPLACES the price map a
+                        # valuation would otherwise read from the database. It is
+                        # therefore the account's mark, not merely a convenience.
+                        #
+                        # It used to be built from ``refs`` BEFORE this loop ran, i.e.
+                        # before ``playback_stock`` wrote ``official_mtm_price``. Every
+                        # account snapshot published for a tick that produced a fill was
+                        # consequently valued at the PREVIOUS tick's mark while the
+                        # watchlist, the chart and the order book were already showing
+                        # the new one -- the same class of disagreement as the reported
+                        # price discrepancy, one tick wide, and worst on exactly the
+                        # ticks where a fill had just changed the price.
+                        #
+                        # The mark is only final once the replay and the metric
+                        # recompute above have both written it, so it is captured here
+                        # and nowhere earlier. Instruments skipped by this loop are
+                        # filled in after it, from the rows themselves.
+                        published_prices[st.id] = to_dec(ref.official_mtm_price)
+                    # Any instrument this loop did not visit still has a committed mark
+                    # (an untraded or paused one); take it from the locked rows so the
+                    # map is complete and no valuation falls back to a stale read.
+                    for stock_id, ref in refs.items():
+                        published_prices.setdefault(stock_id, to_dec(ref.official_mtm_price))
                     t = mark("playback", t)
 
                     # Legacy 5 s / 60 s OHLCV series: one flush per bucket instead
@@ -683,7 +721,7 @@ class BackgroundEngineLoops:
                         session, gid, now=now, game=game,
                         candle_states=candle_states, prefetched_rows=strip_rows,
                     )
-                    mark("watchlist", t)
+                    t = mark("watchlist", t)
                 else:
                     t = time.monotonic()
                     clock = compute_clock_state(game, now)
@@ -691,7 +729,19 @@ class BackgroundEngineLoops:
                     market_snapshot = await build_stocks_watchlist(
                         session, gid, now=now, game=game
                     )
-                    mark("watchlist", t)
+                    t = mark("watchlist", t)
+                # Anchored on the last phase above, so the commit interval closes the
+                # body. Everything before this point was buffered: the statements sat
+                # in the session until the transaction block exited, which is why the
+                # tick's measured duration used to be far larger than the sum of its
+                # phases while no phase owned the difference.
+                if self.metrics.leader:
+                    t = mark("tick_body", t)
+
+            # ``session.begin()`` has now committed. Flush + COMMIT is real work that
+            # was previously attributed to nothing at all.
+            if self.metrics.leader:
+                t = mark("commit", t)
 
         await self._broadcast(gid, game, clock, now, market_sec_now, market_snapshot,
                               candle_updates, completed_candles, scenario_fills,
@@ -712,6 +762,15 @@ class BackgroundEngineLoops:
             value = state.current.get(key)
             return None if value is None else to_dec(str(value))
 
+        def source_close() -> Decimal | None:
+            # The immutable dataset record behind the forming candle. This -- not the
+            # provisional close -- is what the served price has to match.
+            if not state.current:
+                return None
+            final = state.current.get("source_final_ohlc") or {}
+            value = final.get("close")
+            return None if value is None else to_dec(str(value))
+
         try:
             observation = ReplayObservation(
                 source_sequence=getattr(state, "source_sequence_no", None),
@@ -719,6 +778,7 @@ class BackgroundEngineLoops:
                 previous_close=getattr(state, "prior_close", None),
                 current_open=candle_price("open"),
                 current_close=candle_price("close"),
+                source_close=source_close(),
                 served_price=state.market_price,
                 reference_price=(
                     state.impact.reference_price if state.impact is not None else None
@@ -730,6 +790,19 @@ class BackgroundEngineLoops:
             )
             verdict = classify(observation)
             replay_tick = int(market_sec // CANDLE_INTERVAL_SEC)
+            # Sampling. The classifier above is PURE, so it still runs on every tick
+            # and every tick is still watched for an anomaly -- what changes is only
+            # whether the uneventful ones are written down. A defect or a source gap is
+            # always persisted, so the evidence an investigation needs is never sampled
+            # away. The decision is taken BEFORE ``record_tick`` precisely so a skipped
+            # tick costs no statement at all: no savepoint, no insert, no prune.
+            if not replay_tick_should_record(
+                replay_tick,
+                anomaly=verdict.anomaly,
+                is_engine_defect=verdict.is_engine_defect,
+                is_source=verdict.is_source,
+            ):
+                return
             await record_tick(
                 session,
                 TickAudit(
@@ -776,7 +849,11 @@ class BackgroundEngineLoops:
                     gap_pct=verdict.gap_pct,
                     sequence_no=getattr(state, "source_sequence_no", None),
                 )
-            if replay_tick % 60 == 0:
+            # Prune on the write counter rather than a fixed 60-tick schedule: the
+            # ledger is already bounded by retention, so this only has to KEEP it that
+            # way, and the two statements a prune costs (SELECT the cutoff, DELETE) do
+            # not belong on the critical path of a live tick.
+            if replay_tick % REPLAY_AUDIT_PRUNE_EVERY == 0:
                 await prune(session, game_id=game.id, stock_id=stock.id)
         except Exception:  # noqa: BLE001 - diagnostics must never stop the tape
             logger.exception(
