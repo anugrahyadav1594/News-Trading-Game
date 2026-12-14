@@ -90,6 +90,19 @@ SELL LIMIT could print at its own limit (`_fill_price` returned `max(quote, limi
 * WS delivery p95 in the tick table is 0.0 because the tick harness runs with no WebSocket clients; the account-sync table measures the same path with real connections (p99 ≤ 1.4 ms at 100 seats).
 * Redis latency numbers are from the embedded/FakeRedis fallback in this sandbox; a managed Redis will have different absolute numbers (the instrumentation is what was added, not a latency claim).
 
-## 10. Commit
+## 10. Commits
 
-The Task 9 remainder is committed as the final commit on `arena/acf763d9-news-trading-game` (parent `7f63736`, the hotfix test-hardening commit). The exact SHA is resolved below at commit time and printed in the delivery message.
+Final state on `arena/acf763d9-news-trading-game`:
+
+| SHA | Change |
+|---|---|
+| `bc9f922` | Task 9 baseline (after Tasks 1–8) |
+| `82cb41c` | Part A defects: committed marks, partial-override valuation, false defect alarm |
+| `540e613` | perf: cut the tick's round trips by a third |
+| `7c1b867` | perf: don't re-acquire the advisory lock the tick already holds |
+| `0cd8d69` | Part A.2: the live price as its own chart series; 8 DOM tests |
+| `0ba5fb4` | hotfix: SELL LIMIT can no longer print outside its limit |
+| `437d369` | SELL LIMIT restriction surfaced to ticket and admin |
+| `7f63736` | hotfix test hardening (share ledger + fee-aware cash) |
+| `7fcb6dc` | Part B telemetry + A.1 explainer + closing report + regenerated load results |
+| `95a3e58` | Part D cross-surface tests + unified mark precedence on all display surfaces |
