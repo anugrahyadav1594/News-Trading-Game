@@ -21,6 +21,9 @@ import {
 } from "@/lib/chartViewport";
 import type { CandleBar, CandleWindow } from "@/types/exchange";
 import { useDrawingSurface } from "@/components/chart/drawings/DrawingSurface";
+import { useIndicatorCharts } from "@/components/chart/indicators/useIndicatorCharts";
+import { useIndicatorStore } from "@/store/indicatorStore";
+import type { OhlcvBar } from "@/lib/indicators/types";
 
 interface Props { height?: number }
 
@@ -157,6 +160,93 @@ export function MarketLineChart({ height = 320 }: Props) {
         .filter((p, index, arr) => index === 0 || p.time > arr[index - 1].time),
     [points]
   );
+
+  /*
+   * INDICATORS ARE COMPUTED FROM THIS EXACT ARRAY.
+   *
+   * `indicatorBars` is derived from the same `sorted` candles the candlestick series is
+   * drawn from — same instrument, same window, same de-duplication, same order. That is
+   * the requirement stated in one line of code rather than argued in a comment: there is
+   * no second fetch and no second filter, so an indicator cannot be computed from a
+   * different instrument or a stale session than the candles on screen.
+   *
+   * `isPreSession` carries the replay's own session boundary through to VWAP's reset.
+   */
+  const indicatorBars: OhlcvBar[] = useMemo(
+    () =>
+      sorted.map((bar) => ({
+        time: bar.time,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: Number.isFinite(bar.volume) ? bar.volume : 0,
+        isFinal: bar.is_final,
+        isPreSession: bar.is_pre_session,
+      })),
+    [sorted],
+  );
+
+  const indicatorInstances = useIndicatorStore((s) => s.instances);
+
+  /*
+   * Volume Profile's "visible range" mode.
+   *
+   * The profile is scoped to the candles inside the chart's CURRENT visible logical range,
+   * and recomputed when that range changes — which is what the brief asks for. The range is
+   * read from the viewport state the chart already maintains, so no extra subscription is
+   * needed on the lattice of chart events.
+   */
+  const [visibleRange, setVisibleRange] = useState<{ from: number; to: number } | null>(null);
+  useEffect(() => {
+    const chart = chartHandle?.chart;
+    if (!chart) return;
+    const timeScale = chart.timeScale();
+    const onRange = (range: { from: number; to: number } | null) => {
+      setVisibleRange(range ? { from: range.from, to: range.to } : null);
+    };
+    timeScale.subscribeVisibleLogicalRangeChange(onRange);
+    const current = timeScale.getVisibleLogicalRange();
+    if (current) setVisibleRange({ from: current.from, to: current.to });
+    return () => timeScale.unsubscribeVisibleLogicalRangeChange(onRange);
+  }, [chartHandle?.chart]);
+
+  const profileBars: OhlcvBar[] = useMemo(() => {
+    if (!visibleRange || indicatorBars.length === 0) return indicatorBars;
+    // The time scale is a candle-index axis: logical index i is indicatorBars[i].
+    const from = Math.max(0, Math.floor(visibleRange.from));
+    const to = Math.min(indicatorBars.length - 1, Math.ceil(visibleRange.to));
+    if (to < from) return indicatorBars;
+    return indicatorBars.slice(from, to + 1);
+  }, [indicatorBars, visibleRange]);
+
+  const [chartWidth, setChartWidth] = useState(0);
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node) return;
+    setChartWidth(node.clientWidth);
+    const observer = new ResizeObserver(() => setChartWidth(node.clientWidth));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  // Only "visible range" profiles follow the viewport; "session" profiles use everything.
+  const indicatorProfileBars = useMemo(
+    () =>
+      indicatorInstances.some((instance) => instance.kind === "VOLUME_PROFILE" && instance.config.mode === "session")
+        ? indicatorBars
+        : profileBars,
+    [indicatorInstances, indicatorBars, profileBars],
+  );
+
+  const { registerPane } = useIndicatorCharts({
+    chart: chartHandle?.chart ?? null,
+    series: chartHandle?.series ?? null,
+    instances: indicatorInstances,
+    bars: indicatorBars,
+    profileBars: indicatorProfileBars,
+    width: chartWidth,
+  });
 
   const datasetIsCurrent = datasetMatches(chartDataset, {
     gameId: activeGameId,
@@ -537,6 +627,20 @@ export function MarketLineChart({ height = 320 }: Props) {
   const marketPrice = toNum(stock?.market_price ?? stock?.official_mtm_price, 0);
   // Two numbers, never merged: what the dataset says, and what the tape says.
   const referencePrice = toNum(stock?.reference_price ?? stock?.market_price, marketPrice);
+  const lowerPanes = useMemo(
+    () =>
+      indicatorInstances.filter(
+        (instance) =>
+          instance.visible &&
+          (instance.kind === "VOLUME" ||
+            instance.kind === "RSI" ||
+            instance.kind === "ADX" ||
+            instance.kind === "DMI" ||
+            instance.kind === "ATR"),
+      ),
+    [indicatorInstances],
+  );
+
   const impactPct = toNum(stock?.impact?.impact_pct, 0);
   const replayState = stock?.replay?.state ?? null;
   const candleOpen = toNum(stock?.candle_open ?? latest?.source_final_ohlc?.open, 0);
@@ -748,6 +852,48 @@ export function MarketLineChart({ height = 320 }: Props) {
         {drawingSurface.overlay}
         {drawingSurface.panel}
       </div>
+
+      {/*
+        LOWER PANES — Volume, RSI, ADX, DMI, ATR.
+
+        Each is its own chart instance stacked under the price chart, because the installed
+        Lightweight Charts (v4.2.3) has no multi-pane API: `addPane`/`panes()` first appear
+        in v5. Their visible range and crosshair are synchronised with the price chart in
+        `useIndicatorCharts`, so panning or zooming anywhere moves everything.
+
+        This block is a sibling of the price chart, not a child: adding or removing a pane
+        never re-parents or re-creates the candlestick series, so the chart cannot remount
+        when an indicator is added.
+      */}
+      {lowerPanes.length > 0 && (
+        <div className="border-t border-terminal-border" data-testid="indicator-lower-panes">
+          {lowerPanes.map((instance) => (
+            <div key={instance.id} className="relative border-b border-terminal-border/60 last:border-b-0">
+              {/* A pane label so a stack of four oscillators is readable at a glance. */}
+              <span className="absolute left-2 top-1 z-10 pointer-events-none font-mono text-[9px] uppercase tracking-wider text-terminal-muted">
+                {instance.kind}
+                {instance.kind === "RSI" || instance.kind === "ADX" || instance.kind === "DMI"
+                  ? ` ${instance.config.period}`
+                  : instance.kind === "ATR"
+                    ? ` ${instance.config.period}`
+                    : ""}
+                {/* Reference levels, stated on the pane rather than hidden in settings. */}
+                {instance.kind === "RSI" && (
+                  <span className="ml-2 normal-case text-terminal-muted/70">
+                    {instance.config.upperLevel} / 50 / {instance.config.lowerLevel}
+                  </span>
+                )}
+                {instance.kind === "ADX" && (
+                  <span className="ml-2 normal-case text-terminal-muted/70">
+                    {instance.config.upperLevel} / {instance.config.referenceLevel}
+                  </span>
+                )}
+              </span>
+              <div ref={registerPane(instance.id)} className="w-full" style={{ height: 110 }} />
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

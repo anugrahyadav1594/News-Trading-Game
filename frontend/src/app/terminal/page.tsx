@@ -14,6 +14,7 @@ import { MobileHistoryView } from "@/components/mobile/MobileHistoryView";
 import { MobileTradeView } from "@/components/mobile/MobileTradeView";
 import { MarketLineChart } from "@/components/MarketLineChart";
 import { DrawingsSidebar } from "@/components/chart/drawings/DrawingsSidebar";
+import { DesktopIndicatorSidebar } from "@/components/chart/indicators/IndicatorsPanel";
 import { OrderBookLadder } from "@/components/OrderBookLadder";
 import { OrderTicket } from "@/components/OrderTicket";
 import { KeyboardShortcutHost } from "@/components/Trading/KeyboardShortcutHost";
@@ -153,9 +154,20 @@ export default function TradingTerminalPage() {
                 Market Watch, then the drawing tools. The drawing panel lives HERE, not
                 beside the candles: opening it beside them used to take 320 px off the
                 chart, which is exactly the width needed to place a line accurately. */}
-            <div className="lg:col-span-3 space-y-2.5 min-w-0">
+            {/*
+              The left column scrolls INDEPENDENTLY once its contents can be taller than
+              the viewport. Market Watch, Chart Drawings and Indicators all live here; the
+              brief asks that adding the Indicators section not push the other two out of
+              reach, so the column gets its own scroll box rather than growing the page.
+
+              `max-h` is viewport-relative and only applies on the desktop grid, which is
+              the only place this column is mounted.
+            */}
+            <div className="lg:col-span-3 space-y-2.5 min-w-0 lg:max-h-[calc(100vh-9rem)] lg:overflow-y-auto lg:pr-0.5">
               <WatchlistPanel />
               <DrawingsSidebar />
+              {/* Desktop-only by mount position: this column is inside `hidden lg:grid`. */}
+              <DesktopIndicatorSidebar />
             </div>
 
             {/* ── CENTRE · 6 of 12 ────────────────────────────────────────────────

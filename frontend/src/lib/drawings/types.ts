@@ -34,6 +34,7 @@ export const DRAWING_TOOLS = [
   "schiffPitchfork",
   "modifiedSchiffPitchfork",
   "insidePitchfork",
+  "fibRetracement",
 ] as const;
 
 export type DrawingTool = (typeof DRAWING_TOOLS)[number];
@@ -50,6 +51,8 @@ export const TOOL_ANCHOR_COUNT: Record<DrawingTool, number> = {
   schiffPitchfork: 3,
   modifiedSchiffPitchfork: 3,
   insidePitchfork: 3,
+  // Two anchors: the swing low and the swing high (in either order).
+  fibRetracement: 2,
 };
 
 export const PITCHFORK_TOOLS: readonly DrawingTool[] = [
@@ -122,6 +125,7 @@ export const TOOL_DEFAULT_COLOR: Partial<Record<DrawingTool, string>> = {
   schiffPitchfork: "#34D399",
   modifiedSchiffPitchfork: "#F472B6",
   insidePitchfork: "#FBBF24",
+  fibRetracement: "#38BDF8",
 };
 
 export function defaultStyleFor(tool: DrawingTool): DrawingStyle {

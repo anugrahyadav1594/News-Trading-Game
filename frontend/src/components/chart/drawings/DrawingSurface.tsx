@@ -20,6 +20,7 @@ import { DrawingToolbar } from "./DrawingToolbar";
 import { DrawingLayer, type DrawingLayerHandle } from "./DrawingLayer";
 import { useDrawings } from "./useDrawings";
 import { useDrawingUiStore } from "@/store/drawingUiStore";
+import { useIndicatorStore } from "@/store/indicatorStore";
 import type { Drawing, DrawingTool } from "@/lib/drawings/types";
 import { definitionFor } from "@/lib/drawings/catalog";
 
@@ -103,6 +104,9 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
   const openPanel = useDrawingUiStore((s) => s.openPanel);
   const resetUi = useDrawingUiStore((s) => s.reset);
   const [confirmClear, setConfirmClear] = useState(false);
+  const indicatorsOpen = useIndicatorStore((s) => s.panelOpen);
+  const toggleIndicators = useIndicatorStore((s) => s.togglePanel);
+  const indicatorCount = useIndicatorStore((s) => s.instances.length);
 
   const setActiveTool = useCallback((tool: DrawingTool | null) => armTool(tool), [armTool]);
   const setSelectedId = useCallback((id: string | null) => selectDrawing(id), [selectDrawing]);
@@ -289,6 +293,12 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
         }}
         onToggleLock={() => selectedId && controller.toggleLock(selectedId)}
         onToggleAllVisible={() => controller.setAllVisible(allHidden)}
+        // The Indicators button lives in the chart's own toolbar, per the brief, but the
+        // panel it opens is the sidebar section in the left column. Both read the same
+        // store flag, so the button and the section can never disagree.
+        onToggleIndicators={toggleIndicators}
+        indicatorsOpen={indicatorsOpen}
+        indicatorCount={indicatorCount}
       />
       {confirmClear && (
         <div className="px-3 py-1 text-[10px] font-mono text-amber-300 bg-amber-500/10 border-b border-amber-500/30" role="alert">

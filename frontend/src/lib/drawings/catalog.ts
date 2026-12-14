@@ -8,7 +8,7 @@
 
 import { DRAWING_TOOLS, PITCHFORK_TOOLS, type DrawingTool } from "./types";
 
-export type ToolCategory = "lines" | "channels" | "pitchfork";
+export type ToolCategory = "lines" | "channels" | "pitchfork" | "fibonacci";
 
 /**
  * FEATURE SWITCH — pitchforks are parked.
@@ -137,12 +137,22 @@ export const TOOL_CATALOG: ToolDefinition[] = [
     description: "Median from the P1–P2 midpoint through P3; tines through P2 and P1.",
     keywords: ["inside", "pitchfork", "fork", "p3", "modified"],
   },
+  {
+    tool: "fibRetracement",
+    label: "Fibonacci Retracement",
+    shortLabel: "Fib",
+    category: "fibonacci",
+    anchors: 2,
+    description: "Retracement levels between two swings; draw low→high or high→low.",
+    keywords: ["fib", "fibonacci", "retracement", "golden", "ratio", "61.8", "38.2", "levels"],
+  },
 ];
 
 export const CATEGORY_LABELS: Record<ToolCategory, string> = {
   lines: "LINES",
   channels: "CHANNELS",
   pitchfork: "PITCHFORKS",
+  fibonacci: "FIBONACCI",
 };
 
 /**
@@ -157,7 +167,7 @@ export function visibleCatalog(): ToolDefinition[] {
 
 /** Categories in display order, with the tools that belong to them. */
 export function toolsByCategory(): Array<{ category: ToolCategory; label: string; tools: ToolDefinition[] }> {
-  const order: ToolCategory[] = ["lines", "pitchfork"];
+  const order: ToolCategory[] = ["lines", "fibonacci", "pitchfork"];
   return order
     .map((category) => ({
       category,

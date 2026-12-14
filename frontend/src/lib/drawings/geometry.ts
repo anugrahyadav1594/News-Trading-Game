@@ -20,6 +20,7 @@ import {
   type PitchforkVariant,
 } from "./pitchfork";
 import { CANDLE_RECORD_EPOCH, SECONDS_PER_CANDLE } from "../format";
+import { fibLevelColor, fibLevels, fibSpan } from "./fibonacci";
 import {
   type Drawing,
   type DrawingAnchor,
@@ -389,6 +390,11 @@ export function renderDrawing(
       out.push(...renderPitchfork(drawing, projection));
       break;
     }
+    case "fibRetracement": {
+      if (drawing.anchors.length < 2) break;
+      out.push(...renderFibonacci(drawing, projection));
+      break;
+    }
     default:
       break;
   }
@@ -405,6 +411,63 @@ export function renderDrawing(
     });
   }
 
+  return out;
+}
+
+/**
+ * Fibonacci retracement primitives: seven horizontal levels, each with its percentage and
+ * its price, drawn across the anchor span.
+ *
+ * The levels themselves are computed in market coordinates by `fibLevels`, so they are
+ * independent of zoom; this function only projects them and attaches the labels. The grid
+ * lines are hairlines (`width: 1`, no halo) so seven of them stay legible over candles
+ * instead of becoming a bright cage — the two boundaries are drawn faintly, the retracements
+ * in their own colours.
+ */
+export function renderFibonacci(drawing: Drawing, projection: Projection): RenderPrimitive[] {
+  const out: RenderPrimitive[] = [];
+  const [a, b] = drawing.anchors;
+  if (!a || !b) return out;
+  const levels = fibLevels(a, b);
+  if (levels.length === 0) return out;
+
+  const span = fibSpan(a, b);
+  const left = projection.toX(span.left);
+  const right = projection.toX(span.right);
+  if (!Number.isFinite(left) || !Number.isFinite(right)) return out;
+  const { top, bottom } = plotColumn(projection);
+  const box = { left: Math.min(left, right), right: Math.max(left, right), top: 0, bottom: plotColumn(projection).bottom };
+
+  for (const level of levels) {
+    const y = projection.toY(level.price);
+    if (!Number.isFinite(y)) continue;
+    const style = {
+      ...drawing.style,
+      color: fibLevelColor(level.label),
+      width: level.isBoundary ? 1 : 1,
+      lineStyle: level.isBoundary ? ("dashed" as const) : ("solid" as const),
+    };
+    const clipped = clipLineToBox({ x: box.left, y }, { x: box.right, y }, box);
+    if (clipped) {
+      out.push({ kind: "segment", points: [...clipped], style, halo: false });
+    }
+    // The percentage at the left end of the span, the price at the right — the same
+    // convention the rest of the toolset uses for level labels.
+    if (y >= top && y <= bottom) {
+      out.push({
+        kind: "label",
+        at: { x: box.left + 4, y: y - 9 },
+        text: level.label,
+        tone: "neutral",
+      });
+      out.push({
+        kind: "priceTag",
+        at: { x: box.right, y: Math.min(Math.max(y, top + PRICE_TAG_HALF_HEIGHT), bottom - PRICE_TAG_HALF_HEIGHT) },
+        text: level.price.toFixed(2),
+        style,
+      });
+    }
+  }
   return out;
 }
 

@@ -201,8 +201,13 @@ describe("search", () => {
       setter.call(search, "level");
       search.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    const tiles = desktop.querySelectorAll("[data-testid^='drawing-tool-']");
-    expect(tiles.length).toBe(1); // the horizontal line matches "level"
+    const tiles = Array.from(desktop.querySelectorAll("[data-testid^='drawing-tool-']"));
+    // "level" now matches the horizontal line AND Fibonacci Retracement (whose keywords
+    // include "levels"). Both are legitimately what the search term describes.
+    expect(tiles.map((tile) => tile.getAttribute("data-testid"))).toEqual([
+      "drawing-tool-horizontalLine",
+      "drawing-tool-fibRetracement",
+    ]);
   });
 
   it("says so when nothing matches", () => {

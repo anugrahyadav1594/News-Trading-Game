@@ -103,8 +103,11 @@ beforeEach(() => {
 describe("catalogue completeness", () => {
   it("describes every drawing tool and nothing else", () => {
     expect(catalogMatchesModel()).toBe(true);
-    expect(TOOL_CATALOG).toHaveLength(10);
-    expect(DRAWING_TOOLS).toHaveLength(10);
+    // Nine line/time tools plus Fibonacci Retracement. The count is pinned so a tool that is
+    // added without its definition (or a definition without its tool) fails here rather than
+    // disappearing from the picker silently.
+    expect(TOOL_CATALOG).toHaveLength(11);
+    expect(DRAWING_TOOLS).toHaveLength(11);
   });
 
   it("gives every tool a description and search keywords", () => {
@@ -116,7 +119,13 @@ describe("catalogue completeness", () => {
   });
 
   it("searches by name and by synonym", () => {
-    expect(searchTools("level").map((t) => t.tool)).toEqual(["horizontalLine"]);
+    // "levels" is a Fibonacci keyword, so "level" now legitimately matches two tools: the
+    // horizontal line and the retracement grid. Both are what a participant typing "level"
+    // is looking for.
+    expect(searchTools("level").map((t) => t.tool)).toEqual(["horizontalLine", "fibRetracement"]);
+    // The Fibonacci-specific terms resolve to it alone.
+    expect(searchTools("fib").map((t) => t.tool)).toEqual(["fibRetracement"]);
+    expect(searchTools("golden").map((t) => t.tool)).toEqual(["fibRetracement"]);
     expect(searchTools("MEASURE").map((t) => t.tool)).toEqual(["infoLine"]);
     expect(searchTools("projection").map((t) => t.tool)).toEqual(["ray"]);
     expect(searchTools("")).toHaveLength(visibleCatalog().length);
@@ -134,7 +143,9 @@ describe("catalogue completeness", () => {
 
     it("drops the empty PITCHFORKS category rather than showing a blank tab", () => {
       const groups = toolsByCategory();
-      expect(groups.map((group) => group.category)).toEqual(["lines"]);
+      // FIBONACCI is a real, populated category; PITCHFORK is parked and therefore absent.
+      expect(groups.map((group) => group.category)).toEqual(["lines", "fibonacci"]);
+      expect(groups.map((group) => group.category)).not.toContain("pitchfork");
       expect(groups.every((group) => group.tools.length > 0)).toBe(true);
     });
 
@@ -147,8 +158,8 @@ describe("catalogue completeness", () => {
       }
     });
 
-    it("keeps the nine line tools reachable", () => {
-      expect(visibleCatalog()).toHaveLength(6);
+    it("keeps the line tools and the Fibonacci tool reachable", () => {
+      expect(visibleCatalog()).toHaveLength(7);
       expect(visibleCatalog().map((t) => t.tool)).toEqual([
         "trendline",
         "ray",
@@ -156,6 +167,7 @@ describe("catalogue completeness", () => {
         "extendedLine",
         "horizontalLine",
         "verticalLine",
+        "fibRetracement",
       ]);
     });
 

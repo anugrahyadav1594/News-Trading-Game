@@ -36,6 +36,10 @@ export interface DrawingToolbarProps {
   onClearAll: () => void;
   onToggleVisibility: () => void;
   onToggleLock: () => void;
+  /** Opens/closes the Indicators sidebar section. */
+  onToggleIndicators: () => void;
+  indicatorsOpen: boolean;
+  indicatorCount: number;
   onToggleAllVisible: () => void;
 }
 
@@ -64,6 +68,9 @@ export function DrawingToolbar({
   onToggleVisibility,
   onToggleLock,
   onToggleAllVisible,
+  onToggleIndicators,
+  indicatorsOpen,
+  indicatorCount,
 }: DrawingToolbarProps) {
   const activeDefinition = activeTool ? definitionFor(activeTool) : undefined;
   const drawingMode = activeTool !== null;
@@ -95,6 +102,27 @@ export function DrawingToolbar({
         data-testid="drawing-panel-open"
       >
         <PenIcon /> Draw
+      </button>
+
+      {/*
+        INDICATORS — opens the Indicators section in the LEFT sidebar, under Chart
+        Drawings. It is a sidebar section rather than a modal or an overlay on purpose: a
+        dialog over the candles would cover the very data the indicator is about, and an
+        overlay would intercept pans and crosshair moves.
+      */}
+      <button
+        type="button"
+        onClick={onToggleIndicators}
+        aria-pressed={indicatorsOpen}
+        aria-expanded={indicatorsOpen}
+        title="Indicators — opens the panel below Chart Drawings"
+        className={`${BUTTON} ${indicatorsOpen ? ACTIVE : IDLE}`}
+        data-testid="chart-indicators-button"
+      >
+        <IndicatorIcon /> Indicators
+        {indicatorCount > 0 && (
+          <span className="ml-1 text-[9px] text-terminal-orange font-bold">{indicatorCount}</span>
+        )}
       </button>
 
       {/* Active-tool indicator: the participant must always be able to see which tool
@@ -188,6 +216,16 @@ function CursorIcon() {
   return (
     <svg width="11" height="11" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
       <path d="M3 2l9 6-4 .6L6.4 13z" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** A small rising-line glyph, matching the weight of the other toolbar icons. */
+function IndicatorIcon() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
+      <path d="M1 12l4-4 3 2 6-7" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M10 3h4v4" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }
