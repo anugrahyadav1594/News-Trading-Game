@@ -130,7 +130,8 @@ import { normalizePortfolio } from "../lib/api";
 import { useTerminalStore } from "../store/terminalStore";
 import type { StockMarketItem } from "../types/exchange";
 import { resetViewport, setViewportWidth, VIEWPORTS } from "./helpers/viewport";
-import { asSeries, fakeChart, fakeSeries } from "./helpers/fakeChart";
+import { asSeries, EPOCH_MS, fakeChart, fakeSeries } from "./helpers/fakeChart";
+import { useDrawingStore } from "../store/drawingStore";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -485,11 +486,16 @@ describe("chart interaction is not collateral damage", () => {
 
   it("keeps the drawing overlay's pointer contract intact", () => {
     const layer = read("components/chart/drawings/DrawingLayer.tsx");
-    // The overlay must still accept pointer events, or a drawing could never be selected.
-    expect(layer).toContain('pointerEvents: "auto"');
     expect(layer).toContain("onPointerDown={handlePointerDown}");
-    // And the touch contract must not have replaced the pointer one.
+    // The touch contract must not have replaced the pointer one.
     expect(layer).toContain("touchAction");
+    /*
+     * …and the surface must DECLINE presses in cursor mode, because the overlay is a sibling
+     * above the library's canvas: whatever it accepts, the canvas below never hears. The
+     * drawings stay clickable through the shape group, which is asserted on the rendered SVG
+     * in the "gesture ownership" section below.
+     */
+    expect(layer).toContain("svgInteractive");
   });
 
   it("does not scroll-lock the page while the chart is on screen", () => {
@@ -547,5 +553,199 @@ describe("MarketLineChart applies the contract to the elements it owns", () => {
     const page = read("app/terminal/page.tsx");
     expect(page).toContain("<MarketLineChart height={355} />");
     expect(page).not.toContain("mobileTouchScroll");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. GESTURE OWNERSHIP — the overlay must not sit between the finger and the chart
+// ---------------------------------------------------------------------------
+describe("the drawing overlay declines presses aimed at the chart", () => {
+  /**
+   * WHY THIS SECTION EXISTS.
+   *
+   * The overlay is a SIBLING rendered above the library's canvas inside the same `relative`
+   * box (`MarketLineChart` renders `<div ref={containerRef}>` and then `{drawingSurface.overlay}`).
+   * The library binds its `touchstart`/`mousedown` to its own top canvas element —
+   * `new MouseEventHandler(this._private__topCanvasBinding.canvasElement, …)`. A pointer event
+   * goes to the TOPMOST element under the finger and does not sink to a sibling, so an overlay
+   * that accepts presses on its whole surface makes the chart unreachable: a horizontal finger
+   * drag targets the SVG, the canvas never sees a `touchstart`, and the chart never pans.
+   *
+   * The fix is declarative: the surface declines (`pointer-events: none`), and only the painted
+   * shapes of drawings accept. A press on empty chart reaches the canvas natively.
+   */
+  const shapes = () => container.querySelector('[data-testid="drawing-shapes"]') as SVGGElement | null;
+
+  it("is not a target at all in cursor mode with nothing drawn", () => {
+    renderOverlay();
+    // Nothing to click, so nothing may intercept: every press over the chart must reach the
+    // canvas underneath, which is how panning and pinching keep working.
+    expect(overlaySvg()!.style.pointerEvents).toBe("none");
+    expect(shapes()!.style.pointerEvents).toBe("auto");
+    // The shape group paints nothing, so its `auto` cannot intercept anything.
+    expect(shapes()!.querySelectorAll("path, circle, rect, text")).toHaveLength(0);
+  });
+
+  it("keeps drawings clickable while the surface stays transparent", () => {
+    /*
+     * A drawing only exists inside a scope (participant + game + symbol), which is what keeps
+     * one instrument's lines off another's chart. Seeding the scope is part of the setup, not
+     * a workaround: without it `addDrawing` correctly refuses.
+     */
+    act(() => {
+      useDrawingStore.getState().activate(
+        { participantId: "participant-1", gameId: "game-1", symbol: "RELIANCE" },
+        null,
+      );
+      useDrawingStore.getState().clearAll();
+    });
+    act(() => {
+      useDrawingStore.getState().addDrawing({
+        tool: "horizontalLine",
+        anchors: [{ time: EPOCH_MS + 50, price: 1200 }],
+      });
+    });
+    const drawings = useDrawingStore.getState().drawings;
+    // The drawing must actually exist, or the assertions below would prove nothing.
+    expect(drawings).toHaveLength(1);
+
+    act(() =>
+      root.render(
+        <DrawingLayer
+          chart={fakeChart()}
+          series={asSeries(fakeSeries())}
+          drawings={drawings}
+          activeTool={null}
+          selectedId={null}
+          onSelectDrawing={() => undefined}
+          onCreated={() => undefined}
+          onEditStart={() => undefined}
+          onAnchorsPreview={() => undefined}
+          onEditEnd={() => undefined}
+          onToolConsumed={() => undefined}
+          mobileTouchScroll
+        />,
+      ),
+    );
+
+    // The surface still declines…
+    expect(overlaySvg()!.style.pointerEvents).toBe("none");
+    // …but the drawing's own geometry accepts, so a tap can select it.
+    expect(shapes()!.style.pointerEvents).toBe("auto");
+    expect(shapes()!.querySelectorAll("path").length).toBeGreaterThan(0);
+  });
+
+  it("accepts every press while a drawing tool is armed", () => {
+    act(() => useDrawingUiStore.getState().arm("trendline"));
+    renderOverlay();
+    /*
+     * Armed: an anchor is placed anywhere on the chart, including empty space far from any
+     * drawing, so the surface must be a target again — and `touch-action: none` stops the page
+     * scrolling out from under the stroke.
+     */
+    expect(overlaySvg()!.style.pointerEvents).toBe("auto");
+    expect(overlaySvg()!.style.touchAction).toBe("none");
+  });
+
+  it("gives the pointer back the moment the tool is disarmed", () => {
+    act(() => useDrawingUiStore.getState().arm("trendline"));
+    renderOverlay();
+    expect(overlaySvg()!.style.pointerEvents).toBe("auto");
+
+    act(() => useDrawingUiStore.getState().arm(null));
+    renderOverlay();
+    // Navigation is restored immediately — not on the next sheet open, not on a reload.
+    expect(overlaySvg()!.style.pointerEvents).toBe("none");
+    expect(overlaySvg()!.style.touchAction).toBe(MOBILE_CHART_TOUCH_ACTION);
+  });
+
+  it("does not forward, synthesise or cancel events to make this work", () => {
+    const layer = read("components/chart/drawings/DrawingLayer.tsx");
+    // The architecture is the ABSENCE of interception. If any of these appeared, it would mean
+    // the fix had turned into event plumbing — which is the thing that cannot be made reliable.
+    expect(layer).not.toContain("dispatchEvent(");
+    expect(layer).not.toMatch(/new (?:Touch|Pointer|Mouse)Event\(/);
+    // No new capture-phase listener was needed either.
+    expect(layer).not.toContain("addEventListener(\"pointerdown\", { capture: true })");
+    expect(layer).not.toContain("addEventListener(\"pointerdown\", onPress");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. NAVIGATION POLICY — the same policy on every chart surface
+// ---------------------------------------------------------------------------
+describe("every chart surface can originate a horizontal pan", () => {
+  it("enables horizontal touch dragging on the price chart", () => {
+    const source = read("components/MarketLineChart.tsx");
+    const block = source.slice(source.indexOf("...(mobileTouchScroll"), source.indexOf("}),", source.indexOf("...(mobileTouchScroll")));
+    expect(block).toContain("horzTouchDrag: true");
+    // …without taking the vertical axis, which belongs to the page.
+    expect(block).toContain("vertTouchDrag: false");
+  });
+
+  it("enables horizontal touch dragging on the lower indicator charts", () => {
+    /*
+     * THE DEFECT. `BASE_OPTIONS` in `useIndicatorCharts` shipped
+     * `horzTouchDrag: false`, so every lower chart — Volume, RSI, ADX, DMI, ATR — refused to
+     * originate a finger pan while the price chart above it allowed one. The panes were
+     * synchronised in both directions, so they were not frozen in what they DISPLAYED; they
+     * were unable to START a pan. Dragging on a pane did nothing at all.
+     */
+    const source = read("components/chart/indicators/useIndicatorCharts.ts");
+    const base = source.slice(source.indexOf("const BASE_OPTIONS"), source.indexOf("as const"));
+    expect(base).toMatch(/horzTouchDrag:\s*true/);
+    expect(base).toMatch(/vertTouchDrag:\s*false/);
+    expect(base).toMatch(/pressedMouseMove:\s*true/);
+  });
+
+  it("applies one policy, so no surface can drift", () => {
+    // Both surfaces agree on the axes: horizontal is the chart's, vertical is the page's.
+    const price = read("components/MarketLineChart.tsx");
+    const panes = read("components/chart/indicators/useIndicatorCharts.ts");
+    for (const source of [price, panes]) {
+      expect(source).toMatch(/horzTouchDrag:\s*true/);
+      expect(source).toMatch(/vertTouchDrag:\s*false/);
+    }
+  });
+
+  it("keeps the pane synchronisation architecture and its loop guard", () => {
+    const source = read("components/chart/indicators/useIndicatorCharts.ts");
+    // Not rebuilt: the guard, the fan-out and the unsubscribe are the existing machinery.
+    expect(source).toContain("syncingRef");
+    expect(source).toContain("registerPaneSync");
+    expect(source).toContain("fanOutRef");
+    expect(source).toContain("unsubscribeVisibleLogicalRangeChange");
+    // A pane's own range change pulls the price chart along, then fans out to the siblings.
+    expect(source).toContain("price.timeScale().setVisibleLogicalRange(range)");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. THE VIEWPORT MAY NOT SNAP BACK
+// ---------------------------------------------------------------------------
+describe("the participant's chosen range survives new candles", () => {
+  it("never re-anchors the view on an appended bar", () => {
+    const source = read("components/MarketLineChart.tsx");
+    // The library does not scroll itself…
+    expect(source).toContain("shiftVisibleRangeOnNewBar: false");
+    // …and the edges are not pinned, so history can be reached in both directions.
+    expect(source).toContain("fixLeftEdge: false");
+    expect(source).toContain("fixRightEdge: false");
+    // An append slides the window only while the participant is watching the right edge.
+    expect(source).toContain("viewportRef.current.following");
+    expect(source).toContain("advanceForAppendedBars");
+  });
+
+  it("keeps a resize from erasing the chosen range", () => {
+    const source = read("components/MarketLineChart.tsx");
+    expect(source).toContain("lockVisibleTimeRangeOnResize: true");
+  });
+
+  it("keeps the history protection that stops auto-scrolling", () => {
+    const source = read("components/MarketLineChart.tsx");
+    // `reduceViewport` is a listener, never a controller: it records intent and produces no
+    // movement. The protection is that NOTHING rebuilds the range from `dataLength`.
+    expect(source).toContain("reduceViewport");
+    expect(source).not.toMatch(/setVisibleLogicalRange\(\{\s*from:\s*dataLength/);
   });
 });

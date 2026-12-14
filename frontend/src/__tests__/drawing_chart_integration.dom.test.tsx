@@ -630,21 +630,25 @@ describe("mode switching", () => {
     render();
     await settle();
 
-    // The overlay ALWAYS accepts pointer events, in every mode. It must, because selecting a
-    // drawing is a click and the overlay can only see a click it is allowed to receive. What
-    // changes with the mode is whether it ACTS on one — see the assertions below, which are
-    // about behaviour rather than about a CSS flag that cannot be observed by a user.
-    expect(svg().style.pointerEvents).toBe("auto");
+    /*
+     * Cursor mode: the overlay's SURFACE is not a pointer target, so presses over the chart
+     * reach the chart canvas underneath and the chart navigates. Drawings stay clickable
+     * through the shape group. See the ownership note in `DrawingLayer`.
+     */
+    expect(svg().style.pointerEvents).toBe("none");
 
     click(query("drawing-panel-open"));
     await settle();
     click(query("drawing-tool-trendline"));
     await settle();
+    // A tool is armed: every press is an anchor, including on empty chart, so the surface is
+    // a target again.
     expect(svg().style.pointerEvents).toBe("auto");
 
     click(query("drawing-cursor-toggle"));
     await settle();
-    expect(svg().style.pointerEvents).toBe("auto");
+    // Back to navigation — and the surface hands the pointer back to the chart.
+    expect(svg().style.pointerEvents).toBe("none");
     expect(query("drawing-active-tool")?.textContent).toContain("Navigate");
     // Navigation really is back: a click on empty chart space creates nothing.
     pointer(svg(), "pointerdown", 400, 40);

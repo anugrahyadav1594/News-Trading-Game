@@ -59,7 +59,25 @@ const BASE_OPTIONS = {
   },
   grid: { vertLines: { color: "#151D2B" }, horzLines: { color: "#151D2B" } },
   crosshair: { mode: CrosshairMode.Normal },
-  handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: false, vertTouchDrag: false },
+  /*
+   * LOWER PANES ARE NAVIGABLE, and this is the line that used to say otherwise.
+   *
+   * `horzTouchDrag: false` disabled horizontal FINGER dragging on every lower chart while the
+   * price chart above it had `horzTouchDrag: true`. The two are synchronised in both
+   * directions, so the panes were not independent — they were simply unable to originate a
+   * pan. A participant who reached for Volume, RSI, ADX, DMI or ATR and dragged got nothing,
+   * which reads as "the lower charts are frozen", even though the range they display was
+   * perfectly current.
+   *
+   * `vertTouchDrag` stays FALSE on purpose: a vertical finger drag over a pane belongs to the
+   * PAGE, so the panes below the fold can be reached. That is the same policy as the price
+   * chart, and it is what `MOBILE_CHART_TOUCH_ACTION` (`pan-y pinch-zoom`) tells the browser at
+   * the CSS level for the same element. The two must agree: `pan-y` reserves the vertical axis
+   * for the page, and this option stops the library from trying to take it anyway.
+   *
+   * `pressedMouseMove` is unchanged, so a desktop mouse drag still pans a pane.
+   */
+  handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
   handleScale: { mouseWheel: false, pinch: false, axisPressedMouseMove: false, axisDoubleClickReset: false },
 } as const;
 

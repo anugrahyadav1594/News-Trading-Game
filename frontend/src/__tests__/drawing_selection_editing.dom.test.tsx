@@ -258,19 +258,34 @@ function renderLayer(props: {
 describe("the overlay is reachable by the pointer", () => {
   it("accepts pointer events in cursor mode, because selecting a drawing is a click", () => {
     renderLayer({ drawings: [drawing("horizontalLine", [[2, 900]])] });
-    // Cursor mode is the DEFAULT state. If the SVG is `pointer-events: none` here, no click
-    // can ever reach a drawing and selection is impossible on a real screen — which is the
-    // bug this test exists to prevent from coming back.
-    expect(layerSvg().style.pointerEvents).not.toBe("none");
+    /*
+     * Cursor mode is the DEFAULT state, and selection is impossible if no click can reach a
+     * drawing — that is the regression this test exists to prevent. The reachability now lives
+     * on the painted SHAPES rather than on the whole surface: the surface declines presses so
+     * they reach the chart canvas underneath (a sibling overlay that is the target is an
+     * overlay the library never hears from), and the shapes accept them so a drawing is still
+     * a click target. The click itself is asserted by the selection test below.
+     */
+    const shapes = container.querySelector('[data-testid="drawing-shapes"]') as SVGGElement;
+    expect(shapes.style.pointerEvents).toBe("auto");
+    expect(layerSvg().style.pointerEvents).toBe("none");
   });
 
   it("keeps the click-through surface transparent so chart dragging still works", () => {
     renderLayer({ drawings: [] });
-    // The overlay may receive the pointer, but it must not paint anything over the candles
-    // or block them: the host is still non-interactive except through the SVG.
+    /*
+     * With no drawings there is nothing to click, so NOTHING of the overlay may be a pointer
+     * target: the surface declines, and the (empty) shape group declines too. Every press over
+     * the chart therefore reaches the library's canvas — which is exactly how panning and
+     * pinching keep working with the overlay present.
+     */
     const host = container.querySelector('[data-testid="drawing-layer"]') as HTMLElement;
     expect(host.style.pointerEvents).toBe("none");
-    expect(layerSvg().style.pointerEvents).toBe("auto");
+    expect(layerSvg().style.pointerEvents).toBe("none");
+    const shapes = container.querySelector('[data-testid="drawing-shapes"]') as SVGGElement;
+    expect(shapes.style.pointerEvents).toBe("auto");
+    // The shape group paints nothing, so "auto" on it cannot intercept a press.
+    expect(shapes.querySelectorAll("path, circle, rect, text")).toHaveLength(0);
   });
 
   it("selects a drawing on a real click without a hover happening first", () => {

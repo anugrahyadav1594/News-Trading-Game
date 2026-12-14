@@ -159,12 +159,30 @@ describe("pointer placement", () => {
 
 describe("mode and pointer capture", () => {
   it("stays reachable in cursor mode, so a drawing can be CLICKED", () => {
+    useDrawingStore.getState().addDrawing({
+      tool: "horizontalLine",
+      anchors: [{ time: EPOCH_MS + 50, price: 1200 }],
+    });
     renderLayer({ activeTool: null });
-    // This assertion used to be the opposite (`"none"`), and that was the bug: with the
-    // pointer unable to reach the overlay, no click could ever select a drawing. Cursor mode
-    // means "clicks do not create anchors", not "clicks cannot arrive".
-    expect(svg().style.pointerEvents).toBe("auto");
-    // The surface still paints nothing interactive over the candles.
+    /*
+     * WHAT THIS TEST GUARDS, AND WHAT IT DOES NOT.
+     *
+     * The regression it was written for was real: an earlier fix left the SVG at
+     * `pointer-events: none` in cursor mode, so no click could ever reach a drawing and
+     * selection was impossible. The property that must hold is therefore "a drawing can be
+     * clicked in cursor mode" — NOT "the SVG surface accepts every press".
+     *
+     * Those are different, and the difference is the mobile defect: a surface-wide `auto`
+     * makes the overlay the target for presses on EMPTY chart too, and a sibling overlay that
+     * is the target is an overlay the library's canvas below never hears from. So the surface
+     * declines presses and the SHAPES accept them. A drawing is still clickable; the candles
+     * are reachable again. The behavioural half of this is proved by "selects a drawing on a
+     * real click without a hover happening first", below.
+     */
+    expect(svg().style.pointerEvents).toBe("none");
+    const shapes = container.querySelector('[data-testid="drawing-shapes"]') as SVGGElement;
+    expect(shapes.style.pointerEvents).toBe("auto");
+    // The host outside the SVG never intercepts anything.
     const host = container.querySelector('[data-testid="drawing-layer"]') as HTMLElement;
     expect(host.style.pointerEvents).toBe("none");
   });
@@ -198,10 +216,17 @@ describe("mode and pointer capture", () => {
         </div>,
       );
     });
-    // Disarmed: the mode is back to IDLE, which is what makes a click an ordinary chart
-    // interaction again rather than an anchor.
-    expect(svg().style.pointerEvents).toBe("auto");
+    /*
+     * Disarmed: the mode is back to IDLE, and — this is the part that actually matters for
+     * "so the chart can pan again" — the SVG SURFACE is no longer a pointer target at all.
+     * A press over the chart now reaches the library's canvas natively, which is what makes a
+     * horizontal finger drag pan and a vertical one scroll the page.
+     */
+    expect(svg().style.pointerEvents).toBe("none");
     expect(container.querySelector('[data-testid="drawing-layer"]')!.getAttribute("data-mode")).toBe("IDLE");
+    // …while drawings remain clickable through their shapes.
+    const shapes = container.querySelector('[data-testid="drawing-shapes"]') as SVGGElement;
+    expect(shapes.style.pointerEvents).toBe("auto");
   });
 });
 

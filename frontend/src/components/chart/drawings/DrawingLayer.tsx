@@ -285,15 +285,23 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
       setPrimitives([]);
       return;
     }
-    const out: RenderPrimitive[] = [];
+    /*
+     * Every primitive carries the id of the drawing it came from, so the SVG can tell which
+     * shapes came from which object. Opaque ids only — never an array index — so a drawing that
+     * moves in the list cannot be mistaken for another.
+     *
+     * A hidden drawing is already excluded by `renderDrawing` (it returns no primitives for
+     * `!visible`) and a locked one is deliberately still painted: it can be selected, just not
+     * dragged. So there is no visibility rule to restate here.
+     */
+    const out: Array<RenderPrimitive & { drawingId?: string }> = [];
     for (const drawing of drawings) {
-      out.push(
-        ...renderDrawing(drawing, projection, {
-          selected: drawing.id === selectedId,
-          showHandles: drawing.id === selectedId,
-          intervalSec,
-        }),
-      );
+      const painted = renderDrawing(drawing, projection, {
+        selected: drawing.id === selectedId,
+        showHandles: drawing.id === selectedId,
+        intervalSec,
+      });
+      for (const primitive of painted) out.push({ ...primitive, drawingId: drawing.id });
     }
     // Ghost preview of the drawing in progress: what the participant is about to
     // commit, drawn from already-placed anchors plus the pointer.
@@ -609,34 +617,110 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
   }, [dispatch, onEditEnd]);
 
   /*
-   * THE POINTER-EVENTS CONTRACT — and the bug this replaced.
+   * THE POINTER-EVENTS CONTRACT — a short history, because it has been wrong twice.
    *
-   * This used to be `capturing = shouldCapturePointer(interaction, hovering, hovering)`,
-   * i.e. `pointer-events: none` on the SVG unless the overlay ALREADY believed the pointer
-   * was over a drawing. The overlay learns that from its own `pointermove`, which it can
-   * only receive when `pointer-events` is `auto`. So in cursor mode the SVG never saw a
-   * move, `hovering` stayed false forever, and every click went straight through to the
-   * canvas underneath: a drawing could not be clicked at all.
+   * v1: `pointer-events: none` on the SVG unless the overlay ALREADY believed the pointer was
+   *     over a drawing. It learned that from its own `pointermove`, which it could only receive
+   *     when `pointer-events` was `auto` — so `hovering` stayed false forever and a drawing
+   *     could not be clicked at all.
    *
-   * The fix separates the two questions that were conflated:
+   * v2: `pointer-events: auto` on the whole SVG at all times, on the theory that the empty
+   *     surface "does not swallow clicks aimed at a candle". It does, and it must: the overlay
+   *     is a sibling above the library's canvas, and a press is delivered to the topmost
+   *     element under the finger. Mouse drags survived because the canvas's `mousedown` is
+   *     bound below the overlay and the event bubbled; the TOUCH pan is driven from
+   *     `touchstart` on the canvas element, which a touch targeting the SVG never reaches. That
+   *     is the reported defect: no horizontal navigation from anywhere over the chart.
    *
-   *   CAN the pointer reach this SVG?        — always, in every mode. The SVG is
-   *                                            `pointer-events: auto`, and the shapes
-   *                                            inside it are not painted targets (see the
-   *                                            `pointerEvents` on the `<g>` below), so the
-   *                                            hit area is the empty SVG surface: it does
-   *                                            not swallow clicks aimed at a candle, it
-   *                                            only gives the overlay a chance to see them.
-   *   SHOULD the overlay act on the event?   — decided in `handlePointerDown`, which either
-   *                                            consumes the event (and calls
-   *                                            `stopPropagation`) or returns immediately so
-   *                                            the chart pans exactly as before.
+   * v3 (this one): no surface-level interception in cursor mode at all. The SVG surface is
+   *     `pointer-events: none`; only the painted shapes of drawings are targets. The browser
+   *     therefore routes a press on empty chart straight to the library's canvas — natively,
+   *     with nothing synthesised — while a press on a drawing targets its shape and bubbles to
+   *     `handlePointerDown`, which selects or grabs it exactly as before. See the ownership
+   *     note below for the full rule and for why the decision cannot be made per-event.
    *
-   * Consequence worth stating: the drawing layer now sits between the pointer and the
-   * candle canvas. Panning and zooming still work because the overlay's pointerdown does
-   * nothing when it hits nothing — but it must therefore never `preventDefault` on a miss,
-   * which is why that branch of the handler is a plain early return.
+   * An armed tool is the exception: every press is an anchor, including on empty space, so the
+   * surface becomes a target again and `touch-action: none` stops the page from moving under
+   * the stroke.
    */
+  /*
+   * ------------------------------------------------------------------ gesture ownership
+   *
+   * THE DEFECT THIS FIXES.
+   *
+   * The SVG above the candles has always been `pointer-events: auto`, so that a drawing can be
+   * clicked — the note further up is explicit that the overlay "does not swallow clicks aimed
+   * at a candle". It does, though, and it has to: the overlay is a SIBLING of the library's
+   * canvas (`MarketLineChart` renders the canvas host and this overlay inside the same
+   * `relative` box, and the library binds its own touchstart/mousedown to its top canvas
+   * element — `new MouseEventHandler(this._private__topCanvasBinding.canvasElement, …)`). A
+   * pointer event is delivered to the TOPMOST element under the finger, not to every one of
+   * them, and it does not sink to a sibling. So a drag that started anywhere over the chart
+   * targeted this SVG, and the library — which was waiting for an event on its own canvas —
+   * never saw it. "Click on a candle" happened to still pan because the overlay calls
+   * `stopPropagation()` only when it acts, and the CANVAS's own `mousedown` handler (bound
+   * under `div#chart-canvas-host`) was reached by bubbling. Touch is not so forgiving: the
+   * horizontal pan is driven from `touchstart` on the canvas element, a touch that targets the
+   * SVG never reaches it, and the result is exactly the reported symptom — no horizontal
+   * navigation from anywhere over the chart.
+   *
+   * THE RULE, AND WHY IT IS PER-SHAPE RATHER THAN PER-MODE.
+   *
+   * A choice between "the overlay is always clickable" and "the overlay never is" has to lose
+   * something important: the first keeps the chart unnavigable, the second makes drawings
+   * unselectable (and `docs` history records that exact regression from the previous attempt).
+   * So the question is asked ONE EVENT AT A TIME instead: does this point lie on the painted
+   * shapes of a drawing?
+   *
+   *   NO  → `pointer-events: none` on the SVG. The event is retargeted by the browser to the
+   *         canvas underneath, natively, with no forwarding and no synthesised events. The
+   *         library receives a real `touchstart` on its own element and pans/zooms as it would
+   *         have without the overlay. Panning needs nothing at all from JavaScript — it comes
+   *         from the absence of an interception.
+   *
+   *   YES → `pointer-events: auto` on the SVG. The overlay receives the press and its ordinary
+   *         hit test decides what to do, exactly as before.
+   *
+   * Catching the press is the hard part while the SVG has `pointer-events: none` — it receives
+   * nothing, so it cannot find out where the finger went down. That is what the capture-phase
+   * listeners on the host below are for: capture runs OUTSIDE-IN on the way to the target, so
+   * the host sees every press over the chart before any element receives it. The host then
+   * decides, flips `pointer-events` for the moment of the press, and re-targets. `document`
+   * listeners end the sequence on release or on a scroll.
+   *
+   * EVERYTHING IS PER-DRAWING. There is no `preventDefault` and no `stopPropagation` here: the
+   * overlay does not fight the browser or the library, it declines to be a target. That is why
+   * a horizontal drag pans, a vertical drag scrolls the page (the CSS `pan-y` contract is
+   * untouched), and pinch still reaches the library's own two-finger handler.
+   */
+  /*
+   * THE SHAPES ARE THE TARGETS, NOT THE SURFACE.
+   *
+   * The rule in one line: in cursor mode the SVG SURFACE is `pointer-events: none` and the
+   * painted shapes of drawings are `pointer-events: auto`. That is the whole architecture, and
+   * it is declarative — the browser decides the target of every press, once, per event.
+   *
+   *   press on empty chart  → the SVG is not a target, so the press lands on the library's
+   *                           canvas underneath. Nothing in JavaScript touches it: the
+   *                           library's own `touchstart`/`mousedown` runs and the chart pans
+   *                           and zooms exactly as it does with no overlay at all. This is why
+   *                           horizontal navigation needs no forwarding, no synthesised
+   *                           events, no `stopPropagation` and no `preventDefault`.
+   *   press on a drawing    → the shape is the target. The event bubbles through the SVG, so
+   *                           the overlay's ordinary `handlePointerDown` runs and its existing
+   *                           hit test selects or grabs it. Unchanged behaviour.
+   *
+   * When a tool is ARMED the surface goes back to `pointer-events: auto`, because every press
+   * is then an anchor — including presses on empty space far from any drawing.
+   *
+   * WHY THIS RATHER THAN DECIDING AT `pointerdown`. The obvious alternative — catch the press
+   * in a capture listener and flip `pointer-events` so the press re-targets — cannot work: the
+   * browser resolves an event's target BEFORE dispatch, so a change made during dispatch
+   * applies to the NEXT event, and the pan that was supposed to start would be lost. Asking
+   * the browser to do the hit test in the first place has no such race.
+   */
+  const svgInteractive = interaction.mode === "DRAWING" || Boolean(drag);
+
   const cursor = interaction.mode === "DRAWING" ? "crosshair" : drag ? "grabbing" : hovering ? "grab" : "default";
 
   const bounds = useMemo(
@@ -683,12 +767,26 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
       data-testid="drawing-layer"
       data-mode={interaction.mode}
       data-touch-action={touchAction ?? "auto"}
+      data-target-shapes={svgInteractive ? "yes" : "no"}
     >
       <svg
         width={size.width}
         height={size.height}
         viewBox={`0 0 ${Math.max(1, size.width)} ${Math.max(1, size.height)}`}
-        style={{ pointerEvents: "auto", cursor, display: "block", touchAction }}
+        /*
+         * `pointerEvents` is a DECISION, not a constant — see the ownership note above. When it
+         * is "none" the browser never makes this SVG the target of a press, so the press lands
+         * on the library's canvas underneath and the chart pans/zooms natively. When it is
+         * "auto" the overlay owns the press (an armed tool, a live drag, or a press that landed
+         * on a drawing).
+         */
+        style={{
+          pointerEvents: svgInteractive ? "auto" : "none",
+          cursor,
+          display: "block",
+          touchAction,
+        }}
+        data-pointer-events={svgInteractive ? "auto" : "none"}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={endDrag}
@@ -704,7 +802,20 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
         <clipPath id="drawing-clip">
           <rect x={0} y={0} width={bounds.width} height={size.height} />
         </clipPath>
-        <g clipPath="url(#drawing-clip)" style={{ pointerEvents: "none" }}>
+        {/*
+          The shapes, and only the shapes, are pointer targets in cursor mode. `clipPath` keeps
+          a line that runs off the plot from being touchable outside it; CSS clip-path clips
+          PAINTING and not hit testing, so the group carries one too — otherwise a drawing
+          scrolled off the visible range would still be grabbable in the price gutter.
+        */}
+        <g
+          clipPath="url(#drawing-clip)"
+          data-testid="drawing-shapes"
+          style={{
+            pointerEvents: svgInteractive ? "none" : "auto",
+            clipPath: "inset(0)",
+          }}
+        >
           {primitives.map((primitive, index) => (
             <Primitive key={index} primitive={primitive} />
           ))}
