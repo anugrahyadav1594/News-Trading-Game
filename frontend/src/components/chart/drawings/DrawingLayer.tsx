@@ -45,6 +45,14 @@ import {
   type Pt,
 } from "@/lib/drawings/geometry";
 import { reduceInteraction, shouldCapturePointer, type InteractionEvent, type InteractionState } from "@/lib/drawings/interaction";
+import {
+  anchorAt,
+  distanceToDrawing,
+  hitTest,
+  hitToleranceFor,
+  HANDLE_HIT_RADIUS,
+  type HitResult,
+} from "@/lib/drawings/hitTest";
 import { CANDLE_RECORD_EPOCH as CANDLE_EPOCH, SECONDS_PER_CANDLE as CANDLE_SECONDS } from "@/lib/format";
 import type { Drawing, DrawingTool } from "@/lib/drawings/types";
 
@@ -102,7 +110,19 @@ const SECONDS_PER_CANDLE = CANDLE_SECONDS;
 const barIndexOf = (time: number) => Math.round((time - CANDLE_RECORD_EPOCH) / SECONDS_PER_CANDLE);
 
 const HANDLE_RADIUS = 4.5;
-const HIT_TOLERANCE = 7;
+
+/**
+ * Is the pointer on this drawing's BODY?
+ *
+ * Anchors are excluded on purpose: while something is selected its handles have priority
+ * over its body, so `handlePointerDown` checks the anchors first and only then asks this.
+ * The tolerance comes from the drawing's own stroke width, so a heavy line is as easy to
+ * grab as it looks.
+ */
+function isOverBody(drawing: Drawing, projection: Projection, point: Pt): boolean {
+  const distance = distanceToDrawing(drawing, projection, point);
+  return Number.isFinite(distance) && distance <= hitToleranceFor(drawing.style);
+}
 
 /** Price used to detect a price-scale change. Any finite price works. */
 function referencePrice(drawings: readonly Drawing[]): number {
@@ -471,7 +491,7 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
       if (selectedId) {
         const selected = drawings.find((d) => d.id === selectedId);
         if (selected && !selected.locked) {
-          const anchorIndex = findAnchor(selected, projection, point);
+          const anchorIndex = anchorAt(selected, projection, point, HANDLE_HIT_RADIUS + 3);
           if (anchorIndex !== null) {
             event.preventDefault();
             event.stopPropagation();
@@ -483,7 +503,7 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
             (event.target as Element).setPointerCapture?.(event.pointerId);
             return;
           }
-          if (overDrawing(selected, projection, point)) {
+          if (isOverBody(selected, projection, point)) {
             event.preventDefault();
             event.stopPropagation();
             dragBaseRef.current = selected.anchors.map((a) => ({ ...a }));
@@ -497,13 +517,15 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
         }
       }
 
-      // Otherwise select whatever is under the pointer, or clear the selection.
-      const hit = pick(selectedId ? [] : drawings, projection, point);
-      const anyHit = hit ?? pick(drawings, projection, point);
-      if (anyHit) {
+      // Otherwise select whatever is under the pointer, or clear the selection. ONE call:
+      // the priority order (handles, then anchors, then the nearest body) lives in
+      // `hitTest`, so the overlay cannot disagree with the panel or with a test about
+      // which drawing is under the pointer.
+      const hit: HitResult | null = hitTest(drawings, projection, point, { selectedId });
+      if (hit) {
         event.preventDefault();
         event.stopPropagation();
-        onSelectDrawing(anyHit);
+        onSelectDrawing(hit.id);
         return;
       }
       if (selectedId) onSelectDrawing(null);
@@ -538,27 +560,68 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
       }
 
       // Hover: only matters for hit-testing feedback and pointer-events.
+      // Hover is only used for the grab cursor now, so the cheap nearest-body test is
+      // enough and a per-frame `renderDrawing` of every object is avoided.
       const over = drawings.some(
-        (d) => d.visible && (findAnchor(d, projection, point, selectedId === d.id) !== null || overDrawing(d, projection, point)),
+        (d) => d.visible && isOverBody(d, projection, point),
       );
       setHovering(over);
     },
     [drag, selectedId, drawings, localPoint, projectionNow, onAnchorsPreview],
   );
 
-  const handlePointerUp = useCallback(() => {
-    if (drag) {
-      dragBaseRef.current = null;
-      dragOriginRef.current = null;
-      setDrag(null);
-      dispatch({ type: "POINTER_UP" });
-      onEditEnd();
-    }
-  }, [drag, dispatch, onEditEnd]);
+  /**
+   * End the active drag, at most once.
+   *
+   * The guard is the `dragOriginRef`, not the `drag` state. `pointerleave` fires BEFORE a
+   * browser's final `pointerup` (and a pointer captured outside the element can deliver
+   * both), so ending the drag from `pointerleave` used to leave `drag` still set in the
+   * closure and let the following `pointerup` run the whole commit again: `onEditEnd()` was
+   * called twice, which appended a SECOND, empty undo step for the same gesture. Undo then
+   * appeared to need two presses for one drag.
+   *
+   * `dragOriginRef` is cleared synchronously here, so whichever of the two events arrives
+   * second finds nothing to end. Refs, not state, because this must be true within the same
+   * tick — a `setDrag(null)` does not take effect until the next render.
+   */
+  const endDrag = useCallback(() => {
+    if (!dragOriginRef.current) return;
+    dragOriginRef.current = null;
+    dragBaseRef.current = null;
+    setDrag(null);
+    dispatch({ type: "POINTER_UP" });
+    onEditEnd();
+  }, [dispatch, onEditEnd]);
 
-  // An armed tool or a grabbed handle must own the pointer; otherwise the chart
-  // keeps panning and zooming exactly as before.
-  const capturing = shouldCapturePointer(interaction, hovering, hovering) || interaction.mode === "DRAWING";
+  /*
+   * THE POINTER-EVENTS CONTRACT — and the bug this replaced.
+   *
+   * This used to be `capturing = shouldCapturePointer(interaction, hovering, hovering)`,
+   * i.e. `pointer-events: none` on the SVG unless the overlay ALREADY believed the pointer
+   * was over a drawing. The overlay learns that from its own `pointermove`, which it can
+   * only receive when `pointer-events` is `auto`. So in cursor mode the SVG never saw a
+   * move, `hovering` stayed false forever, and every click went straight through to the
+   * canvas underneath: a drawing could not be clicked at all.
+   *
+   * The fix separates the two questions that were conflated:
+   *
+   *   CAN the pointer reach this SVG?        — always, in every mode. The SVG is
+   *                                            `pointer-events: auto`, and the shapes
+   *                                            inside it are not painted targets (see the
+   *                                            `pointerEvents` on the `<g>` below), so the
+   *                                            hit area is the empty SVG surface: it does
+   *                                            not swallow clicks aimed at a candle, it
+   *                                            only gives the overlay a chance to see them.
+   *   SHOULD the overlay act on the event?   — decided in `handlePointerDown`, which either
+   *                                            consumes the event (and calls
+   *                                            `stopPropagation`) or returns immediately so
+   *                                            the chart pans exactly as before.
+   *
+   * Consequence worth stating: the drawing layer now sits between the pointer and the
+   * candle canvas. Panning and zooming still work because the overlay's pointerdown does
+   * nothing when it hits nothing — but it must therefore never `preventDefault` on a miss,
+   * which is why that branch of the handler is a plain early return.
+   */
   const cursor = interaction.mode === "DRAWING" ? "crosshair" : drag ? "grabbing" : hovering ? "grab" : "default";
 
   const bounds = useMemo(
@@ -578,14 +641,15 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
         width={size.width}
         height={size.height}
         viewBox={`0 0 ${Math.max(1, size.width)} ${Math.max(1, size.height)}`}
-        style={{ pointerEvents: capturing ? "auto" : "none", cursor, display: "block" }}
+        style={{ pointerEvents: "auto", cursor, display: "block" }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
         onPointerLeave={() => {
           setPointer(null);
-          handlePointerUp();
+          // Ends the drag if there is one (and only then); a plain hover-out is a no-op.
+          endDrag();
         }}
         role="application"
         aria-label="Chart drawings"
@@ -593,7 +657,7 @@ export const DrawingLayer = React.forwardRef<DrawingLayerHandle, DrawingLayerPro
         <clipPath id="drawing-clip">
           <rect x={0} y={0} width={bounds.width} height={size.height} />
         </clipPath>
-        <g clipPath="url(#drawing-clip)">
+        <g clipPath="url(#drawing-clip)" style={{ pointerEvents: "none" }}>
           {primitives.map((primitive, index) => (
             <Primitive key={index} primitive={primitive} />
           ))}
@@ -704,52 +768,3 @@ function Primitive({ primitive }: { primitive: RenderPrimitive }) {
   }
 }
 
-// --------------------------------------------------------------------- hit helpers
-// Kept local to the overlay because they operate on projected pixels plus the
-// selection rule ("the selected drawing is easier to grab"), which is a UI policy
-// rather than geometry.
-
-function findAnchor(drawing: Drawing, projection: Projection, point: Pt, generous = false): number | null {
-  const tolerance = generous ? HIT_TOLERANCE + 3 : HIT_TOLERANCE;
-  let best: { index: number; distance: number } | null = null;
-  drawing.anchors.forEach((anchor, index) => {
-    const x = projection.toX(anchor.time);
-    const y = projection.toY(anchor.price);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    const distance = Math.hypot(x - point.x, y - point.y);
-    if (distance <= tolerance && (!best || distance < best.distance)) best = { index, distance };
-  });
-  return best === null ? null : (best as { index: number }).index;
-}
-
-function overDrawing(drawing: Drawing, projection: Projection, point: Pt): boolean {
-  const primitives = renderDrawing(drawing, projection, { selected: false, showHandles: false });
-  for (const primitive of primitives) {
-    if (primitive.kind !== "segment") continue;
-    const points = primitive.points;
-    for (let i = 0; i < points.length - 1; i += 1) {
-      if (distanceToSegment(point, points[i], points[i + 1]) <= HIT_TOLERANCE) return true;
-    }
-  }
-  return false;
-}
-
-function pick(drawings: readonly Drawing[], projection: Projection, point: Pt): string | null {
-  for (let i = drawings.length - 1; i >= 0; i -= 1) {
-    const drawing = drawings[i];
-    if (!drawing.visible) continue;
-    if (findAnchor(drawing, projection, point) !== null) return drawing.id;
-    if (overDrawing(drawing, projection, point)) return drawing.id;
-  }
-  return null;
-}
-
-function distanceToSegment(p: Pt, a: Pt, b: Pt): number {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const lengthSq = dx * dx + dy * dy;
-  if (lengthSq < 1e-12) return Math.hypot(p.x - a.x, p.y - a.y);
-  let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSq;
-  t = Math.max(0, Math.min(1, t));
-  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
-}

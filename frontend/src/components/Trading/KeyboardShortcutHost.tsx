@@ -51,6 +51,7 @@ import {
   type OrderEntrySnapshot,
 } from "@/lib/orderEntryMachine";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
+import { CANCEL_KEY } from "@/config/keyboardShortcuts";
 import { useTerminalStore } from "@/store/terminalStore";
 import type { SellPreview } from "@/types/exchange";
 import {
@@ -334,6 +335,19 @@ export function KeyboardShortcutHost({ enabled }: Props) {
           dispatch({ type: "SUBMIT" });
           return true;
         case "CANCEL":
+          /*
+           * ESCAPE IS NOT OURS WHEN NOTHING IS IN FLIGHT.
+           *
+           * The shared table resolves Escape to CANCEL unconditionally, and
+           * `useKeyboardShortcuts` calls `preventDefault` + `stopPropagation` on the
+           * window CAPTURE phase before consulting `onAction`. Returning `false` from here
+           * therefore came too late: the propagation had already happened, and every
+           * bubble-phase Escape handler on the page — the drawing layer's "deselect and
+           * disarm" among them — was structurally unreachable while this host was mounted.
+           *
+           * Cancelling nothing is not an order-workflow action, so the key is left alone
+           * through `shouldHandle` below, which runs BEFORE the propagation stop.
+           */
           if (snapshot.state === "IDLE") return false;
           // Escape always releases the latch, even if the machine (correctly)
           // refuses to cancel a submission already in flight.
@@ -351,6 +365,18 @@ export function KeyboardShortcutHost({ enabled }: Props) {
     enabled,
     // A different modal (the square-off confirmation) owns the keyboard while open.
     blocked: !enabled || squareOffOpen,
+    /*
+     * ESCAPE PASSES THROUGH WHEN THE ORDER WORKFLOW IS IDLE.
+     *
+     * This runs inside the capture-phase listener BEFORE it stops propagation, so it is the
+     * only place that can hand Escape back to the rest of the page. Without it, the drawing
+     * layer's deselect/cancel handler could never run on the terminal tab — the shortcut
+     * table consumed the key first, silently.
+     *
+     * Everything else the table owns (F1/F2/L/M/Enter) is unaffected, and Escape is still
+     * fully ours while an order is being entered or is in flight.
+     */
+    shouldHandle: (event) => !(event.key === CANCEL_KEY && snapshot.state === "IDLE"),
     onAction: perform,
     /*
      * While latched, the overlay's own keys are read even if the browser happens to have

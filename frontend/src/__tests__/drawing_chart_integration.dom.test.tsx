@@ -626,24 +626,30 @@ describe("instrument isolation", () => {
 });
 
 describe("mode switching", () => {
-  it("leaves drawing mode when the cursor button is pressed, and captures the pointer only while armed", async () => {
+  it("leaves drawing mode when the cursor button is pressed, and stops consuming clicks", async () => {
     render();
     await settle();
 
-    expect(svg().style.pointerEvents).toBe("none");
+    // The overlay ALWAYS accepts pointer events, in every mode. It must, because selecting a
+    // drawing is a click and the overlay can only see a click it is allowed to receive. What
+    // changes with the mode is whether it ACTS on one — see the assertions below, which are
+    // about behaviour rather than about a CSS flag that cannot be observed by a user.
+    expect(svg().style.pointerEvents).toBe("auto");
 
     click(query("drawing-panel-open"));
     await settle();
     click(query("drawing-tool-trendline"));
     await settle();
-    // While a tool is armed the overlay owns pointer events.
     expect(svg().style.pointerEvents).toBe("auto");
 
     click(query("drawing-cursor-toggle"));
     await settle();
-    // Back to navigation: the chart gets its pointer back.
-    expect(svg().style.pointerEvents).toBe("none");
+    expect(svg().style.pointerEvents).toBe("auto");
     expect(query("drawing-active-tool")?.textContent).toContain("Navigate");
+    // Navigation really is back: a click on empty chart space creates nothing.
+    pointer(svg(), "pointerdown", 400, 40);
+    await settle();
+    expect(useDrawingStore.getState().drawings).toHaveLength(0);
   });
 
   it("Escape exits drawing mode", async () => {
@@ -659,9 +665,11 @@ describe("mode switching", () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     await settle();
-    // One press: the tool is disarmed, the pointer returns to the chart, the panel closes.
-    expect(svg().style.pointerEvents).toBe("none");
+    // One press: the tool is disarmed, the overlay stops consuming clicks, the panel closes.
     expect(query("drawing-active-tool")?.textContent).toContain("Navigate");
+    pointer(svg(), "pointerdown", 400, 40);
+    await settle();
+    expect(useDrawingStore.getState().drawings).toHaveLength(0);
     expect(query("drawings-sidebar")).toBeNull();
   });
 
@@ -693,7 +701,8 @@ describe("two entry points, one engine", () => {
     // The left column is showing the collapsed row, not the panel.
     expect(query("drawings-sidebar")).toBeNull();
     expect(query("drawings-sidebar-collapsed")).not.toBeNull();
-    expect(svg().style.pointerEvents).toBe("none");
+    // Nothing placed yet, and nothing selected: a click on empty space does nothing.
+    expect(useDrawingStore.getState().drawings).toHaveLength(0);
 
     // A tool armed from elsewhere (the docked `DrawingsSidebar` in the terminal's left
     // column) reaches the chart, because both read the same UI store.
@@ -725,7 +734,12 @@ describe("two entry points, one engine", () => {
       useDrawingUiStore.getState().arm(null);
     });
     await settle();
-    expect(svg().style.pointerEvents).toBe("none");
+    // Disarmed means the overlay no longer turns clicks into anchors, which is the thing
+    // the chart needs in order to pan — not that it stops seeing the pointer entirely.
+    pointer(svg(), "pointerdown", 400, 40);
+    await settle();
+    expect(useDrawingStore.getState().drawings).toHaveLength(0);
+    expect(query("drawing-active-tool")?.textContent).toContain("Navigate");
   });
 });
 

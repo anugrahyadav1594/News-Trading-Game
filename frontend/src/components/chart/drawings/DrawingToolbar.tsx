@@ -10,7 +10,7 @@
  */
 
 import React from "react";
-import type { DrawingTool } from "@/lib/drawings/types";
+import type { DrawingStyle, DrawingTool, LineStyleName } from "@/lib/drawings/types";
 import { definitionFor } from "@/lib/drawings/catalog";
 
 export interface DrawingToolbarProps {
@@ -36,12 +36,23 @@ export interface DrawingToolbarProps {
   onClearAll: () => void;
   onToggleVisibility: () => void;
   onToggleLock: () => void;
+  /**
+   * The selected drawing, when there is one. Present so the toolbar can show a compact
+   * property editor for it; absent means "nothing selected", which is also what disables
+   * the object-specific buttons.
+   */
+  selectedStyle?: { color: string; width: number; lineStyle: LineStyleName } | null;
+  /** Restyle the selected drawing. Reuses the drawing store's existing style path. */
+  onStyleChange?: (patch: Partial<DrawingStyle>) => void;
   /** Opens/closes the Indicators sidebar section. */
   onToggleIndicators: () => void;
   indicatorsOpen: boolean;
   indicatorCount: number;
   onToggleAllVisible: () => void;
 }
+
+/** The same eight colours the panel's style editor offers, so the two agree by construction. */
+const PALETTE = ["#38BDF8", "#F59E0B", "#34D399", "#F472B6", "#A78BFA", "#FBBF24", "#F87171", "#F8FAFC"];
 
 const BUTTON =
   "inline-flex items-center justify-center gap-1 min-w-[28px] h-7 px-2 rounded border text-[10px] font-bold uppercase tracking-wide transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-terminal-orange disabled:opacity-40 disabled:cursor-not-allowed";
@@ -68,6 +79,8 @@ export function DrawingToolbar({
   onToggleVisibility,
   onToggleLock,
   onToggleAllVisible,
+  selectedStyle,
+  onStyleChange,
   onToggleIndicators,
   indicatorsOpen,
   indicatorCount,
@@ -197,6 +210,54 @@ export function DrawingToolbar({
       >
         {selectedLocked ? "Locked" : "Unlocked"}
       </button>
+
+      {/*
+        CONTEXTUAL PROPERTIES — only rendered when something is selected, and only the
+        things that apply to a drawing. This is a compact row, not a second settings
+        system: it writes through the SAME `setStyle` path the panel's editor uses, with
+        the same palette and the same width range, so a colour chosen here and a colour
+        chosen in the panel are indistinguishable in the saved drawing.
+      */}
+      {selectedId && selectedStyle && onStyleChange && (
+        <span className="inline-flex items-center gap-1.5 pl-1.5 border-l border-terminal-border" data-testid="drawing-contextual-props">
+          <span className="text-[10px] uppercase tracking-wide text-terminal-muted">Colour</span>
+          <span className="inline-flex items-center gap-0.5">
+            {PALETTE.map((color) => (
+              <button
+                key={color}
+                type="button"
+                onClick={() => onStyleChange({ color })}
+                aria-label={`Set drawing colour ${color}`}
+                aria-pressed={selectedStyle.color.toLowerCase() === color.toLowerCase()}
+                title={color}
+                data-testid={`drawing-color-${color.slice(1)}`}
+                className={`h-4 w-4 rounded-full border ${
+                  selectedStyle.color.toLowerCase() === color.toLowerCase() ? "border-white" : "border-transparent"
+                }`}
+                style={{ background: color }}
+              />
+            ))}
+          </span>
+          <span className="text-[10px] uppercase tracking-wide text-terminal-muted ml-1">Width</span>
+          <span className="inline-flex items-center gap-0.5">
+            {[1, 2, 3, 4].map((width) => (
+              <button
+                key={width}
+                type="button"
+                onClick={() => onStyleChange({ width })}
+                aria-label={`Set drawing width ${width}`}
+                aria-pressed={selectedStyle.width === width}
+                data-testid={`drawing-width-${width}`}
+                className={`h-5 w-4 rounded border flex items-center justify-center ${
+                  selectedStyle.width === width ? "border-terminal-orange" : "border-terminal-border"
+                }`}
+              >
+                <i className="block rounded bg-slate-300" style={{ height: width, width: 10 }} />
+              </button>
+            ))}
+          </span>
+        </span>
+      )}
 
       <span className="ml-auto inline-flex items-center gap-2 text-[10px] text-terminal-muted">
         {storageWarned && (

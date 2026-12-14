@@ -158,9 +158,15 @@ describe("pointer placement", () => {
 });
 
 describe("mode and pointer capture", () => {
-  it("does not capture the pointer in cursor mode", () => {
+  it("stays reachable in cursor mode, so a drawing can be CLICKED", () => {
     renderLayer({ activeTool: null });
-    expect(svg().style.pointerEvents).toBe("none");
+    // This assertion used to be the opposite (`"none"`), and that was the bug: with the
+    // pointer unable to reach the overlay, no click could ever select a drawing. Cursor mode
+    // means "clicks do not create anchors", not "clicks cannot arrive".
+    expect(svg().style.pointerEvents).toBe("auto");
+    // The surface still paints nothing interactive over the candles.
+    const host = container.querySelector('[data-testid="drawing-layer"]') as HTMLElement;
+    expect(host.style.pointerEvents).toBe("none");
   });
 
   it("captures the pointer with a crosshair while a tool is armed", () => {
@@ -169,7 +175,7 @@ describe("mode and pointer capture", () => {
     expect(svg().style.cursor).toBe("crosshair");
   });
 
-  it("stops capturing once the tool is disarmed, so the chart can pan again", () => {
+  it("stops creating anchors once the tool is disarmed, so the chart can pan again", () => {
     renderLayer({ activeTool: "ray" });
     expect(svg().style.pointerEvents).toBe("auto");
     act(() => {
@@ -192,7 +198,10 @@ describe("mode and pointer capture", () => {
         </div>,
       );
     });
-    expect(svg().style.pointerEvents).toBe("none");
+    // Disarmed: the mode is back to IDLE, which is what makes a click an ordinary chart
+    // interaction again rather than an anchor.
+    expect(svg().style.pointerEvents).toBe("auto");
+    expect(container.querySelector('[data-testid="drawing-layer"]')!.getAttribute("data-mode")).toBe("IDLE");
   });
 });
 

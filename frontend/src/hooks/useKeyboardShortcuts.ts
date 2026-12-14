@@ -25,6 +25,18 @@ export interface KeyboardShortcutOptions {
   enabled: boolean;
   /** False while an unrelated modal is open: F1/F2 and friends are suppressed. */
   blocked: boolean;
+  /**
+   * Consulted BEFORE the handler claims the key, and before propagation is stopped.
+   *
+   * This exists because `onAction` runs too late to decline: by then the listener has
+   * already called `preventDefault()` and `stopPropagation()` on the window capture phase,
+   * so a key that turns out to belong to someone else has already been taken away from
+   * every bubble-phase handler on the page. Returning false here leaves the event
+   * untouched for the rest of the app (and for the browser).
+   *
+   * Default: handle everything the table resolves.
+   */
+  shouldHandle?: (event: KeyboardEvent) => boolean;
   /** Called for every recognised shortcut. */
   onAction: (action: TradingShortcut) => void;
   /**
@@ -53,6 +65,7 @@ export function useKeyboardShortcuts({
   blocked,
   onAction,
   allowWhenFocused,
+  shouldHandle,
 }: KeyboardShortcutOptions): void {
   const handlerRef = useRef(onAction);
   handlerRef.current = onAction;
@@ -62,6 +75,8 @@ export function useKeyboardShortcuts({
   enabledRef.current = enabled;
   const allowRef = useRef(allowWhenFocused);
   allowRef.current = allowWhenFocused;
+  const shouldHandleRef = useRef(shouldHandle);
+  shouldHandleRef.current = shouldHandle;
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -77,6 +92,11 @@ export function useKeyboardShortcuts({
 
       const binding = resolveShortcut(event.key);
       if (!binding) return;
+
+      // Declining here is the ONLY way to leave the event intact: once we fall through to
+      // `preventDefault`/`stopPropagation` below, no bubble-phase handler on the page will
+      // ever see this key. See `shouldHandle` on the options type.
+      if (shouldHandleRef.current && !shouldHandleRef.current(event)) return;
 
       // We are acting on this key, so stop the browser's own handling of it
       // (F1 help, F2 rename, Backspace navigation, Enter form submit, etc.).

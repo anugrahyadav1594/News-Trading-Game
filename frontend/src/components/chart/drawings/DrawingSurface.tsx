@@ -21,6 +21,7 @@ import { DrawingLayer, type DrawingLayerHandle } from "./DrawingLayer";
 import { useDrawings } from "./useDrawings";
 import { useDrawingUiStore } from "@/store/drawingUiStore";
 import { useIndicatorStore } from "@/store/indicatorStore";
+import { useTerminalStore } from "@/store/terminalStore";
 import type { Drawing, DrawingTool } from "@/lib/drawings/types";
 import { definitionFor } from "@/lib/drawings/catalog";
 
@@ -125,6 +126,35 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
   useEffect(() => {
     if (selectedId && !controller.drawings.some((d) => d.id === selectedId)) setSelectedId(null);
   }, [controller.drawings, selectedId]);
+
+  /*
+   * A SELECTION BELONGS TO ONE INSTRUMENT.
+   *
+   * Drawing ids are stable and scoped, but the selection is a single id in a UI store that
+   * outlives the collection. Switching instruments therefore left the previous instrument's
+   * id selected: the overlay kept hit-testing an object that is no longer on the chart, and
+   * the toolbar's Hide/Delete/Lock buttons addressed it — so "delete the selected drawing"
+   * after a switch could act on the WRONG instrument's record (the store resolves the id in
+   * the now-active scope, where it does not exist, so the action silently did nothing —
+   * which is its own kind of wrong).
+   *
+   * Clearing on the symbol change closes that window. The comparison is against the symbol
+   * the component last rendered, so this is one clear per switch rather than a per-render
+   * write.
+   */
+  const symbol = useTerminalStore((s) => s.selectedSymbol);
+  // `undefined` means "not seen yet". Seeding it with `null` would make the FIRST render look
+  // like a switch from null -> symbol and clear a selection the participant had just made.
+  const lastSymbolRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (lastSymbolRef.current === undefined) {
+      lastSymbolRef.current = symbol;
+      return;
+    }
+    if (lastSymbolRef.current === symbol) return;
+    lastSymbolRef.current = symbol;
+    setSelectedId(null);
+  }, [symbol, setSelectedId]);
 
   const pickTool = useCallback((tool: DrawingTool | null) => {
     setActiveTool(tool);
@@ -292,6 +322,10 @@ export function useDrawingSurface({ chart, series, height, intervalSec = 10 }: D
           else controller.setAllVisible(allHidden);
         }}
         onToggleLock={() => selectedId && controller.toggleLock(selectedId)}
+        // The contextual property row: only the selected drawing's own style, written
+        // through the store's existing `setStyle`. Nothing new is persisted.
+        selectedStyle={selected ? selected.style : null}
+        onStyleChange={(patch) => selected && controller.setStyle(selected.id, patch)}
         onToggleAllVisible={() => controller.setAllVisible(allHidden)}
         // The Indicators button lives in the chart's own toolbar, per the brief, but the
         // panel it opens is the sidebar section in the left column. Both read the same
