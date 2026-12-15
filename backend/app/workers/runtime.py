@@ -522,6 +522,10 @@ class BackgroundEngineLoops:
                 # is taken after the locks are held and the tick cannot act on
                 # pre-lock data (the connection runs READ COMMITTED, which also
                 # re-snapshots for each later statement).
+                # Lifecycle transitions may update the game row. Acquire it before
+                # instrument locks, matching submit/square-off (game -> book), so
+                # an order cannot hold a game share lock while waiting on the tick.
+                await session.execute(select(Game.id).where(Game.id == gid).with_for_update())
                 locked_stocks = (
                     await session.execute(
                         select(Stock)
@@ -617,19 +621,29 @@ class BackgroundEngineLoops:
                         ref = refs.get(st.id)
                         if ref is None:
                             continue
-                        # ------------------------------------------------------------------
-                        # Historical replay is the ONLY thing that moves the reference
-                        # price. The legacy stochastic tick (hash-seeded random walk),
-                        # the news impulse decay and the synthetic continuation have all
-                        # been removed from this path: a participant must never see a
-                        # price that is not on the replayed dataset.
-                        #
-                        # The live price = reference * (1 + alpha * tanh(flow)), which is
-                        # computed inside ``playback_stock`` from actual executions only.
-                        # ------------------------------------------------------------------
+                        # Authoritative 10 s candle playback. The workbook row (or the
+                        # seeded scenario bar) is the source OHLC; the provisional
+                        # candle is recomputed from the same clock on every tick, so a
+                        # restart cannot skip or duplicate a candle.
+                        candle_state = await playback_stock(
+                            session,
+                            game=game,
+                            stock=st,
+                            elapsed_sec=market_sec,
+                            now=now,
+                            reference_row=ref,
+                            # This transaction holds every instrument's advisory lock
+                            # already (see the lock-order block above), so the replay
+                            # must not pay five more round trips to take them again.
+                            lock_held=True,
+                        )
+                        # Publish this tick's forming close before checking resting
+                        # orders; matching must not use the previous tick's quote.
+                        ref.fundamental_ref_price = candle_state.market_price
+                        ref.official_mtm_price = candle_state.market_price
                         await recompute_stock_market_metrics(
                             session, game=game, stock=st, ref_row=ref, now=now,
-                            quote_anchor=None, sync_history=False,
+                            quote_anchor=candle_state.market_price, sync_history=False,
                             trade_aggregates=trade_aggregates,
                             dataset_backed=st.id in mapped_stock_ids,
                         )
@@ -649,7 +663,7 @@ class BackgroundEngineLoops:
                         # it reads the quote the tick just published -- so the gate
                         # was the bug.
                         fills = await process_scenario_open_orders(
-                            session, game=game, stock=st, now=now
+                            session, game=game, stock=st, now=now, lock_held=True
                         )
                         if self.metrics.leader:
                             t = mark("resting_match", t)
@@ -668,22 +682,6 @@ class BackgroundEngineLoops:
                                     reason="WORKER_FILL",
                                 )
 
-                        # Authoritative 10 s candle playback. The workbook row (or the
-                        # seeded scenario bar) is the source OHLC; the provisional
-                        # candle is recomputed from the same clock on every tick, so a
-                        # restart cannot skip or duplicate a candle.
-                        candle_state = await playback_stock(
-                            session,
-                            game=game,
-                            stock=st,
-                            elapsed_sec=market_sec,
-                            now=now,
-                            reference_row=ref,
-                            # This transaction holds every instrument's advisory lock
-                            # already (see the lock-order block above), so the replay
-                            # must not pay five more round trips to take them again.
-                            lock_held=True,
-                        )
                         if self.metrics.leader:
                             t = mark("replay", t)
                         # --- replay diagnostics (P7) -------------------------------
@@ -922,6 +920,8 @@ class BackgroundEngineLoops:
             trade_payload = {
                 "id": str(fill.id), "trade_seq": fill.trade_seq, "symbol": symbol,
                 "price": str(fill.price), "quantity": fill.quantity,
+                "replay_sequence_no": fill.replay_sequence_no,
+                "replay_price": str(fill.replay_price) if fill.replay_price is not None else None,
                 "notional_value": str(fill.notional_value),
                 "aggressor_side": fill.aggressor_side,
                 "liquidity_source": "SIMULATED",

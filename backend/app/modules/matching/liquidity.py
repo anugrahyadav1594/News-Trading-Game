@@ -1,50 +1,8 @@
-"""Deterministic close-liquidity policy.
+"""Replay-priced close policy with a fail-closed dealer quote gate.
 
-The brief asks for one thing the engine previously left implicit: *who* fills a
-square-off, *how much* of it, and *at what price* -- decided by published rules
-rather than by whatever the order book happened to contain when the request
-arrived.
-
-Why this exists
----------------
-A close is an IOC order. Before this module, an unfilled remainder cancelled with
-``NO_OPPOSITE_LIQUIDITY_WITHIN_COLLAR``: an honest but *unpredictable* outcome,
-because the participant's own fills are the only resting liquidity in a
-player-vs-player book. A participant holding a 5,000-share position in a quiet
-instrument could therefore be unable to square off at any price, with no way to
-know beforehand how much would clear.
-
-The policy below is deterministic and depends only on the authoritative quote and
-the position quantity -- never on elapsed wall-clock time, participant count, or
-any random source. It is therefore identical on a retry, identical for a preview
-(``GET .../square-off/quote``) and the execution that follows it, and identical
-on every replica that has the same quote.
-
-Policy (published, versioned)
------------------------------
-1. **A close is always fully filled.** Every instrument in the game is quoted by
-   the same dealer that fills ordinary market orders, and that dealer absorbs the
-   whole requested quantity in one print at the current touch. ``100 %`` fill is
-   the guaranteed floor, not a lucky outcome.
-2. **Price is the touch.** A long is sold at ``best_bid``; a short is bought back
-   at ``best_ask``. If the quote is missing or crossed, the close falls back to
-   the reference price and the result is flagged ``QUOTE_DEGRADED`` so the caller
-   can surface it instead of pretending the print was clean.
-3. **A stale quote is caught, not obeyed.** The touch is normally the right
-   price and is used as-is: clamping an ordinary bid to the reference would rob a
-   seller of the spread they legitimately crossed. Only a deviation *beyond*
-   ``STALE_QUOTE_TOLERANCE_PCT`` is treated as a stale quote, and then the price
-   is pulled back to the reference and reported as
-   ``PRICE_CLAMPED_TO_REFERENCE``.
-4. **The policy never mutates the position.** It reports what will happen. The
-   execution itself still goes through the ordinary matching engine, with its own
-   ledger writes, so no second accounting path exists.
-
-Why policy constants and not settings
--------------------------------------
-The fill guarantee and the price rule are *product* semantics: a participant's
-receipt must mean the same thing in every deployment. They are module constants so
-that a misconfigured environment cannot quietly make square-off non-deterministic.
+A valid market close uses the exact forming candle close, without tick rounding
+or a price clamp. Missing, crossed or stale dealer quotes refuse the close.
+The decision is indicative; execution resolves the replay again under the lock.
 """
 
 from __future__ import annotations
@@ -52,8 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-POLICY_NAME = "DETERMINISTIC_FULL_FILL_AT_TOUCH"
-POLICY_VERSION = 1
+POLICY_NAME = "REPLAY_PRICE_WITH_DEALER_GATE"
+POLICY_VERSION = 2
 
 #: The engine's dealer absorbs every close in one print. This is the published
 #: guarantee, not a measurement.
@@ -72,7 +30,6 @@ REASON_OK = "OK"
 REASON_QUOTE_MISSING = "QUOTE_MISSING"
 REASON_CROSSED_BOOK = "CROSSED_BOOK"
 REASON_QUOTE_DEGRADED = "QUOTE_DEGRADED"
-REASON_PRICE_CLAMPED_TO_REFERENCE = "PRICE_CLAMPED_TO_REFERENCE"
 REASON_NO_POSITION = "NO_OPEN_POSITION"
 
 
@@ -130,7 +87,7 @@ class CloseLiquidityDecision:
             "price_basis": self.price_basis,
             "best_bid": str(self.best_bid) if self.best_bid is not None else None,
             "best_ask": str(self.best_ask) if self.best_ask is not None else None,
-            "reference_price": (
+            "market_price": (
                 str(self.reference_price) if self.reference_price is not None else None
             ),
             "fully_fillable": self.fully_fillable,
@@ -148,105 +105,30 @@ def decide_close_liquidity(
     reference_price: Decimal | None,
     tick: Decimal,
 ) -> CloseLiquidityDecision:
-    """Apply the published policy. Pure: no session, no clock, no randomness."""
+    """Price a close at replay, refusing invalid dealer quotes rather than clamping."""
     side_norm = (side or "").strip().upper()
-    if quantity <= 0:
-        return CloseLiquidityDecision(
-            side=side_norm,
-            requested_quantity=0,
-            reasons=(REASON_NO_POSITION,),
-            price_basis="NONE",
-        )
-
-    reasons: list[str] = []
-    warnings: list[str] = []
-    reference = Decimal(reference_price) if reference_price is not None else None
     bid = Decimal(best_bid) if best_bid is not None else None
     ask = Decimal(best_ask) if best_ask is not None else None
-
-    if side_norm == "LONG":
-        touch = bid
-        basis = "BEST_BID"
-    elif side_norm == "SHORT":
-        touch = ask
-        basis = "BEST_ASK"
+    replay = Decimal(reference_price) if reference_price is not None else None
+    reason = None
+    if quantity <= 0 or side_norm not in ("LONG", "SHORT"):
+        reason = REASON_NO_POSITION
+    elif replay is None or replay <= 0 or bid is None or ask is None or bid <= 0 or ask <= 0:
+        reason = REASON_QUOTE_MISSING
+    elif bid - ask > tick * CROSSED_BOOK_TOLERANCE_TICKS:
+        reason = REASON_CROSSED_BOOK
     else:
-        return CloseLiquidityDecision(
-            side=side_norm,
-            requested_quantity=quantity,
-            expected_fill_quantity=0,
-            expected_remaining_quantity=quantity,
-            price_basis="NONE",
-            reasons=(REASON_NO_POSITION,),
-            warnings=(f"Unknown position side {side_norm!r}; no close is possible.",),
-        )
-
-    if touch is None or touch <= 0:
-        reasons.append(REASON_QUOTE_MISSING)
-        warnings.append("The instrument has no usable quote; the reference price is used.")
-        touch = reference
-        basis = "REFERENCE_FALLBACK"
-        if touch is not None and touch > 0:
-            reasons.append(REASON_QUOTE_DEGRADED)
-
-    if bid is not None and ask is not None and bid > 0 and ask > 0 and bid > ask:
-        tolerance = tick * Decimal(CROSSED_BOOK_TOLERANCE_TICKS)
-        if (bid - ask) > tolerance:
-            reasons.append(REASON_CROSSED_BOOK)
-            warnings.append(
-                "The quote is crossed beyond one tick; the close is priced at the reference."
-            )
-            touch = reference if reference is not None and reference > 0 else touch
-            basis = "REFERENCE_FALLBACK"
-
-    if touch is None or touch <= 0:
-        # Nothing to price against. Be explicit rather than inventing a number.
-        return CloseLiquidityDecision(
-            side=side_norm,
-            requested_quantity=quantity,
-            expected_fill_quantity=0,
-            expected_remaining_quantity=quantity,
-            price=None,
-            price_basis="NONE",
-            best_bid=bid,
-            best_ask=ask,
-            reference_price=reference,
-            reasons=tuple(dict.fromkeys(reasons + [REASON_QUOTE_MISSING])),
-            warnings=tuple(warnings),
-        )
-
-    price = tick_align(touch, tick, floor=(side_norm == "LONG"))
-
-    # Point 3 of the policy: catch a STALE quote, but never claw back a price the
-    # participant legitimately crossed. Deviation is measured against the immutable
-    # source price, so it is a property of the quote and not of the participant.
-    if reference is not None and reference > 0:
-        deviation_pct = abs(price - reference) / reference * Decimal("100")
-        if deviation_pct > STALE_QUOTE_TOLERANCE_PCT:
-            price = tick_align(reference, tick, floor=(side_norm == "LONG"))
-            basis = f"{basis}+CLAMPED_STALE"
-            reasons.append(REASON_PRICE_CLAMPED_TO_REFERENCE)
-            warnings.append(
-                f"The quote sat {deviation_pct:.2f}% away from the reference price and was "
-                f"treated as stale; the close is priced at the reference."
-            )
-
-    # Point 1: the dealer absorbs the whole close in one print.
-    fill = quantity
-    remaining = quantity - fill
-    if not reasons:
-        reasons.append(REASON_OK)
-
+        dealer_side = bid if side_norm == "LONG" else ask
+        if abs(dealer_side - replay) / replay * Decimal("100") > STALE_QUOTE_TOLERANCE_PCT:
+            reason = "STALE_QUOTE"
+    fill = quantity if reason is None else 0
     return CloseLiquidityDecision(
-        side=side_norm,
-        requested_quantity=quantity,
+        side=side_norm, requested_quantity=max(quantity, 0),
         expected_fill_quantity=fill,
-        expected_remaining_quantity=remaining,
-        price=price,
-        price_basis=basis,
-        best_bid=bid,
-        best_ask=ask,
-        reference_price=reference,
-        reasons=tuple(dict.fromkeys(reasons)),
-        warnings=tuple(warnings),
+        expected_remaining_quantity=max(quantity, 0) - fill,
+        price=replay if fill else None,
+        price_basis="REPLAY" if fill else "NONE",
+        best_bid=bid, best_ask=ask, reference_price=replay,
+        reasons=(reason or REASON_OK,),
+        warnings=((f"Close unavailable: {reason}.",) if reason else ()),
     )

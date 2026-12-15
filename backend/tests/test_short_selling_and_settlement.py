@@ -137,7 +137,7 @@ async def _live_quote(session, game, symbol: str, *, side: str) -> Decimal:
     )
     # Exactly what the market-data worker does each tick: the replay OWNS the
     # reference price, so publish it before asking for a quote.
-    ref.fundamental_ref_price = state.impact.reference_price
+    ref.fundamental_ref_price = state.market_price
     await recompute_stock_market_metrics(
         session, game=game_row, stock=stock, ref_row=ref, now=now
     )

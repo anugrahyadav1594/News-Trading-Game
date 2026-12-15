@@ -67,6 +67,7 @@ async def _notify_after_order_change(
     order_resp: OrderResponse,
     trades: list,
     affected_pids: set[uuid.UUID],
+    record_sync_events: bool = True,
 ) -> None:
     game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one()
     clock = compute_clock_state(game)
@@ -93,6 +94,8 @@ async def _notify_after_order_change(
                 "trade_seq": tr.trade_seq,
                 "symbol": symbol,
                 "price": str(to_dec(tr.price)),
+                "replay_sequence_no": tr.replay_sequence_no,
+                "replay_price": str(tr.replay_price) if tr.replay_price is not None else None,
                 "quantity": tr.quantity,
                 "notional_value": str(to_dec(tr.notional_value)),
                 "aggressor_side": tr.aggressor_side,
@@ -105,13 +108,14 @@ async def _notify_after_order_change(
     # snapshot rather than a handful of aggregates, so the client can apply it
     # atomically and reject an older frame. The snapshot is published through the
     # durable outbox below, after this transaction commits.
-    for pid in affected_pids:
-        await record_account_change(
-            session,
-            game_id=game_id,
-            participant_id=pid,
-            reason="ORDER_FILL",
-        )
+    if record_sync_events:
+        for pid in affected_pids:
+            await record_account_change(
+                session,
+                game_id=game_id,
+                participant_id=pid,
+                reason="ORDER_FILL",
+            )
     await publish_pending_account_syncs(
         session,
         game_id=game_id,
@@ -438,6 +442,7 @@ async def api_square_off(
             order_resp=result.order,
             trades=result.trades,
             affected_pids={seat.id},
+            record_sync_events=False,
         )
     return result.as_payload()
 
@@ -523,6 +528,8 @@ async def api_my_trade_history(
             "side": ex.side,
             "quantity": ex.quantity,
             "price": str(to_dec(ex.price)),
+            "replay_sequence_no": ex.replay_sequence_no,
+            "replay_price": str(ex.replay_price) if ex.replay_price is not None else None,
             "gross_amount": str(to_dec(ex.gross_amount)),
             "fee_amount": str(to_dec(ex.fee_amount)),
             "realized_pnl_delta": str(to_dec(ex.realized_pnl_delta)),

@@ -174,15 +174,10 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
             assert first_read.market_price > 0
             # Replay never fabricates a trade: the last traded price is untouched.
             assert ref.last_traded_price == opening_ltp
-            # With no participant executions the live price carries no impact. It is
-            # the reference snapped to the instrument tick, so it may differ from the
-            # raw source close by less than one tick -- never by an impact term.
-            drift = abs(first_read.live_price - first_read.market_price)
-            assert drift <= Decimal(str(first_stock.tick_size)), (
-                f"live price moved {drift} from the reference with no fills"
-            )
-            assert first_read.impact is not None
-            assert Decimal(str(first_read.impact.impact_fraction)) == 0
+            # The forming close is the one market price, without an overlay.
+            assert first_read.market_price == Decimal(str(first_read.current["close"]))
+            assert "live_price" not in first_read.current
+            assert "impact" not in first_read.current
 
     for window in ("1m", "5m"):
         recent = await api_client.get(
@@ -243,17 +238,12 @@ async def test_player_journey_randomized_allocation_live_market_and_rbac(api_cli
             ).with_for_update())).scalar_one()
             scenario_quote.best_bid = resting_limit - scenario_stock.tick_size
             scenario_quote.best_ask = resting_limit
-            # The quote policy validates a dealer quote against the tape reference: a
-            # quote far from the reference is treated as stale and cannot print. The
-            # resting limit was set at 50% of the opening tape, so the tape must have
-            # moved to that price for the quote to be a live one. Move the reference
-            # with the quote -- which is what a real 50% move would be -- rather than
-            # leaving a synthetic quote that the policy would (correctly) refuse.
+            # A forged reference/quote cannot override the replay candle.
             scenario_quote.fundamental_ref_price = resting_limit
             fills = await process_scenario_open_orders(session, game=scenario_game,
                 stock=scenario_stock, now=datetime.now(timezone.utc))
-            assert any(fill.order_id == uuid.UUID(resting.json()["id"]) and fill.price == resting_limit
-                       for fill in fills)
+            assert all(fill.order_id != uuid.UUID(resting.json()["id"]) for fill in fills)
+
 
     portfolio = await api_client.get(f"/api/v1/games/{game_id}/portfolio", headers=player_headers)
     assert portfolio.status_code == 200, portfolio.text

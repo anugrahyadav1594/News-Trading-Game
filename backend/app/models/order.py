@@ -147,6 +147,8 @@ class Trade(Base):
     aggressor_side: Mapped[str] = mapped_column(String(8), nullable=False)
 
     price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    replay_sequence_no: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    replay_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
     quantity: Mapped[int] = mapped_column(BigInteger, nullable=False)
     notional_value: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -171,6 +173,8 @@ class OrderExecution(Base):
     intent: Mapped[str] = mapped_column(String(32), nullable=False)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    replay_sequence_no: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    replay_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
     quantity: Mapped[int] = mapped_column(BigInteger, nullable=False)
     gross_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     fee_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal("0.0000"))

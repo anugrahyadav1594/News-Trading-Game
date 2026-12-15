@@ -186,21 +186,6 @@ export interface GameSummary {
   clock: ClockInfo;
 }
 
-/** Participant-driven live price overlay (reference + bounded flow impact). */
-export interface MarketImpact {
-  reference_price: string;
-  live_price: string;
-  net_executed_quantity: string;
-  normalised_imbalance: number;
-  impact_alpha: string;
-  impact_fraction: number;
-  impact_pct: number;
-  executed_buy_quantity: string;
-  executed_sell_quantity: string;
-  reference_flow_quantity: string;
-  decay_half_life_sec: number;
-}
-
 /** Sequential replay position, derived from the authoritative clock. */
 export interface ReplayPosition {
   state: "REPLAYING" | "EXHAUSTED" | "NOT_STARTED";
@@ -231,17 +216,8 @@ export interface StockMarketItem {
   /** Last traded price — present only after a real execution. */
   last_traded_price: string | null;
   has_trades?: boolean;
-  /**
-   * Executable live price: the historical reference plus participant impact.
-   * This is what the order book, fills and valuation use.
-   */
+  /** Current forming-candle close from the replay. */
   market_price?: string;
-  /** Immutable historical reference price for the same instant (no impact). */
-  reference_price?: string;
-  /** Same as market_price; named explicitly for the overlay on the chart. */
-  live_price?: string;
-  /** Participant order-flow inputs behind the live price. */
-  impact?: MarketImpact | null;
   /** Sequential replay position for the instrument. */
   replay?: ReplayPosition | null;
   /** Opening price of the candle currently on the tape. */

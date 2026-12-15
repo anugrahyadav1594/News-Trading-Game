@@ -453,14 +453,20 @@ async def place_order(
     now = datetime.now(timezone.utc)
     # Expire any stale GTD orders on this stock before matching
     await expire_stale_orders_for_stock(session, game=game, stock=stock, pool=pool, now=now)
-    # An order that already carries a promised price must be filled against the
-    # quote that promise was computed from, so publishing is held for its duration
-    # (see ``matching/promised_book.py``). Every other order re-prices off the tape
-    # exactly as before.
-    if hold_quote_publication or quote_publication_suspended(game_id, stock.id):
-        suspend_quote_publication(game_id, stock.id)
-    else:
-        await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref_row, now=now)
+    # Resolve the forming close under the matching lock for every submission.
+    # A promised quote can be stale; it must never override the current replay.
+    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    tape = await playback_stock(
+        session, game=game, stock=stock,
+        elapsed_sec=market_elapsed_seconds(game, now), now=now,
+        reference_row=ref_row, persist=False,
+    )
+    ref_row.fundamental_ref_price = tape.market_price
+    ref_row.official_mtm_price = tape.market_price
+    await recompute_stock_market_metrics(
+        session, game=game, stock=stock, ref_row=ref_row, now=now,
+        quote_anchor=tape.market_price,
+    )
 
     limit_px: Decimal | None = None
     collar_px: Decimal | None = None
@@ -788,8 +794,13 @@ async def place_order(
             resting.updated_at = now
             continue
 
+        # Exact prices on both legs must agree: a balanced trade cannot settle
+        # two different submitted limits without inventing or destroying cash.
+        from app.modules.matching.replay_pricing import participant_price
+        exec_price = participant_price(order, resting, tape.market_price)
+        if exec_price is None:
+            continue
         fill_qty = min(order.remaining_quantity, resting.remaining_quantity)
-        exec_price = to_dec(resting.limit_price)  # Always execute at resting order's price!
         # ---- the one invariant that must hold on the participant route too -----
         #
         # The book query already bounds each side (a BUY only meets a resting SELL
@@ -803,8 +814,8 @@ async def place_order(
         # limit invariant, which no counterparty can waive.
         from app.modules.scenarios.exchange import ROUTE_PARTICIPANT, assert_limit_integrity
 
-        assert_limit_integrity(order=order, execution_price=exec_price, route=ROUTE_PARTICIPANT)
-        assert_limit_integrity(order=resting, execution_price=exec_price, route=ROUTE_PARTICIPANT)
+        assert_limit_integrity(order=order, execution_price=exec_price, route=ROUTE_PARTICIPANT, reference_price=tape.market_price)
+        assert_limit_integrity(order=resting, execution_price=exec_price, route=ROUTE_PARTICIPANT, reference_price=tape.market_price)
         gross_val = to_dec(exec_price * Decimal(fill_qty))
 
         buy_order = order if side == OrderSide.BUY.value else resting
@@ -860,6 +871,8 @@ async def place_order(
             seller_participant_id=seller_pid,
             aggressor_side=side,
             price=exec_price,
+            replay_price=tape.market_price,
+            replay_sequence_no=tape.sequence_no,
             quantity=fill_qty,
             notional_value=gross_val,
             executed_at=now,
@@ -1149,6 +1162,8 @@ async def place_order(
                 intent=buy_order.intent,
                 side=OrderSide.BUY.value,
                 price=exec_price,
+                replay_price=tape.market_price,
+                replay_sequence_no=tape.sequence_no,
                 quantity=fill_qty,
                 gross_amount=gross_val,
                 fee_amount=buyer_fee,
@@ -1168,6 +1183,8 @@ async def place_order(
                 intent=sell_order.intent,
                 side=OrderSide.SELL.value,
                 price=exec_price,
+                replay_price=tape.market_price,
+                replay_sequence_no=tape.sequence_no,
                 quantity=fill_qty,
                 gross_amount=gross_val,
                 fee_amount=seller_fee,

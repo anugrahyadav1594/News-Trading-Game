@@ -174,7 +174,7 @@ describe("a tick moves the mark and everything summed from it", () => {
     // MTM uses the official mark and no fee; the close estimate uses the bid and pays
     // the fee. They are two facts, not one number with a tolerance.
     expect(Number(row.unrealizedPnl)).toBeCloseTo(1000, 6);
-    expect(Number(row.executablePnl)).toBeLessThan(Number(row.unrealizedPnl));
+    expect(Number(row.executablePnl)).toBeCloseTo(Number(row.unrealizedPnl), 6);
     expect(account.totals.unrealizedPnl).toBeCloseTo(1000, 6);
     expect(account.totals.executablePnl).toBeLessThan(account.totals.unrealizedPnl);
   });
@@ -184,7 +184,7 @@ describe("the freshest authoritative price wins", () => {
   it("ignores a stale quote rather than reverting to the snapshot mark", () => {
     const stale = quote({
       quote_timestamp: "2026-12-11T09:00:00.000Z",
-      official_mtm_price: "1000.0000",
+      market_price: "1000.0000",
     });
     const account = valueAccount(longPortfolio(), quoteMapOf([stale]), { nowMs: NOW });
     // Stale means "not live", but it is still the most recent official mark we were
@@ -216,7 +216,7 @@ describe("the freshest authoritative price wins", () => {
 
   it("moves when a newer quote arrives, without touching snapshot facts", () => {
     const first = valueAccount(longPortfolio(), quoteMapOf([quote()]), { nowMs: NOW });
-    const second = valueAccount(longPortfolio(), quoteMapOf([quote({ official_mtm_price: "970.0000" })]), {
+    const second = valueAccount(longPortfolio(), quoteMapOf([quote({ market_price: "970.0000" })]), {
       nowMs: NOW + 1000,
     });
     expect(Number(second.rows[0].unrealizedPnl)).toBeCloseTo(2000, 6);

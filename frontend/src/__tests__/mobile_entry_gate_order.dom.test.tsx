@@ -28,7 +28,11 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 
+// These tests do not exercise chart rendering or network requests.
+vi.mock("../components/MarketLineChart", () => ({ MarketLineChart: () => null }));
+
 import EntryGatePage from "../app/page";
+import { exchangeApi } from "../lib/api";
 import TradingTerminalPage from "../app/terminal/page";
 import { useAuthStore } from "../store/authStore";
 import { resetViewport, setViewportWidth, VIEWPORTS } from "./helpers/viewport";
@@ -49,6 +53,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  vi.spyOn(exchangeApi, "listGames").mockResolvedValue({ games: [] } as never);
   setViewportWidth(VIEWPORTS.phone);
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -63,6 +68,7 @@ afterEach(() => {
   document.body.innerHTML = "";
   resetViewport();
   push.mockClear();
+  vi.restoreAllMocks();
 });
 
 const render = () => act(() => root.render(<EntryGatePage />));

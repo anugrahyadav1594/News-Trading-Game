@@ -290,13 +290,12 @@ def square_off_client_order_id(
     reproduces the key exactly. A new lifecycle always has a later anchor, so it
     can never collide with the previous close.
     """
-    base = (
-        f"SQOFF-{game_id.hex[:8]}-{participant_id.hex[:8]}-{stock_id.hex[:8]}-{side}-{quantity}"
-    )
-    # Anchor 0 is the "no position history" case (a legacy row with no fills at
-    # all). It is kept out of the suffix so these keys stay byte-identical to the
-    # ones earlier versions produced, which keeps any in-flight retry valid.
-    return base if lifecycle_anchor <= 0 else f"{base}-L{int(lifecycle_anchor)}"
+    identity = f"SQOFF-{game_id.hex[:8]}-{participant_id.hex[:8]}-{stock_id.hex[:8]}-{side}"
+    # Quantity changes during a partial close; it cannot identify the lifecycle.
+    # Preserve the legacy format for rows without a lifecycle ledger entry.
+    if lifecycle_anchor <= 0:
+        return f"{identity}-{quantity}"
+    return f"{identity}-L{int(lifecycle_anchor)}"
 
 
 def _tick_for(stock) -> Decimal:
@@ -313,33 +312,29 @@ async def lifecycle_anchor_for(
     stock_id: uuid.UUID,
     side: str,
 ) -> int:
-    """Sequence number of the latest execution that opened quantity on ``side``.
+    """Ledger identity of the latest zero-to-positive position transition.
 
-    A LONG book is opened by a BUY_LONG fill and a SHORT book by a SHORT_SELL
-    fill; these are the only two events that start a new lifecycle. The anchor is
-    read from ``order_executions`` (the immutable per-fill record) rather than from
-    an order's mutable status, so a partially filled opening order still yields a
-    stable value and a closed-and-reopened position always yields a new one.
-
-    Returns 0 when there is no such execution, which is only possible for a
-    position seeded without a fill (legacy/demo allocation); those keys fall back
-    to the pre-lifecycle format.
+    Additional opening fills do not change the lifecycle identity. Ledger ids are
+    durable and the position rows are locked by the caller during mutations.
     """
-    opening_intent = (
-        OrderIntent.BUY_LONG.value if (side or "").upper() == "LONG" else OrderIntent.SHORT_SELL.value
-    )
-    value = (
-        await session.execute(
-            select(func.max(Order.sequence_num))
-            .join(OrderExecution, OrderExecution.order_id == Order.id)
-            .where(
-                OrderExecution.game_participant_id == participant_id,
-                OrderExecution.stock_id == stock_id,
-                OrderExecution.intent == opening_intent,
-            )
+    from app.models.ledger import ShareLedgerEntry
+
+    if (side or "").upper() == "LONG":
+        after = ShareLedgerEntry.long_available_after + ShareLedgerEntry.long_reserved_after
+        delta = ShareLedgerEntry.delta_long_available + ShareLedgerEntry.delta_long_reserved
+    else:
+        after = ShareLedgerEntry.short_borrowed_after
+        delta = ShareLedgerEntry.delta_short_borrowed
+    value = (await session.execute(
+        select(func.max(ShareLedgerEntry.id)).where(
+            ShareLedgerEntry.game_participant_id == participant_id,
+            ShareLedgerEntry.stock_id == stock_id,
+            after > 0,
+            after - delta == 0,
         )
-    ).scalar_one_or_none()
+    )).scalar_one_or_none()
     return int(value) if value is not None else 0
+
 
 
 async def _load_position(session: AsyncSession, *, participant_id: uuid.UUID, stock_id: uuid.UUID):
@@ -604,30 +599,25 @@ async def square_off_position(
         raise OrderValidationError("A symbol is required to square off a position.")
 
     game = (
-        await session.execute(select(Game).where(Game.id == game_id).with_for_update())
+        await session.execute(select(Game).where(Game.id == game_id).with_for_update(read=True))
     ).scalar_one_or_none()
     if game is None:
         raise ResourceNotFoundError("Game not found.")
 
-    # The instrument row is taken FOR UPDATE here, before any position row, so the
-    # canonical lock order (game -> stock -> portfolio -> holding -> short -> pool)
-    # holds. It previously read the stock without a row lock and only then took the
-    # advisory matching lock, which let another transaction lock the holding first
-    # and then wait on this instrument -- the classic ABBA deadlock. Taking the row
-    # lock up front makes the order the same in every path that closes or opens.
+    # Match the submit/worker lock order: discover the stock, take the
+    # instrument advisory lock, then lock its row. Reversing those two locks
+    # can deadlock against the worker, which takes advisory locks first.
     stock = (
         await session.execute(
-            select(Stock)
-            .where(Stock.game_id == game_id, Stock.symbol == symbol_norm)
-            .with_for_update()
+            select(Stock).where(Stock.game_id == game_id, Stock.symbol == symbol_norm)
         )
     ).scalar_one_or_none()
     if stock is None:
         raise ResourceNotFoundError(f"Stock '{symbol_norm}' does not exist in this game.")
-
-    # Serialise against order submission/matching on this instrument before reading
-    # any position row, so a concurrent fill cannot change the quantity underneath us.
     await acquire_stock_matching_lock(session, game_id, stock.id)
+    stock = (await session.execute(
+        select(Stock).where(Stock.id == stock.id).with_for_update()
+    )).scalar_one()
 
     seat = (
         await session.execute(
@@ -844,6 +834,13 @@ async def square_off_position(
         )
     ).scalar_one_or_none()
 
+    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    quote_now = datetime.now(timezone.utc)
+    tape = await playback_stock(
+        session, game=game, stock=stock, elapsed_sec=market_elapsed_seconds(game, quote_now),
+        now=quote_now, reference_row=ref_row, persist=False,
+    )
+
     # One published quote, read under the instrument lock. The policy, the promise
     # recorded on the order and the receipt all come from this single snapshot, so
     # the number the participant is shown is the number the order carries.
@@ -869,11 +866,7 @@ async def square_off_position(
             if ref_row is not None and ref_row.best_ask is not None
             else None
         ),
-        reference_price=(
-            to_dec(ref_row.fundamental_ref_price)
-            if ref_row is not None and ref_row.fundamental_ref_price is not None
-            else None
-        ),
+        reference_price=tape.market_price,
         tick=_tick_for(stock),
     )
 
@@ -1041,6 +1034,14 @@ async def square_off_position(
         average_price=exec_price, realized_pnl=realized,
     )
 
+    # The durable account-sync outbox is part of the financial transaction;
+    # it rolls back if the close rolls back and is published only after commit.
+    from app.modules.accounting.sync import record_account_change
+    for affected_id in set(_affected) | {participant_id}:
+        await record_account_change(
+            session, game_id=game_id, participant_id=affected_id, reason="SQUARE_OFF",
+        )
+
     return SquareOffResult(
         symbol=symbol_norm,
         side=label,
@@ -1188,12 +1189,18 @@ async def quote_square_off(
         position_id=position_id,
     )
 
+    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    quote_now = datetime.now(timezone.utc)
+    tape = await playback_stock(
+        session, game=game, stock=stock, elapsed_sec=market_elapsed_seconds(game, quote_now),
+        now=quote_now, reference_row=ref_row, persist=False,
+    )
     best_bid = to_dec(ref_row.best_bid) if ref_row is not None and ref_row.best_bid is not None else None
     best_ask = to_dec(ref_row.best_ask) if ref_row is not None and ref_row.best_ask is not None else None
 
     # The official mark defines the MTM number; the touch defines the executable
     # one. They are reported side by side and never substituted for each other.
-    mark_price = to_dec(ref_row.official_mtm_price) if ref_row is not None else ZERO
+    mark_price = tape.market_price
     if label == "LONG":
         closing_side, intent, quantity = OrderSide.SELL.value, OrderIntent.SELL_LONG.value, long_qty
         estimated = best_bid
@@ -1215,11 +1222,7 @@ async def quote_square_off(
         quantity=quantity,
         best_bid=best_bid,
         best_ask=best_ask,
-        reference_price=(
-            to_dec(ref_row.fundamental_ref_price)
-            if ref_row is not None and ref_row.fundamental_ref_price is not None
-            else None
-        ),
+        reference_price=tape.market_price,
         tick=_tick_for(stock),
     )
     # The executable (pre-fee) P&L at the policy price -- the number the dialog

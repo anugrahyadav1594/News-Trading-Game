@@ -241,3 +241,36 @@ async def test_the_fill_price_is_the_tape_price_plus_only_the_dealer_spread(db_s
     # The anchor really is the file, not the placeholder the game was created with.
     assert first_record_open != Decimal("1000.0000")
     assert first_record_close != Decimal("1000.0000")
+
+@pytest.mark.asyncio
+async def test_exact_limit_and_execution_replay_provenance(db_session):
+    from app.models.order import OrderExecution
+    from app.modules.matching.schemas import PlaceOrderRequest
+    from app.modules.matching.service import place_order
+    from app.modules.market_data.playback import market_elapsed_seconds
+
+    async with db_session.begin():
+        game, _admin, seat, _started = await _csv_only_game(db_session, "limitprov")
+        stock = (await db_session.execute(
+            select(Stock).where(Stock.game_id == game.id, Stock.symbol == "INFY")
+        )).scalar_one()
+        now = datetime.now(timezone.utc)
+        tape = await playback_stock(db_session, game=game, stock=stock,
+                                    elapsed_sec=market_elapsed_seconds(game, now), now=now,
+                                    persist=False)
+        # A well-marketable tick-aligned limit deliberately differs from the tape.
+        tick = Decimal(stock.tick_size)
+        limit = ((tape.market_price * Decimal("1.03") / tick).to_integral_value(rounding="ROUND_CEILING") * tick)
+        response, notices, _ = await place_order(
+            db_session, game_id=game.id, game_participant_id=seat.id,
+            req=PlaceOrderRequest(symbol="INFY", intent="BUY_LONG", price_type="LIMIT", quantity=1,
+                                  limit_price=limit),
+        )
+        assert response.status == "FILLED"
+        execution = (await db_session.execute(
+            select(OrderExecution).where(OrderExecution.order_id == response.id)
+        )).scalar_one()
+        assert execution.price == limit
+        assert execution.replay_price <= limit
+        assert execution.replay_sequence_no is not None
+        assert notices

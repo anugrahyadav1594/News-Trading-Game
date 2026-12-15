@@ -800,3 +800,48 @@ async def test_an_unexpected_square_off_error_is_structured_and_leaks_nothing(db
     # Nothing internal may reach the participant.
     for forbidden in ("SELECT", "player_portfolios", "Traceback", "sqlalchemy", "greenlet", "Boom"):
         assert forbidden not in body, f"{forbidden!r} leaked into the response"
+
+
+async def test_position_lifecycle_anchor_survives_additional_buy(db_session):
+    async with db_session.begin():
+        game, _, seats = await _make_game(db_session, n_players=1)
+        seat = seats[0]
+        stock = await _stock(db_session, game, "RELIANCE")
+        await _publish_quotes(db_session, game)
+        before = await lifecycle_anchor_for(db_session, participant_id=seat.id, stock_id=stock.id, side="LONG")
+        assert before > 0
+        await _buy(db_session, game, seat, stock, 1)
+        after = await lifecycle_anchor_for(db_session, participant_id=seat.id, stock_id=stock.id, side="LONG")
+        assert before == after
+
+
+async def test_square_off_outbox_rolls_back_with_the_close(db_session):
+    from app.models.sync import PortfolioSyncEvent
+
+    async with db_session.begin():
+        game, _, seats = await _make_game(db_session, n_players=1)
+        seat = seats[0]
+        stock = await _stock(db_session, game, "RELIANCE")
+        await _publish_quotes(db_session, game)
+        game_id, seat_id, stock_id = game.id, seat.id, stock.id
+        before = (await _holding(db_session, seat_id, stock_id)).available_shares
+        with pytest.raises(RuntimeError, match="rollback"):
+            async with db_session.begin_nested():
+                result = await square_off_position(
+                    db_session, game_id=game.id, participant_id=seat.id, symbol=stock.symbol,
+                )
+                assert result.filled_quantity == before
+                event = (await db_session.execute(select(PortfolioSyncEvent).where(
+                    PortfolioSyncEvent.game_id == game_id,
+                    PortfolioSyncEvent.game_participant_id == seat_id,
+                    PortfolioSyncEvent.reason == "SQUARE_OFF",
+                ))).scalar_one()
+                assert event is not None
+                raise RuntimeError("rollback")
+        count = (await db_session.execute(select(PortfolioSyncEvent).where(
+            PortfolioSyncEvent.game_id == game_id,
+            PortfolioSyncEvent.game_participant_id == seat_id,
+            PortfolioSyncEvent.reason == "SQUARE_OFF",
+        ))).scalars().all()
+        assert count == []
+        assert (await _holding(db_session, seat_id, stock_id)).available_shares == before

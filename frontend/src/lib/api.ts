@@ -9,7 +9,6 @@ import type {
   MarketDatasetListing,
   MarketDataSetSummary,
   MarketDataImportResult,
-  MarketImpact,
   MarketReconnectState,
   OrderAction,
   OrderBookDepth,
@@ -164,22 +163,7 @@ export function normalizeStock(
     short_position_limit: Number(st.short_limit_per_player ?? 500),
     exposure_profile: exposureOverride,
     last_traded_price: hasTrades && st.last_traded_price != null ? String(st.last_traded_price) : null,
-    market_price: String(st.market_price ?? st.official_mtm_price ?? "1000.0000"),
-    // Two independent representations from the server: the immutable historical
-    // reference and the live price with participant impact on top of it.
-    reference_price:
-      st.reference_price != null
-        ? String(st.reference_price)
-        : st.fundamental_ref_price != null
-          ? String(st.fundamental_ref_price)
-          : undefined,
-    live_price:
-      st.live_price != null
-        ? String(st.live_price)
-        : st.market_price != null
-          ? String(st.market_price)
-          : undefined,
-    impact: (st.impact as MarketImpact | null | undefined) ?? null,
+    market_price: st.market_price != null ? String(st.market_price) : undefined,
     replay: (st.replay as ReplayPosition | null | undefined) ?? null,
     candle_open: st.candle_open != null ? String(st.candle_open) : undefined,
     candle_sequence_no: st.candle_sequence_no != null ? Number(st.candle_sequence_no) : undefined,

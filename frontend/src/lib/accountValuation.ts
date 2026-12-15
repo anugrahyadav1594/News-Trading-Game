@@ -228,21 +228,16 @@ export function accountRows(
     const marketValue =
       live.longMarketValue ??
       (mark.markPrice != null ? money(num(mark.markPrice) * qty) : null);
-    const executablePrice = holding.executable_price ?? live.executablePrice;
-    const executablePnl =
-      holding.executable_pnl ??
-      live.executablePnl ??
-      (executablePrice != null ? money((num(executablePrice) - num(average)) * qty) : null);
-    const fee =
-      holding.estimated_close_fee ??
-      (feeRate > 0 && executablePrice != null
-        ? money(num(executablePrice) * qty * feeRate)
-        : null);
-    const netClose =
-      holding.estimated_net_close_pnl ??
-      (executablePnl != null && fee != null
-        ? money(num(executablePnl) - num(fee))
-        : executablePnl);
+    // A current replay quote supersedes the account snapshot's old estimate.
+    // A rejected quote gate remains unavailable rather than falling back silently.
+    const executablePrice = quote ? live.executablePrice : holding.executable_price ?? null;
+    const executablePnl = quote ? live.executablePnl : holding.executable_pnl ?? null;
+    const fee = quote
+      ? (executablePrice != null ? money(num(executablePrice) * qty * feeRate) : null)
+      : holding.estimated_close_fee ?? null;
+    const netClose = quote
+      ? (executablePnl != null && fee != null ? money(num(executablePnl) - num(fee)) : null)
+      : holding.estimated_net_close_pnl ?? null;
 
     rows.push({
       positionId: holding.position_id ?? null,
@@ -283,21 +278,16 @@ export function accountRows(
     const shortLiability =
       live.shortLiability ??
       (mark.markPrice != null ? money(num(mark.markPrice) * qty) : null);
-    const executablePrice = position.executable_price ?? live.executablePrice;
-    const executablePnl =
-      position.executable_pnl ??
-      live.executablePnl ??
-      (executablePrice != null ? money((num(average) - num(executablePrice)) * qty) : null);
-    const fee =
-      position.estimated_close_fee ??
-      (feeRate > 0 && executablePrice != null
-        ? money(num(executablePrice) * qty * feeRate)
-        : null);
-    const netClose =
-      position.estimated_net_close_pnl ??
-      (executablePnl != null && fee != null
-        ? money(num(executablePnl) - num(fee))
-        : executablePnl);
+    // A current replay quote supersedes the account snapshot's old estimate.
+    // A rejected quote gate remains unavailable rather than falling back silently.
+    const executablePrice = quote ? live.executablePrice : position.executable_price ?? null;
+    const executablePnl = quote ? live.executablePnl : position.executable_pnl ?? null;
+    const fee = quote
+      ? (executablePrice != null ? money(num(executablePrice) * qty * feeRate) : null)
+      : position.estimated_close_fee ?? null;
+    const netClose = quote
+      ? (executablePnl != null && fee != null ? money(num(executablePnl) - num(fee)) : null)
+      : position.estimated_net_close_pnl ?? null;
 
     rows.push({
       positionId: position.position_id ?? null,
@@ -433,7 +423,7 @@ export function markFor(
   quotes: ReadonlyMap<string, StockMarketItem> | null,
   symbol: string
 ): string | null {
-  return quotes?.get(symbol)?.official_mtm_price ?? null;
+  return quotes?.get(symbol)?.market_price ?? null;
 }
 
 export type { PositionRow };

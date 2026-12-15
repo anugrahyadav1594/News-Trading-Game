@@ -395,3 +395,35 @@ async def test_sell_without_a_position_record_is_still_a_short(db_session):
     )
     assert intent == "SHORT_SELL"
     assert available == 0
+
+
+@pytest.mark.asyncio
+async def test_all_long_shares_reserved_second_sell_does_not_open_short_or_lock_cash(db_session):
+    from app.models.portfolio import PlayerPortfolio
+
+    game, _admin, seats = await _make_game(db_session, seed_shares=20)
+    seat, stock = seats[0], await _stock(db_session, game)
+    await _publish_quotes(db_session, game)
+    portfolio = (await db_session.execute(select(PlayerPortfolio).where(
+        PlayerPortfolio.game_participant_id == seat.id
+    ))).scalar_one()
+    cash_before = Decimal(portfolio.available_cash)
+    margin_before = Decimal(portfolio.short_margin_locked)
+    first, _, _ = await place_order(
+        db_session, game_id=game.id, game_participant_id=seat.id,
+        req=PlaceOrderRequest(symbol=stock.symbol, action="SELL", price_type="LIMIT",
+                              quantity=20, limit_price=Decimal("5000.00")),
+    )
+    assert first.intent == "SELL_LONG" and first.status == "OPEN"
+    holding = await _holding(db_session, seat.id, stock.id)
+    assert holding.available_shares == 0 and holding.reserved_shares == 20
+    assert Decimal(portfolio.available_cash) == cash_before
+    assert Decimal(portfolio.short_margin_locked) == margin_before
+    with pytest.raises(SellExceedsLongPositionError):
+        await place_order(
+            db_session, game_id=game.id, game_participant_id=seat.id,
+            req=PlaceOrderRequest(symbol=stock.symbol, action="SELL", price_type="LIMIT",
+                                  quantity=1, limit_price=Decimal("5000.00")),
+        )
+    assert Decimal(portfolio.available_cash) == cash_before
+    assert Decimal(portfolio.short_margin_locked) == margin_before

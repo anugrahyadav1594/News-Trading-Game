@@ -40,3 +40,31 @@ Status: in progress. Branch `arena/acf763d9-news-trading-game`, base `a891f46`.
 4. WS4 — SELL_LONG never blocks cash (verified correct; add tests both engines + probe cleanup).
 5. WS5 — frontend cleanup.
 6. WS6 — tests + load test.
+
+## Latest implementation and remaining verification
+
+- In progress: forming close authority, replay provenance migration, exact-limit
+  dealer and conserved P2P pricing, market-priced square-off, lifecycle ledger
+  anchor, matching lock order and transactional square-off outbox.
+- P2P exact-limit caveat: incompatible leg prices are not matched; the dealer can
+  independently execute eligible orders. A single balanced trade cannot have two
+  different prices.
+- Frontend Vitest: 56 files / 1058 tests passed; TypeScript and Next build passed.
+- Load run: see `LOAD_TEST_REPLAY_CORRECTION.md`; measured before the last incremental
+  source edits, so rerun before release.
+- Backend sweep is not green. The following need expectation/fixture review, not
+  blind deletion: `test_crossed_book_no_invented_liquidity.py`,
+  `test_exchange_core.py`, `test_historical_replay_and_impact.py`,
+  `test_limit_order_acceptance.py`, `test_multiplayer_regression.py`,
+  `test_pnl_accounting_regressions.py`, `test_pnl_display_vs_execution.py`,
+  `test_price_moves_only_on_fills.py`, `test_resting_limit_tick_matching.py`,
+  `test_sell_limit_exploit.py`, `test_short_selling_and_settlement.py`,
+  `test_square_off.py`, `test_tick_partial_fill_and_races.py`,
+  `test_worker_fill_sync.py`, and the timed-out `test_tournament_scale_simulation.py`.
+  Several mutate a reference row while a replay-backed resolver now ignores it;
+  use an actual dataset and clock to exercise price movement instead.
+- Real multi-connection duplicate square-off stress passed for 2/25/50/100
+  concurrent calls: one order and execution per lifecycle. Still inspect
+  partial-close/retry and pre-upgrade idempotency keys. The worker
+  now takes the game lock before book locks to avoid an ABBA cycle; verify the
+  contention impact under simultaneous ticks and order submissions.

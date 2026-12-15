@@ -294,12 +294,10 @@ async def compute_participant_valuation(
             .where(MarketReferencePrice.game_id == game_id)
         )
     ).scalars().all()
-    symbols = {
-        st.id: st.symbol
-        for st in (
-            await session.execute(select(Stock).where(Stock.game_id == game_id))
-        ).scalars().all()
-    }
+    stocks = (await session.execute(select(Stock).where(Stock.game_id == game_id))).scalars().all()
+    symbols = {st.id: st.symbol for st in stocks}
+    ticks = {st.id: to_dec(st.tick_size) for st in stocks}
+    from app.modules.matching.liquidity import decide_close_liquidity
 
     # THE DATABASE MAP IS THE BASELINE; THE OVERRIDE ONLY REFINES IT.
     #
@@ -400,8 +398,11 @@ async def compute_participant_valuation(
         ref = ref_by_stock.get(h.stock_id)
         bid = to_dec(ref.best_bid) if ref is not None and ref.best_bid is not None else None
         ask = to_dec(ref.best_ask) if ref is not None and ref.best_ask is not None else None
-        # A long is closed by selling: the executable price is the bid.
-        exec_price = bid
+        # The dealer quote is a gate, never the price; use the replay mark.
+        exec_price = decide_close_liquidity(
+            side="LONG", quantity=total_long_qty, best_bid=bid, best_ask=ask,
+            reference_price=px, tick=ticks.get(h.stock_id, Decimal("0.05")),
+        ).price
         if exec_price is not None:
             gross = to_dec((exec_price - h.avg_entry_price) * Decimal(total_long_qty))
             fee = to_dec(exec_price * Decimal(total_long_qty) * fee_rate)
@@ -434,7 +435,7 @@ async def compute_participant_valuation(
                     quantity=total_long_qty,
                     avg_entry_price=to_dec(h.avg_entry_price),
                     mark_price=px,
-                    best_bid=None,
+                    best_bid=bid,
                     best_ask=ask,
                     executable_price=None,
                     unrealized_pnl=to_dec((px - h.avg_entry_price) * Decimal(total_long_qty)),
@@ -461,8 +462,10 @@ async def compute_participant_valuation(
         ref = ref_by_stock.get(sp.stock_id)
         bid = to_dec(ref.best_bid) if ref is not None and ref.best_bid is not None else None
         ask = to_dec(ref.best_ask) if ref is not None and ref.best_ask is not None else None
-        # A short is closed by buying back: the executable price is the ask.
-        exec_price = ask
+        exec_price = decide_close_liquidity(
+            side="SHORT", quantity=sp.borrowed_shares, best_bid=bid, best_ask=ask,
+            reference_price=px, tick=ticks.get(sp.stock_id, Decimal("0.05")),
+        ).price
         if exec_price is not None:
             gross = to_dec(
                 (to_dec(sp.weighted_avg_open_price) - exec_price) * Decimal(sp.borrowed_shares)
@@ -498,7 +501,7 @@ async def compute_participant_valuation(
                     avg_entry_price=to_dec(sp.weighted_avg_open_price),
                     mark_price=px,
                     best_bid=bid,
-                    best_ask=None,
+                    best_ask=ask,
                     executable_price=None,
                     unrealized_pnl=to_dec(sp.sale_proceeds_locked - liab),
                     executable_pnl=None,

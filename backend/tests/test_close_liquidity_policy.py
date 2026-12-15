@@ -15,7 +15,6 @@ from app.modules.matching.liquidity import (
     REASON_CROSSED_BOOK,
     REASON_NO_POSITION,
     REASON_OK,
-    REASON_PRICE_CLAMPED_TO_REFERENCE,
     REASON_QUOTE_MISSING,
     STALE_QUOTE_TOLERANCE_PCT,
     decide_close_liquidity,
@@ -54,8 +53,8 @@ def test_a_long_closes_in_full_at_the_bid():
     assert decision.expected_remaining_quantity == 0
     assert decision.fully_fillable is True
     # Sold where the buyers actually are.
-    assert decision.price == D("981.00")
-    assert decision.price_basis == "BEST_BID"
+    assert decision.price == D("980.10")
+    assert decision.price_basis == "REPLAY"
     assert REASON_OK in decision.reasons
 
 
@@ -64,7 +63,7 @@ def test_a_short_covers_in_full_at_the_ask():
     assert decision.expected_fill_quantity == 250
     assert decision.expected_remaining_quantity == 0
     assert decision.price == D("500.00")
-    assert decision.price_basis == "BEST_ASK"
+    assert decision.price_basis == "REPLAY"
 
 
 def test_the_guarantee_holds_for_a_large_position_in_a_quiet_book():
@@ -79,7 +78,7 @@ def test_the_guarantee_holds_for_a_large_position_in_a_quiet_book():
 def test_determinism_holds_across_repeated_calls():
     """Same inputs, same answer -- this is what makes a retry idempotent."""
     results = {decide("LONG", 40, bid="750.10", ask="750.15", ref="749.00").as_payload()["price"] for _ in range(50)}
-    assert results == {"750.10"}
+    assert results == {"749.00"}
 
 
 # ---------------------------------------------------------------------------
@@ -89,9 +88,9 @@ def test_determinism_holds_across_repeated_calls():
 
 def test_a_missing_quote_falls_back_to_the_reference_and_says_so():
     decision = decide("LONG", 10, bid=None, ask=None, ref="1000.00")
-    assert decision.price == D("1000.00")
+    assert decision.price is None
     assert REASON_QUOTE_MISSING in decision.reasons
-    assert decision.fully_fillable is True
+    assert decision.fully_fillable is False
     assert decision.warnings, "a fallback price must be surfaced to the participant"
 
 
@@ -106,7 +105,7 @@ def test_a_missing_quote_and_no_reference_refuses_instead_of_pricing():
 def test_a_crossed_book_is_flagged_and_priced_off_the_reference():
     decision = decide("LONG", 10, bid="120.00", ask="100.00", ref="110.00")
     assert REASON_CROSSED_BOOK in decision.reasons
-    assert decision.price == D("110.00")
+    assert decision.price is None
 
 
 def test_a_one_tick_cross_is_tolerated_while_a_ten_second_record_forms():
@@ -117,16 +116,16 @@ def test_a_one_tick_cross_is_tolerated_while_a_ten_second_record_forms():
 def test_a_stale_quote_is_pulled_back_to_the_reference():
     far = D("1000.00") * (D("1") + STALE_QUOTE_TOLERANCE_PCT / D("100")) + D("10")
     decision = decide("LONG", 10, bid=str(far), ask=str(far + TICK), ref="1000.00")
-    assert REASON_PRICE_CLAMPED_TO_REFERENCE in decision.reasons
-    assert decision.price == D("1000.00")
+    assert "STALE_QUOTE" in decision.reasons
+    assert decision.price is None
     assert "stale" in " ".join(decision.warnings).lower()
 
 
 def test_an_ordinary_spread_is_never_clamped():
     """Clamping a normal bid would rob the seller of the spread they crossed."""
     decision = decide("LONG", 10, bid="1010.00", ask="1010.05", ref="1000.00")
-    assert decision.price == D("1010.00")
-    assert REASON_PRICE_CLAMPED_TO_REFERENCE not in decision.reasons
+    assert decision.price == D("1000.00")
+    assert "STALE_QUOTE" not in decision.reasons
 
 
 # ---------------------------------------------------------------------------

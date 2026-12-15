@@ -600,12 +600,12 @@ describe("the position card reports what the close would realise", () => {
     }
   });
 
-  it("carries the valuation's own close estimate, not a re-derived one", () => {
+  it("re-derives the close estimate from the current replay price", () => {
     seed({ positions: { long: { symbol: "RELIANCE", qty: 100 } } });
     render(<MobileAccountView />);
     const card = byTestId("mobile-position-LONG-RELIANCE")!;
-    // estimated_net_close_pnl from the snapshot: 100 × 49.5 − 1 = 4949
-    expect(card.textContent).toContain(formatSignedINR(4949));
+    // Replay: 100 × (1000 − 950), less a 100 fee = 4900
+    expect(card.textContent).toContain(formatSignedINR(4900));
   });
 });
 

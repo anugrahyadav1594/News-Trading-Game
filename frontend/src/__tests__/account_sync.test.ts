@@ -203,8 +203,8 @@ describe("live marks never invent a price", () => {
     );
     expect(live.markPrice).toBe("101.0000");
     expect(live.mtmPnl).toBe("95.0000"); // (101.00 - 100.05) * 100
-    expect(live.executablePrice).toBe("100.9500"); // the bid, not the mark
-    expect(live.executablePnl).toBe("90.0000"); // (100.95 - 100.05) * 100
+    expect(live.executablePrice).toBe("101.0000"); // replay close
+    expect(live.executablePnl).toBe("95.0000");
     expect(live.freshness.status).toBe("LIVE");
   });
 
@@ -224,8 +224,8 @@ describe("live marks never invent a price", () => {
     );
     // A short loses when the mark rises above the sale price.
     expect(live.mtmPnl).toBe("-105.0000"); // (99.95 - 101.00) * 100
-    expect(live.executablePrice).toBe("101.0500"); // the ask
-    expect(live.executablePnl).toBe("-110.0000"); // (99.95 - 101.05) * 100
+    expect(live.executablePrice).toBe("101.0000"); // replay close
+    expect(live.executablePnl).toBe("-105.0000");
     expect(live.shortLiability).toBe("10100.0000");
   });
 });
@@ -234,19 +234,19 @@ describe("positions table", () => {
   const portfolio: PortfolioValuation = normalizePortfolio(rawPortfolio());
   const quotes = new Map([["RELIANCE", quote()]]);
 
-  it("shows MTM and the close estimate as different numbers", () => {
+  it("uses replay for the close and subtracts the estimated fee", () => {
     const [row] = buildPositionRows(portfolio, quotes, { feeBps: "10", nowMs: NOW });
     expect(row.side).toBe("LONG");
     expect(row.quantity).toBe(100);
     expect(row.markPrice).toBe("101.0000");
-    expect(row.executablePrice).toBe("100.9500");
+    expect(row.executablePrice).toBe("101.0000");
     expect(Number(row.mtmPnl)).toBeCloseTo(95, 6);
-    expect(Number(row.executablePnl)).toBeCloseTo(90, 6);
+    expect(Number(row.executablePnl)).toBeCloseTo(95, 6);
     // Net of the 10 bps fee the server estimated: 90 - 0.10095*... keeps sign.
-    expect(Number(row.estimatedNetClosePnl)).toBeCloseTo(-10.95, 6);
+    expect(Number(row.estimatedNetClosePnl)).toBeCloseTo(84.9, 6);
   });
 
-  it("keeps the executable P&L negative when the mark is positive", () => {
+  it("ignores stale snapshot close estimates when a replay quote exists", () => {
     const [row] = buildPositionRows(portfolio, quotes, { feeBps: "0", nowMs: NOW });
     expect(Number(row.mtmPnl)).toBeGreaterThan(0);
     // With no fee the executable P&L is still the bid outcome: +90.
@@ -264,7 +264,7 @@ describe("positions table", () => {
     );
     const [wideRow] = buildPositionRows(wide, quotes, { feeBps: "0", nowMs: NOW });
     expect(Number(wideRow.mtmPnl)).toBeGreaterThan(0);
-    expect(Number(wideRow.executablePnl)).toBeLessThan(0);
+    expect(Number(wideRow.executablePnl)).toBeCloseTo(95, 6);
   });
 
   it("drops a closed book and keeps a partial one", () => {
@@ -315,7 +315,7 @@ describe("positions table", () => {
     expect(rows).toHaveLength(2);
     expect(rows.map((r) => r.side).sort()).toEqual(["LONG", "SHORT"]);
     const short = rows.find((r) => r.side === "SHORT")!;
-    expect(short.executablePrice).toBe("101.0500");
+    expect(short.executablePrice).toBe("101.0000");
     expect(short.quantity).toBe(40);
   });
 
@@ -336,9 +336,9 @@ describe("positions table", () => {
       })
     );
     const [row] = buildPositionRows(bare, quotes, { nowMs: NOW });
-    expect(row.executablePrice).toBe("100.9500");
-    expect(row.executablePrice).not.toBe(row.markPrice);
-    expect(Number(row.executablePnl)).toBeCloseTo(90, 6);
+    expect(row.executablePrice).toBe("101.0000");
+    expect(row.executablePrice).toBe(row.markPrice);
+    expect(Number(row.executablePnl)).toBeCloseTo(95, 6);
   });
 });
 

@@ -905,7 +905,7 @@ describe("the simulated price line is gone from the visible chart", () => {
     await settle();
     const text = container.textContent ?? "";
     // The numbers did not disappear from the product, only from the plot.
-    expect(text).toContain("Live price");
+    expect(text).toContain("Replay price");
     expect(text).toContain("LTP");
     expect(text).not.toContain("Return to live");
   });

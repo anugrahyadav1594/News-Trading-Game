@@ -214,17 +214,11 @@ async def test_one_hundred_replay_ticks_are_exact_ordered_and_gapless(db_session
     ]
     assert {v.sequence_no for v in seat_views} == {observed[-1][0]}
     assert {str(v.market_price) for v in seat_views} == {str(seat_views[0].market_price)}
-    assert {str(v.impact.reference_price) for v in seat_views} == {
-        str(seat_views[0].impact.reference_price)
-    }
+    for view in seat_views:
+        assert view.market_price == Decimal(str(view.current["close"]))
+        assert "impact" not in view.current
+        assert "live_price" not in view.current
 
-    # Nothing moved the reference price: no trades happened in this test.
-    assert {Decimal(str(v.impact.net_executed_quantity)) for v in seat_views} == {Decimal("0")}
-    # With zero flow the live price *is* the reference price: no impact, no drift.
-    assert (
-        Decimal(str(seat_views[0].impact.reference_price))
-        == Decimal(str(seat_views[0].impact.live_price))
-    )
 
 
 @pytest.mark.skipif(not DATASET.exists(), reason="shipped datasets not present")

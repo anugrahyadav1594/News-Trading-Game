@@ -29,7 +29,7 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -48,14 +48,6 @@ from app.models.market import (
     MarketReferencePrice,
 )
 from app.models.stock import CompanyProfile, Stock
-from app.modules.market_data.impact import (
-    DEFAULT_IMPACT_ALPHA,
-    FlowFill,
-    ImpactQuote,
-    clamp_alpha,
-    compute_live_price,
-    reference_flow_quantity,
-)
 from app.modules.market_data.ohlc import (
     CANDLE_INTERVAL_SEC,
     CANDLE_UPDATE_SEC,
@@ -109,95 +101,6 @@ def formation_elapsed_sec(elapsed_sec: int) -> int:
 def chart_time(sequence_no: int) -> int:
     """Chart coordinate for a 1-based candle sequence number."""
     return CHART_EPOCH + max(0, sequence_no - 1) * CANDLE_INTERVAL_SEC
-
-
-# ---------------------------------------------------------------------------
-# Participant impact inputs
-# ---------------------------------------------------------------------------
-#
-# The impact overlay reads executed prints only. This is deliberately the single
-# place that decides what counts as flow: ``order_executions`` rows, which exist
-# only after a real fill. A pending order has no row, a cancelled order has no
-# row, and a rejected order has no row -- so none of them can move the price.
-
-#: Fills older than this are irrelevant to the decayed window (5 half-lives = 3%).
-IMPACT_WINDOW_SEC = 1800
-
-
-def impact_alpha_for(game: Game) -> Decimal:
-    """Impact coefficient for a game, clamped strictly below 5%."""
-    from app.modules.market_data.impact import MAX_IMPACT_ALPHA
-
-    raw = getattr(game, "simulation_impact_alpha", None)
-    if raw is None:
-        return DEFAULT_IMPACT_ALPHA
-    return clamp_alpha(to_dec(raw)) if to_dec(raw) <= MAX_IMPACT_ALPHA else MAX_IMPACT_ALPHA
-
-
-async def load_impact_fills(
-    session: AsyncSession, *, game: Game, stock: Stock, now: datetime
-) -> list[FlowFill]:
-    """Executed prints inside the decay window, in execution order."""
-    from app.models.order import OrderExecution
-
-    since = now - timedelta(seconds=IMPACT_WINDOW_SEC)
-    rows = (
-        await session.execute(
-            select(OrderExecution.side, OrderExecution.quantity, OrderExecution.executed_at)
-            .where(
-                OrderExecution.game_id == game.id,
-                OrderExecution.stock_id == stock.id,
-                OrderExecution.executed_at >= since,
-                OrderExecution.executed_at <= now,
-            )
-            .order_by(OrderExecution.executed_at)
-        )
-    ).all()
-    return [
-        FlowFill(side=str(side), quantity=int(qty), executed_at=executed_at)
-        for side, qty, executed_at in rows
-    ]
-
-
-async def load_impact_fills_for_game(
-    session: AsyncSession, *, game: Game, now: datetime
-) -> dict[uuid.UUID, list[FlowFill]]:
-    """Every instrument's impact window in ONE statement, keyed by stock id.
-
-    ``load_impact_fills`` is a per-instrument read, and the authoritative tick called
-    it once per instrument per second: five round trips a tick at five instruments,
-    on the path that decides the price. The window is a game-wide fact, so it is
-    fetched game-wide and split in memory.
-
-    Ordering is preserved (``executed_at``), because the decayed net flow depends on
-    the sequence, and an instrument with no fills in the window is simply absent --
-    exactly what the per-instrument read returned as an empty list.
-    """
-    from app.models.order import OrderExecution
-
-    since = now - timedelta(seconds=IMPACT_WINDOW_SEC)
-    rows = (
-        await session.execute(
-            select(
-                OrderExecution.stock_id,
-                OrderExecution.side,
-                OrderExecution.quantity,
-                OrderExecution.executed_at,
-            )
-            .where(
-                OrderExecution.game_id == game.id,
-                OrderExecution.executed_at >= since,
-                OrderExecution.executed_at <= now,
-            )
-            .order_by(OrderExecution.executed_at)
-        )
-    ).all()
-    grouped: dict[uuid.UUID, list[FlowFill]] = {}
-    for stock_id, side, qty, executed_at in rows:
-        grouped.setdefault(stock_id, []).append(
-            FlowFill(side=str(side), quantity=int(qty), executed_at=executed_at)
-        )
-    return grouped
 
 
 # ---------------------------------------------------------------------------
@@ -824,9 +727,6 @@ class PlaybackResult:
     market_elapsed_sec: int
     historical_record_count: int
     prior_close: Decimal | None = None
-    #: Reference price plus bounded participant-flow impact (Phase 1.3).
-    live_price: Decimal | None = None
-    impact: ImpactQuote | None = None
     #: Sequential replay position derived from the authoritative clock.
     replay: object | None = None
     #: The source record this tick served, for the audit ledger / gap classifier.
@@ -850,7 +750,6 @@ async def playback_stock(
     reference_row: MarketReferencePrice | None = None,
     persist: bool = True,
     prefetched_candles: dict[int, Any] | None = None,
-    impact_fills: list[FlowFill] | None = None,
     lock_held: bool | None = None,
 ) -> PlaybackResult:
     """Resolve every due candle, persist it, and return the provisional candle.

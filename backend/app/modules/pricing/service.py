@@ -407,27 +407,8 @@ async def recompute_stock_market_metrics(
         ref_row.rolling_vwap = to_dec(win_notional / Decimal(win_vol))
     else:
         ref_row.rolling_vwap = None
-    # Official marks on new scenario games are exactly the scenario trajectory.
-    # Trade prices and volume are reported separately and cannot affect valuation.
-    if quote_anchor is not None:
-        # An explicit tape anchor always wins: the mark is the candle price.
-        ref_row.official_mtm_price = to_dec(quote_anchor)
-    elif game.scenario_id is not None and game.trajectory_generated_at is not None:
-        # The official mark is the price on the tape (the candle price), so the
-        # portfolio valuation, the chart and the quotes all agree.
-        ref_row.official_mtm_price = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
-    elif win_vol > 0:
-        vwap_px = to_dec(win_notional / Decimal(win_vol))
-        collar = to_dec(game.settlement_collar_pct)
-        lower_bound = to_dec(cur_ref * (ONE - collar))
-        upper_bound = to_dec(cur_ref * (ONE + collar))
-        clamped_mkt = max(lower_bound, min(upper_bound, vwap_px))
-        pivot = max(1, int(game.settlement_liquidity_pivot_shares))
-        lam = Decimal(win_vol) / Decimal(win_vol + pivot)
-        raw_mtm = (lam * clamped_mkt) + ((ONE - lam) * cur_ref)
-        ref_row.official_mtm_price = round_to_tick(raw_mtm, stock.tick_size)
-    else:
-        ref_row.official_mtm_price = cur_ref
+    # Trades affect LTP and statistics, never the replay-based valuation mark.
+    ref_row.official_mtm_price = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
 
     # Rolling Realized Volatility across last 25 trades
     if agg is not None:

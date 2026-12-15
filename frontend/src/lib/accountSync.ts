@@ -151,6 +151,19 @@ function fmt(value: number, dp = 4): string {
  * cost basis, cash or realised P&L -- those are authoritative and only a snapshot
  * may move them.
  */
+function replayClosePrice(quote: StockMarketItem | null | undefined, side: "LONG" | "SHORT"): string | null {
+  const replay = quote?.market_price;
+  const bid = Number(quote?.best_bid);
+  const ask = Number(quote?.best_ask);
+  const price = Number(replay);
+  const tick = Number(quote?.tick_size ?? "0.05");
+  if (replay == null || !Number.isFinite(price) || price <= 0 ||
+      quote?.best_bid == null || quote?.best_ask == null ||
+      !Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0 ||
+      bid - ask > tick || Math.abs((side === "LONG" ? bid : ask) - price) / price > 0.05) return null;
+  return replay;
+}
+
 export function liveLongMark(
   row: Pick<LongHoldingItem, "total_quantity" | "avg_entry_price">,
   quote: StockMarketItem | null | undefined,
@@ -158,8 +171,8 @@ export function liveLongMark(
 ): LiveMark {
   const qty = Number(row.total_quantity ?? 0);
   const basis = Number(row.avg_entry_price ?? 0);
-  const mark = quote?.official_mtm_price ?? null;
-  const bid = quote?.best_bid ?? null;
+  const mark = quote?.market_price ?? null;
+  const bid = replayClosePrice(quote, "LONG");
   const freshness = quoteFreshness(quote?.quote_timestamp, nowMs);
   if (mark == null || !Number.isFinite(Number(mark)) || qty <= 0) {
     return {
@@ -198,8 +211,8 @@ export function liveShortMark(
 ): LiveMark {
   const qty = Number(row.borrowed_quantity ?? 0);
   const basis = Number(row.avg_short_price ?? 0);
-  const mark = quote?.official_mtm_price ?? null;
-  const ask = quote?.best_ask ?? null;
+  const mark = quote?.market_price ?? null;
+  const ask = replayClosePrice(quote, "SHORT");
   const freshness = quoteFreshness(quote?.quote_timestamp, nowMs);
   if (mark == null || !Number.isFinite(Number(mark)) || qty <= 0) {
     return {
@@ -285,14 +298,14 @@ export function buildPositionRows(
     // locked quote the order path will use. Fall back to the live re-derivation,
     // and never fall back to the mark -- that is the substituted number the
     // incident was about.
-    const executablePrice = holding.executable_price ?? live.executablePrice;
-    const executablePnl = holding.executable_pnl ?? live.executablePnl;
-    const fee =
-      holding.estimated_close_fee ??
-      (feeRate > 0 && executablePrice != null ? fmt(Number(executablePrice) * qty * feeRate) : null);
-    const netClose =
-      holding.estimated_net_close_pnl ??
-      (executablePnl != null && fee != null ? fmt(Number(executablePnl) - Number(fee)) : executablePnl);
+    const executablePrice = quote ? live.executablePrice : holding.executable_price ?? null;
+    const executablePnl = quote ? live.executablePnl : holding.executable_pnl ?? null;
+    const fee = quote
+      ? (executablePrice != null ? fmt(Number(executablePrice) * qty * feeRate) : null)
+      : holding.estimated_close_fee ?? null;
+    const netClose = quote
+      ? (executablePnl != null && fee != null ? fmt(Number(executablePnl) - Number(fee)) : null)
+      : holding.estimated_net_close_pnl ?? null;
     rows.push({
       side: "LONG",
       symbol: holding.symbol,
@@ -321,14 +334,14 @@ export function buildPositionRows(
     if (!(qty > 0)) continue;
     const quote = quotes?.get(position.symbol) ?? null;
     const live = liveShortMark(position, quote, nowMs);
-    const executablePrice = position.executable_price ?? live.executablePrice;
-    const executablePnl = position.executable_pnl ?? live.executablePnl;
-    const fee =
-      position.estimated_close_fee ??
-      (feeRate > 0 && executablePrice != null ? fmt(Number(executablePrice) * qty * feeRate) : null);
-    const netClose =
-      position.estimated_net_close_pnl ??
-      (executablePnl != null && fee != null ? fmt(Number(executablePnl) - Number(fee)) : executablePnl);
+    const executablePrice = quote ? live.executablePrice : position.executable_price ?? null;
+    const executablePnl = quote ? live.executablePnl : position.executable_pnl ?? null;
+    const fee = quote
+      ? (executablePrice != null ? fmt(Number(executablePrice) * qty * feeRate) : null)
+      : position.estimated_close_fee ?? null;
+    const netClose = quote
+      ? (executablePnl != null && fee != null ? fmt(Number(executablePnl) - Number(fee)) : null)
+      : position.estimated_net_close_pnl ?? null;
     rows.push({
       side: "SHORT",
       symbol: position.symbol,

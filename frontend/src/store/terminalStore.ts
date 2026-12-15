@@ -618,7 +618,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   setSelectedSymbol: async (symbol) => {
     const stock = get().stocks.find((st) => st.symbol === symbol);
     const defaultPx =
-      stock?.last_traded_price || stock?.market_price || stock?.official_mtm_price ||
+      stock?.market_price ||
       stock?.opening_price || "1000.00";
 
     // -- invalidate FIRST, synchronously ----------------------------------

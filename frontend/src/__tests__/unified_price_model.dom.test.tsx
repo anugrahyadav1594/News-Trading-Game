@@ -289,38 +289,12 @@ function numberIn(text: string): number {
 }
 
 describe("one instant, one price", () => {
-  it("shows the official mark as the live price, not the display field", async () => {
+  it("shows the replay market price rather than a stale official field", async () => {
     render();
     await settle();
-
-    const live = numberIn(readout("Live price"));
-    expect(live).toBeCloseTo(Number(LIVE_MARK), 6);
-    // The store deliberately holds a different `market_price`. If the component ever
-    // reads that first, this is the assertion that catches it.
-    expect(live).not.toBeCloseTo(Number("1003.00"), 6);
-  });
-
-  it("draws the live overlay at the mark, as a series of its own", async () => {
-    render();
-    await settle();
-
-    const live = liveSeries();
-    expect(live).toBeDefined();
-    expect(live.data.length).toBeGreaterThan(0);
-    const last = live.data[live.data.length - 1];
-    expect(asPrice(last.value)).toBeCloseTo(Number(LIVE_MARK), 6);
-  });
-
-  it("keeps the historical reference visible and distinct from the live price", async () => {
-    render();
-    await settle();
-
-    const reference = numberIn(readout("Historical ref"));
-    expect(reference).toBeCloseTo(Number(HISTORICAL_REF), 6);
-    // The whole point: these are two numbers, and the UI shows both.
-    expect(reference).not.toBeCloseTo(Number(LIVE_MARK), 6);
-    expect(container.textContent).toContain("Historical OHLC");
-    expect(container.textContent).toContain("Live (tradable)");
+    expect(numberIn(readout("Replay price"))).toBeCloseTo(1003, 6);
+    expect(container.textContent).not.toContain("Historical ref");
+    expect(container.textContent).not.toContain("flow");
   });
 
   it("never rewrites a candle's close with the live price", async () => {
@@ -368,7 +342,7 @@ describe("one instant, one price", () => {
     // consistent. That would be a fabricated last-traded price.
     expect(numberIn(readout("LTP"))).toBeNaN();
     // The live price is still shown -- it is a quote, and a quote exists.
-    expect(numberIn(readout("Live price"))).toBeCloseTo(Number(LIVE_MARK), 6);
+    expect(numberIn(readout("Replay price"))).toBeCloseTo(1003, 6);
   });
 
   it("shows a real LTP when a trade has printed, separate from the mark", async () => {
@@ -378,24 +352,21 @@ describe("one instant, one price", () => {
 
     expect(numberIn(readout("LTP"))).toBeCloseTo(1004.1, 6);
     expect(numberIn(readout("LTP"))).not.toBeCloseTo(Number(LIVE_MARK), 6);
-    expect(numberIn(readout("Live price"))).toBeCloseTo(Number(LIVE_MARK), 6);
+    expect(numberIn(readout("Replay price"))).toBeCloseTo(1003, 6);
   });
 
   it("follows the mark when a later quote revision moves it", async () => {
     render();
     await settle();
-    expect(numberIn(readout("Live price"))).toBeCloseTo(Number(LIVE_MARK), 6);
+    expect(numberIn(readout("Replay price"))).toBeCloseTo(1003, 6);
 
     // The next quote revision for the same instrument.
     act(() => {
-      useTerminalStore.setState({ stocks: [stockRow({ official_mtm_price: "1012.35" })] as never });
+      useTerminalStore.setState({ stocks: [stockRow({ market_price: "1012.35" })] as never });
     });
     await settle();
 
-    expect(numberIn(readout("Live price"))).toBeCloseTo(1012.35, 6);
-    // The overlay followed too, rather than staying at the old mark.
-    const live = liveSeries();
-    expect(asPrice(live.data[live.data.length - 1].value)).toBeCloseTo(1012.35, 6);
+    expect(numberIn(readout("Replay price"))).toBeCloseTo(1012.35, 6);
     // ...and the candles still did not move.
     const drawn = ohlcSeries().data;
     expect(asPrice(drawn[drawn.length - 1].close)).toBeCloseTo(candles()[candles().length - 1].close, 6);

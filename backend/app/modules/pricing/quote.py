@@ -42,12 +42,10 @@ from app.models.market import MarketReferencePrice
 
 #: What each price field is, so a consumer cannot confuse them by name alone.
 PRICE_SEMANTICS: dict[str, str] = {
-    "source_price": "immutable historical replay close (never mutated by trading)",
-    "reference_price": "immutable replay reference the quote was built around",
-    "live_price": "reference plus the participant-impact overlay, when it is enabled",
-    "mark_price": "official MTM mark: the server-authoritative valuation price",
-    "best_bid": "executable SELL price for a long close",
-    "best_ask": "executable BUY price for a short close",
+    "source_price": "immutable final source record (may differ while the candle forms)",
+    "mark_price": "forming replay candle close used for valuation and market execution",
+    "best_bid": "dealer bid used for quote validity checks",
+    "best_ask": "dealer ask used for quote validity checks",
     "last_traded_price": "price of the most recent actual execution, else null",
 }
 
@@ -67,9 +65,7 @@ class MarketQuote:
     mark_price: Decimal
     best_bid: Decimal | None
     best_ask: Decimal | None
-    reference_price: Decimal | None
     last_traded_price: Decimal | None
-    live_price: Decimal | None
     quote_version: int
     quote_timestamp: datetime | None
     status: str = QUOTE_OK
@@ -96,13 +92,9 @@ class MarketQuote:
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
     def executable_price(self, position_side: str) -> Decimal | None:
-        """The price a close would print at: bid for a long, ask for a short."""
+        """The replay mark; dealer quote validity is checked separately."""
         side = (position_side or "").strip().upper()
-        if side == "LONG":
-            return self.best_bid
-        if side == "SHORT":
-            return self.best_ask
-        return None
+        return self.mark_price if side in ("LONG", "SHORT") and self.mark_price > ZERO else None
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -119,13 +111,9 @@ class MarketQuote:
             "mark_price": str(self.mark_price),
             "best_bid": str(self.best_bid) if self.best_bid is not None else None,
             "best_ask": str(self.best_ask) if self.best_ask is not None else None,
-            "reference_price": (
-                str(self.reference_price) if self.reference_price is not None else None
-            ),
             "last_traded_price": (
                 str(self.last_traded_price) if self.last_traded_price is not None else None
             ),
-            "live_price": str(self.live_price) if self.live_price is not None else None,
             "semantics": PRICE_SEMANTICS,
         }
 
@@ -152,9 +140,7 @@ def quote_from_reference(
             mark_price=ZERO,
             best_bid=None,
             best_ask=None,
-            reference_price=None,
             last_traded_price=None,
-            live_price=None,
             quote_version=0,
             quote_timestamp=None,
             status=QUOTE_MISSING,
@@ -180,18 +166,8 @@ def quote_from_reference(
         mark_price=to_dec(ref_row.official_mtm_price),
         best_bid=bid,
         best_ask=ask,
-        reference_price=(
-            to_dec(ref_row.fundamental_ref_price)
-            if ref_row.fundamental_ref_price is not None
-            else None
-        ),
         last_traded_price=(
             to_dec(ref_row.last_traded_price) if ref_row.has_trades else None
-        ),
-        live_price=(
-            to_dec(ref_row.live_simulated_price)
-            if ref_row.live_simulated_price is not None
-            else None
         ),
         quote_version=quote_version_from_row(ref_row),
         quote_timestamp=getattr(ref_row, "updated_at", None),

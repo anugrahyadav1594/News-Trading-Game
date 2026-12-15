@@ -190,6 +190,7 @@ async def build_stocks_watchlist(
                 "candle_open": str(candle_state["candle_open"]),
                 "last_price": str(shown_px),
                 "candle_sequence_no": candle_state["sequence_no"],
+                "sequence_no": candle_state["sequence_no"],
                 "candle_formation_sec": candle_state["formation_elapsed_sec"],
                 "historical_record_count": candle_state["historical_record_count"],
                 "candle_interval_sec": candle_state["candle_interval_sec"],

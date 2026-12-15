@@ -175,18 +175,13 @@ async def test_market_payload_separates_reference_live_price_and_replay(api_clie
     game_id, headers, seat_id, symbol = await _http_game(api_client, db_session, tag=tag)
 
     row = await _market_row(api_client, game_id, headers, symbol)
-    # Both representations are published, and neither is a placeholder.
-    assert Decimal(row["reference_price"]) > 0
-    assert Decimal(row["live_price"]) > 0
-    assert row["impact"] is not None
-    assert "normalised_imbalance" in row["impact"]
-    assert Decimal(row["impact"]["impact_alpha"]) < Decimal("0.05")
+    assert Decimal(row["market_price"]) > 0
     assert row["replay"] is not None
     assert row["replay"]["interval_sec"] == 10
+    assert "reference_price" not in row
+    assert "live_price" not in row
+    assert "impact" not in row
 
-    # With no participant fill on this symbol the live price equals the reference.
-    assert Decimal(row["live_price"]) == Decimal(row["reference_price"])
-    assert Decimal(row["impact"]["net_executed_quantity"]) == 0
 
 
 @pytest.mark.asyncio
@@ -204,10 +199,9 @@ async def test_a_fill_moves_the_live_price_but_not_the_reference(api_client, db_
     assert bought.json()["status"] == "FILLED"
 
     after = await _market_row(api_client, game_id, headers, symbol)
-    # Participant flow moved the live price up...
-    assert Decimal(after["live_price"]) > Decimal(after["reference_price"])
-    assert Decimal(after["impact"]["net_executed_quantity"]) > 0
-    assert Decimal(after["impact"]["executed_buy_quantity"]) > 0
-    # ...and the impact stayed inside the 5% bound.
-    change = Decimal(after["live_price"]) / Decimal(after["reference_price"]) - Decimal(1)
-    assert abs(change) < Decimal("0.05")
+    # Fills update LTP, not an impact overlay. The replay clock may advance
+    # between requests, so provenance rather than two wall-clock prices is tested.
+    assert Decimal(after["market_price"]) > 0
+    assert after["has_trades"] is True
+    assert after["last_traded_price"] is not None
+    assert "live_price" not in after and "impact" not in after

@@ -138,11 +138,11 @@ describe("one quote, every surface", () => {
     render(<WatchlistPanel />);
     const text = container.textContent ?? "";
     // The displayed price comes from the mark (formatted with Indian grouping).
-    expect(text).toContain("1,004.90");
+    expect(text).toContain("1,003.00");
     // ...and LTP is the real execution, separate from the mark.
     expect(text).toContain(`LTP ${Number("1004.10").toFixed(2)}`);
     // The stale `market_price` must not be the displayed number.
-    expect(text).not.toContain("1,003.00");
+    expect(text).not.toContain("1,004.90");
   });
 
   it("shows no LTP on the watchlist row before any trade has printed", () => {
@@ -157,7 +157,7 @@ describe("one quote, every surface", () => {
     expect(text).toContain("LTP —");
     expect(text).not.toContain("LTP 1004.10");
     // The mark is still shown as the quote even with no trade.
-    expect(text).toContain("1,004.90");
+    expect(text).toContain("1,003.00");
   });
 
   it("values the account at the same mark the chart and watchlist show", () => {
@@ -167,16 +167,16 @@ describe("one quote, every surface", () => {
     const valuation = valueAccount(portfolioWithLong(), quoteMapOf([quote()]));
     const row = valuation.rows.find((r) => r.symbol === SYMBOL);
     expect(row).toBeDefined();
-    expect(Number(row!.markPrice)).toBeCloseTo(Number(MARK), 6);
-    expect(Number(row!.markPrice)).not.toBeCloseTo(Number(DISPLAY_FIELD), 6);
+    expect(Number(row!.markPrice)).toBeCloseTo(Number(DISPLAY_FIELD), 6);
+    expect(Number(row!.markPrice)).not.toBeCloseTo(Number(MARK), 6);
     expect(Number(row!.markPrice)).not.toBeCloseTo(1000, 6);
 
     // Long MTM = (mark - avg entry) * qty = (1004.90 - 950) * 100 = 5490.
-    expect(Number(row!.unrealizedPnl)).toBeCloseTo((Number(MARK) - 950) * 100, 2);
+    expect(Number(row!.unrealizedPnl)).toBeCloseTo((Number(DISPLAY_FIELD) - 950) * 100, 2);
 
     // The totals follow the same rows: net worth = cash + long market value.
     // 400000 + 1004.90*100 = 500490.
-    expect(Number(valuation.totals.netWorth)).toBeCloseTo(400000 + Number(MARK) * 100, 2);
+    expect(Number(valuation.totals.netWorth)).toBeCloseTo(400000 + Number(DISPLAY_FIELD) * 100, 2);
   });
 
   it("never counts an instrument with no quote as priced, and never fabricates its LTP", () => {

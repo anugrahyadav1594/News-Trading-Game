@@ -121,7 +121,7 @@ export function OrderTicket({ initialAction, bare = false }: OrderTicketProps = 
 
   const qtyInt = Math.max(0, Math.trunc(toNum(quantity, 0)));
   // The MARK is the anchor, matching the chart, the watchlist and the valuation.
-  const refAnchor = toNum(stock?.official_mtm_price || stock?.market_price || stock?.opening_price, 1000);
+  const refAnchor = toNum(stock?.market_price || stock?.opening_price, 1000);
   const collarPct = toNum(activeGame?.market_order_collar_pct, 0.1);
   const initMarginRatio = toNum(activeGame?.initial_margin_ratio, 0.5);
 

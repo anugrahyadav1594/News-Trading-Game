@@ -110,32 +110,15 @@ class SimulatedTradeNotice:
     notional_value: Decimal
     aggressor_side: str
     executed_at: datetime
+    replay_sequence_no: int | None = None
+    replay_price: Decimal | None = None
 
 
 def _fill_price(order_side: str, price_type: str, limit: Decimal | None, quote: Decimal) -> Decimal:
-    """The price a dealer fill prints at: ALWAYS the executable quote.
+    """Price an eligible order without improvement or touch substitution."""
+    from app.modules.matching.replay_pricing import execution_price
+    return execution_price(price_type=price_type, limit=limit, replay_price=quote)
 
-    A limit is a BOUND, never a price. The participant trades at the dealer's
-    quote, which is the only price that exists; the limit can only decide whether
-    the order may trade at all.
-
-    This function used to answer differently -- ``min(quote, limit)`` for a buy and
-    ``max(quote, limit)`` for a sell. On an eligible order that was already the same
-    thing as the quote (a buy only triggers when ``ask <= limit``, a sell only when
-    ``bid >= limit``). On an INELIGIBLE order it was catastrophic: with a bid of
-    1,000 and a SELL LIMIT of 1,100, ``max(1000, 1100)`` returned 1,100 -- the limit
-    itself, a price no counterparty was offering -- and the order printed there.
-    That is a SELL LIMIT filling ~100 above the market, which is exactly how a
-    participant can manufacture a price by typing a limit they know is untouchable.
-    Because every caller had already checked eligibility, the bad branch was
-    unreachable in the happy path and invisible in review; it only needed one caller
-    to get the check slightly wrong or out of order.
-
-    It is now impossible to return anything but the quote, and the eligibility and
-    limit-integrity rules are enforced independently (``_is_triggered`` and
-    ``assert_limit_integrity``), so no caller ordering can turn a limit into a price.
-    """
-    return quote
 
 
 #: Execution routes, for diagnostics and for the limit guard's error record.
@@ -191,10 +174,13 @@ def assert_limit_integrity(
             details={"order_id": str(order.id), "route": route},
         )
     price = to_dec(execution_price)
-    side_ok = (
-        price <= limit if order.side == OrderSide.BUY.value else price >= limit
+    from app.modules.matching.replay_pricing import eligible
+    exact = price == limit
+    replay_ok = reference_price is None or eligible(
+        side=order.side, price_type=order.price_type, limit=limit,
+        replay_price=to_dec(reference_price),
     )
-    if side_ok:
+    if exact and replay_ok:
         return
     details = {
         "order_id": str(order.id),
@@ -402,7 +388,26 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
                    price: Decimal, now: datetime, *,
                    route: str = "UNKNOWN",
                    executable_quote: Decimal | None = None,
-                   promised_price: Decimal | None = None) -> SimulatedTradeNotice:
+                   promised_price: Decimal | None = None,
+                   tape=None) -> SimulatedTradeNotice:
+    # Capture the tape used for this execution while the matching lock is held.
+    if tape is None:
+        from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+        tape = await playback_stock(
+            session, game=game, stock=stock,
+            elapsed_sec=market_elapsed_seconds(game, now), now=now,
+            reference_row=ref, persist=False,
+        )
+    # Fail closed even if a caller forgot eligibility or chose a touch price.
+    from app.modules.matching.replay_pricing import eligible, execution_price
+
+    limit = to_dec(order.limit_price) if order.limit_price is not None else None
+    if not eligible(side=order.side, price_type=order.price_type, limit=limit,
+                    replay_price=tape.market_price):
+        raise LimitPriceViolationError("Order is not eligible at the replay price.")
+    if to_dec(price) != execution_price(price_type=order.price_type, limit=limit,
+                                        replay_price=tape.market_price):
+        raise LimitPriceViolationError("Execution price does not match replay pricing policy.")
     # ---- THE LIMIT GUARD, before a single financial row is touched ----------
     #
     # This is the one place every dealer execution funnels through, so it is where
@@ -416,9 +421,7 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         route=route,
         executable_quote=executable_quote,
         promised_price=promised_price,
-        reference_price=(
-            to_dec(ref.fundamental_ref_price) if ref.fundamental_ref_price is not None else None
-        ),
+        reference_price=tape.market_price,
     )
     # One structured record per dealer print, BEFORE the mutation. When a price is
     # ever questioned this line already holds every number needed to answer it,
@@ -555,62 +558,26 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     )
     ex = OrderExecution(game_id=game.id, stock_id=stock.id, game_participant_id=order.game_participant_id,
         order_id=order.id, trade_id=None, execution_kind="SIMULATED_LIQUIDITY_TRADE", intent=order.intent,
-        side=order.side, price=price, quantity=qty, gross_amount=gross, fee_amount=fee,
+        side=order.side, price=price, replay_price=tape.market_price,
+        replay_sequence_no=tape.sequence_no, quantity=qty, gross_amount=gross, fee_amount=fee,
         realized_pnl_delta=realized, counterparty_code="SIMULATED-LIQUIDITY", executed_at=now)
     session.add(ex); await session.flush()
     from app.modules.pricing.service import recompute_stock_market_metrics
     await recompute_stock_market_metrics(session, game=game, stock=stock, ref_row=ref, now=now,
         latest_trade_price=price, latest_trade_qty=qty)
     return SimulatedTradeNotice(ex.id, order.sequence_num, order.game_participant_id, order.id,
-                                price, qty, gross, order.side, now)
+                                price, qty, gross, order.side, now,
+                                replay_sequence_no=tape.sequence_no, replay_price=tape.market_price)
 
 
 def _promised_price_or_touch(
     order: Order, ref: MarketReferencePrice, touch: Decimal, stock: Stock
 ) -> Decimal:
-    """Print at the price this order was promised, when the promise still holds.
+    """Legacy entry point: a promise cannot override replay execution rules.
 
-    A closing order is submitted on the strength of a number the participant was
-    shown and confirmed. Honouring that number is what makes the receipt reconcile
-    with the dialog; the only condition is that the quote has not moved since,
-    verified by re-hashing the live row *inside* the matching lock that was taken
-    before this call.
-
-    If the quote did move, the promise is void by definition: the print takes the
-    current touch (never a stale one) and the caller reports the new price as the
-    actual fill. Nothing here invents a price, and nothing silently executes at a
-    price the participant never saw.
-
-    A PROMISE MAY NOT OVERRIDE A LIMIT BOUND. The promise exists only to stop the
-    quote being re-framed under a closing MARKET order; it was never a licence to
-    print outside a participant's own limit. A promise on a LIMIT order returns
-    the touch (the limit bound still governs, via the caller and the guard), and a
-    promised price that would violate the limit is refused outright at the guard
-    rather than clamped to it.
+    The caller must pass the captured replay price as ``touch``.
     """
-    promised = to_dec(order.promised_price) if order.promised_price is not None else None
-    if promised is None or promised <= ZERO:
-        return touch
-    if order.price_type == OrderPriceType.LIMIT.value and order.limit_price is not None:
-        # A LIMIT order's price is the quote, bounded by its limit -- a promise adds
-        # nothing and could only move the print off the executable price.
-        return touch
-    fingerprint = order.promised_quote_fingerprint
-    if fingerprint is not None:
-        live = quote_from_reference(
-            game_id=order.game_id,
-            stock_id=order.stock_id,
-            ref_row=ref,
-            tick_size=to_dec(stock.tick_size) if getattr(stock, "tick_size", None) else Decimal("0.05"),
-        )
-        if live.fingerprint != fingerprint:
-            logger.warning(
-                "promised quote for order %s moved (%s -> %s); printing the live touch %s "
-                "instead of the promised %s",
-                order.id, fingerprint, live.fingerprint, touch, promised,
-            )
-            return touch
-    return promised
+    return _fill_price(order.side, order.price_type, order.limit_price, touch)
 
 
 def executable_edges(
@@ -661,6 +628,7 @@ def dealer_quote_is_executable(
     stock: Stock,
     side: str,
     now: datetime,
+    replay_price: Decimal | None = None,
 ) -> tuple[Decimal | None, str]:
     """``(executable_price, reason)`` for a DEALER execution on ``side``.
 
@@ -682,12 +650,11 @@ def dealer_quote_is_executable(
     ask_raw = to_dec(ref.best_ask) if ref.best_ask is not None else None
     tick = to_dec(stock.tick_size) if getattr(stock, "tick_size", None) else Decimal("0.05")
     quote = bid_raw if side == OrderSide.SELL.value else ask_raw
-    other = ask_raw if side == OrderSide.SELL.value else bid_raw
-    if quote is None or quote <= ZERO:
+    if bid_raw is None or ask_raw is None or bid_raw <= ZERO or ask_raw <= ZERO:
         return None, "NO_QUOTE"
     if bid_raw is not None and ask_raw is not None and bid_raw - ask_raw > tick:
         return None, "CROSSED_QUOTE"
-    reference = (
+    reference = to_dec(replay_price) if replay_price is not None else (
         to_dec(ref.fundamental_ref_price)
         if getattr(ref, "fundamental_ref_price", None) is not None
         else None
@@ -696,7 +663,7 @@ def dealer_quote_is_executable(
         deviation_pct = abs(quote - reference) / reference * Decimal("100")
         if deviation_pct > DEALER_QUOTE_MAX_DEVIATION_PCT:
             return None, "STALE_QUOTE"
-    return quote, "OK"
+    return (reference if reference is not None and reference > ZERO else None), "OK" if reference is not None and reference > ZERO else "NO_QUOTE"
 
 
 async def try_dealer_fill(
@@ -735,10 +702,16 @@ async def try_dealer_fill(
             stock.symbol, ref.best_bid, ref.best_ask,
         )
         return None
+    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    tape = await playback_stock(
+        session, game=game, stock=stock,
+        elapsed_sec=market_elapsed_seconds(game, now), now=now,
+        reference_row=ref, persist=False,
+    )
     side = order.side
     # THE DEALER'S EXECUTABLE SIDE. A SELL meets the bid, a BUY meets the ask, and
     # that side has to be a live quote -- not missing, not crossed, not stale.
-    quote, why = dealer_quote_is_executable(ref=ref, stock=stock, side=side, now=now)
+    quote, why = dealer_quote_is_executable(ref=ref, stock=stock, side=side, now=now, replay_price=tape.market_price)
     if quote is None:
         logger.warning(
             "dealer fill declined for %s order %s: %s (bid=%s ask=%s ref=%s)",
@@ -757,13 +730,13 @@ async def try_dealer_fill(
             return None
     price = _fill_price(side, order.price_type, limit, quote)
     promised = to_dec(order.promised_price) if order.promised_price is not None else None
-    price = _promised_price_or_touch(order, ref, price, stock)
     return await _execute(
         session, order, game, stock, ref, submitter_pf,
         submitter_holding, submitter_short, pool, price, now,
         route=ROUTE_DEALER_TOPUP,
         executable_quote=quote,
         promised_price=promised,
+        tape=tape,
     )
 
 
@@ -804,7 +777,7 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     # Emergency restriction. Refused here, before the game row or any account is
     # touched, so a refused submission has no side effects at all.
     assert_sell_limit_allowed(price_type=price_type, side=side)
-    game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update())).scalar_one_or_none()
+    game = (await session.execute(select(Game).where(Game.id == game_id).with_for_update(read=True))).scalar_one_or_none()
     if game is None: raise ResourceNotFoundError("Game not found.")
     if game.status == GameStatus.SHORT_SETTLEMENT.value:
         if deferred_sell:
@@ -850,22 +823,16 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     if price_type == OrderPriceType.LIMIT.value:
         if limit is None or limit <= ZERO or limit % to_dec(stock.tick_size) != ZERO:
             raise OrderValidationError("A positive tick-aligned limit_price is required.")
-    quote = ask if side == OrderSide.BUY.value else bid
+    quote, _reason = dealer_quote_is_executable(
+        ref=ref, stock=stock, side=side, now=order_now, replay_price=tape.market_price,
+    )
     pct = to_dec(game.market_order_collar_pct)
-    collar = round_to_tick(quote*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
-    # Is this order eligible to trade against the dealer's touch right now? The
-    # side that will trade is ``quote`` (ask for a buy, bid for a sell), and the
-    # limit bound is checked on THAT side -- see ``_is_triggered``.
-    triggered = _is_triggered(intent, price_type, limit, bid, ask, side=side)
-    if triggered and limit is not None:
-        if side == OrderSide.BUY.value and quote > limit: triggered = False
-        if side == OrderSide.SELL.value and quote < limit: triggered = False
-    # The price an eligible order prints at is the touch, NEVER the limit. This is
-    # computed unconditionally so the value is well defined for the reservation
-    # below, but it is only ever booked when ``triggered`` is true -- and even then
-    # ``assert_limit_integrity`` re-checks it immediately before the ledger moves.
-    execution_price = _fill_price(side, price_type, limit, quote)
-    now = datetime.now(timezone.utc); seq = stock.next_order_seq; stock.next_order_seq += 1
+    collar = round_to_tick(tape.market_price*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
+    triggered = quote is not None and _is_triggered(
+        intent, price_type, limit, quote, quote, side=side,
+    )
+    execution_price = _fill_price(side, price_type, limit, tape.market_price)
+    now = order_now; seq = stock.next_order_seq; stock.next_order_seq += 1
     order = Order(game_id=game_id, game_participant_id=game_participant_id, stock_id=stock.id,
         client_order_id=client_id, sequence_num=seq, intent=intent, side=side, price_type=price_type,
         time_in_force=tif, limit_price=limit, collar_price=collar if price_type == OrderPriceType.MARKET.value else None,
@@ -916,6 +883,7 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
                 route=ROUTE_SUBMISSION,
                 executable_quote=quote,
                 promised_price=to_dec(order.promised_price) if order.promised_price is not None else None,
+                tape=tape,
             ))
     elif tif == TimeInForce.IOC.value:
         await _release(session, order, game, stock, pf, holding, short, pool, "ioc_unfilled")
@@ -937,43 +905,23 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
 
 
 async def process_scenario_open_orders(session: AsyncSession, *, game: Game, stock: Stock,
-                                       now: datetime) -> list[SimulatedTradeNotice]:
-    """Re-evaluate every resting order on this instrument against the current quote.
+                                       now: datetime, lock_held: bool = False) -> list[SimulatedTradeNotice]:
+    """Expire or fill resting orders under the per-instrument matching lock.
 
-    This is the exchange's per-tick matching pass, and the ONLY thing that can fill
-    an order which did not trade at submission. It runs against the committed book,
-    inside the per-instrument advisory lock the runtime worker takes before it
-    touches this game (see ``BackgroundEngineLoops._tick_game``), so it cannot
-    interleave with a submission or a cancel for the same instrument.
-
-    For each live order, in ``sequence_num`` order -- price-time priority, so an
-    earlier order prints first when two become eligible on the same tick:
-
-    1. **Expiry.** A time in force that has run out is retired and its reservations
-       released. Before this check existed an order could neither be filled nor
-       expire, so a GTD order rested for ever and its cash stayed frozen.
-
-    2. **Eligibility against a real executable price.** A BUY needs an ask at or
-       below its limit; a SELL needs a bid at or above its limit. The executable
-       price is the tightest available: the dealer's published touch, or a better
-       price another participant is resting. An ineligible order
-       is left exactly as it is -- no fill, no state change.
-
-    3. **Execution at the touch, never at the limit.** A limit is a bound, not a
-       price. When the market has gapped through it the participant keeps the
-       improvement; the dealer does not print at the limit and retain the
-       difference.
-
-    Historical replay remains the only thing that moves the tape: this function
-    reads the quote and never writes one. No participant is invented and no tick is
-    treated as a counterparty -- the counterparty is the dealer whose firm quote
-    this is, or a participant whose order is already in this book.
+    Eligibility uses the replay price; a LIMIT books exactly its submitted price.
+    Quote sanity is a separate fail-closed dealer gate.
     """
+    if not lock_held:
+        await acquire_stock_matching_lock(session, game.id, stock.id)
     ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id,
         MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
     bid, ask = executable_edges(ref)
-    if bid is None and ask is None:
-        return []
+    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    tape = await playback_stock(
+        session, game=game, stock=stock,
+        elapsed_sec=market_elapsed_seconds(game, now), now=now,
+        reference_row=ref, persist=False,
+    )
     orders = (await session.execute(select(Order).where(Order.game_id == game.id, Order.stock_id == stock.id,
         Order.status.in_([OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value])
     ).order_by(Order.sequence_num).with_for_update())).scalars().all()
@@ -1081,7 +1029,8 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
         # is not live. (Participant orders are not subject to this rule: they are
         # real resting liquidity at their own price.)
         executable, why = dealer_quote_is_executable(
-            ref=ref, stock=stock, side=order.side, now=now
+            ref=ref, stock=stock, side=order.side, now=now,
+            replay_price=tape.market_price,
         )
         if executable is None:
             if order.limit_price is not None:
@@ -1098,7 +1047,7 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
             order.intent,
             order.price_type,
             order.limit_price,
-            bid if bid is not None else executable,
+            executable,
             executable,
             side=order.side,
         ):
@@ -1110,6 +1059,7 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
             session, order, game, stock, ref, pf, holding, short, pool, price, now,
             route=ROUTE_RESTING_TICK,
             executable_quote=executable,
+            tape=tape,
         ))
     await session.flush()
     return out
