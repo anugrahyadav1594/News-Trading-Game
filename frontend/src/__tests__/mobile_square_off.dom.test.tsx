@@ -436,6 +436,25 @@ describe("the position list follows the authoritative snapshot", () => {
     expect(toasts.some((t) => /RELIANCE/.test(t.detail ?? ""))).toBe(true);
   });
 
+  it("treats a timeout as unknown and refreshes the authoritative account", async () => {
+    seed({ positions: { long: { symbol: "RELIANCE", qty: 100 } } });
+    squareOff.mockRejectedValue(new TypeError("network timeout"));
+    const refreshPrivate = vi.fn().mockResolvedValue(undefined);
+    const refreshSymbol = vi.fn().mockResolvedValue(undefined);
+    useTerminalStore.setState({ refreshPrivateData: refreshPrivate, refreshSymbolData: refreshSymbol } as never);
+    render(<MobileAccountView />);
+    click(byTestId("square-off-LONG-RELIANCE"));
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => {
+      (confirmButton() as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(refreshPrivate).toHaveBeenCalled();
+    expect(useTerminalStore.getState().toasts.some((t) =>
+      /outcome unknown/i.test(t.title) && /may have completed/i.test(t.detail ?? "")
+    )).toBe(true);
+  });
+
   it("shows a partial close's remaining quantity from the snapshot, not a local guess", async () => {
     seed({ positions: { long: { symbol: "RELIANCE", qty: 100 } } });
     squareOff.mockResolvedValue({

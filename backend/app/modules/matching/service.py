@@ -801,6 +801,9 @@ async def place_order(
         if exec_price is None:
             continue
         fill_qty = min(order.remaining_quantity, resting.remaining_quantity)
+        if (fill_qty <= 0 or tape.symbol != stock.symbol
+                or not isinstance(tape.sequence_no, int) or tape.sequence_no < 1):
+            raise OrderValidationError("Invalid replay context or no remaining order quantity.")
         # ---- the one invariant that must hold on the participant route too -----
         #
         # The book query already bounds each side (a BUY only meets a resting SELL
@@ -1252,6 +1255,7 @@ async def place_order(
             submitter_short=submitter_short,
             pool=pool,
             now=now,
+            tape=tape,
         )
         if dealer_notice is not None:
             # The print is a real trade for this participant: it must appear in the

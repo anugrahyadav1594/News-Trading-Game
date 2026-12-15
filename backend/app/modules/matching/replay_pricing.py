@@ -8,9 +8,11 @@ from decimal import Decimal
 
 
 def eligible(*, side: str, price_type: str, limit: Decimal | None, replay_price: Decimal) -> bool:
+    if side not in ("BUY", "SELL") or not replay_price.is_finite() or replay_price <= 0:
+        return False
     if price_type == "MARKET":
         return True
-    if price_type != "LIMIT" or limit is None:
+    if price_type != "LIMIT" or limit is None or not limit.is_finite() or limit <= 0:
         return False
     return replay_price <= limit if side == "BUY" else replay_price >= limit
 

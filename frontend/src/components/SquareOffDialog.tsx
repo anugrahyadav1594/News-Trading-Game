@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, TriangleAlert, X } from "lucide-react";
-import { exchangeApi } from "@/lib/api";
+import { exchangeApi, ExchangeApiError } from "@/lib/api";
 import {
   formatINR,
   formatPrice,
@@ -135,11 +135,19 @@ export function SquareOffDialog({ target, gameId, onClose, onSettled }: Props) {
       setReceipt(result);
       await onSettled(rowForSettled);
     } catch (err) {
+      const knownRejection = err instanceof ExchangeApiError && err.status >= 400 && err.status < 500;
       pushToast({
         tone: "error",
-        title: "Square off rejected — position unchanged",
-        detail: err instanceof Error ? err.message : "The exchange could not close this position.",
+        title: knownRejection ? "Square off rejected" : "Square off outcome unknown",
+        detail: knownRejection
+          ? err.message
+          : `The request may have completed. Refresh your account and check the order history before retrying. ${err instanceof Error ? err.message : ""}`,
       });
+      if (!knownRejection) {
+        // A timeout or server error can occur after the financial transaction commits.
+        // Reconcile with the server; never infer that the position is unchanged.
+        try { await onSettled(rowForSettled); } catch { /* Keep the unknown outcome visible. */ }
+      }
     } finally {
       inFlightRef.current = false;
       setSubmitting(false);

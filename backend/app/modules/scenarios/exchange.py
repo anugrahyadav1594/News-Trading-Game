@@ -237,36 +237,11 @@ def fee_for(game: Game, gross: Decimal) -> Decimal:
     return to_dec(to_dec(gross) * rate)
 
 
-def _is_triggered(
-    intent: str,
-    price_type: str,
-    limit: Decimal | None,
-    bid: Decimal,
-    ask: Decimal,
-    *,
-    side: str | None = None,
-) -> bool:
-    """Is this order eligible to trade against the dealer's touch right now?
+def _is_triggered(side: str, price_type: str, limit: Decimal | None, replay_price: Decimal) -> bool:
+    """Apply the canonical replay eligibility rule to a scenario order."""
+    from app.modules.matching.replay_pricing import eligible
+    return eligible(side=side, price_type=price_type, limit=limit, replay_price=replay_price)
 
-    A BUY is eligible when the offer is at or below its limit; a SELL when the bid
-    is at or above its limit. Market orders have no limit to test.
-
-    The side is resolved from ``side`` when given, otherwise from ``intent``. It is
-    resolved the same way the EXECUTION path resolves it -- a trigger tested on one
-    side and filled on the other is how a sell gets measured against the wrong
-    quote. The only case where ``intent`` alone is not enough is a unified SELL
-    whose intent has not been resolved yet (it is empty at that point); callers that
-    can be in that state pass ``side`` explicitly.
-    """
-    if price_type == OrderPriceType.MARKET.value:
-        return True
-    if limit is None:
-        return False
-    if side is not None:
-        is_buy = side == OrderSide.BUY.value
-    else:
-        is_buy = intent in (OrderIntent.BUY_LONG.value, OrderIntent.BUY_TO_COVER.value)
-    return ask <= limit if is_buy else bid >= limit
 
 
 async def _accounts(session: AsyncSession, pid: uuid.UUID, sid: uuid.UUID):
@@ -402,6 +377,9 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     from app.modules.matching.replay_pricing import eligible, execution_price
 
     limit = to_dec(order.limit_price) if order.limit_price is not None else None
+    if (tape.symbol != stock.symbol or not isinstance(tape.sequence_no, int)
+            or tape.sequence_no < 1 or order.remaining_quantity <= 0):
+        raise LimitPriceViolationError("Invalid replay context or no remaining order quantity.")
     if not eligible(side=order.side, price_type=order.price_type, limit=limit,
                     replay_price=tape.market_price):
         raise LimitPriceViolationError("Order is not eligible at the replay price.")
@@ -678,6 +656,7 @@ async def try_dealer_fill(
     submitter_short: ShortPosition,
     pool: BorrowingPoolInventory,
     now: datetime,
+    tape=None,
 ) -> SimulatedTradeNotice | None:
     """Fill an order's remainder against the simulated dealer.
 
@@ -702,12 +681,13 @@ async def try_dealer_fill(
             stock.symbol, ref.best_bid, ref.best_ask,
         )
         return None
-    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
-    tape = await playback_stock(
-        session, game=game, stock=stock,
-        elapsed_sec=market_elapsed_seconds(game, now), now=now,
-        reference_row=ref, persist=False,
-    )
+    if tape is None:
+        from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+        tape = await playback_stock(
+            session, game=game, stock=stock,
+            elapsed_sec=market_elapsed_seconds(game, now), now=now,
+            reference_row=ref, persist=False,
+        )
     side = order.side
     # THE DEALER'S EXECUTABLE SIDE. A SELL meets the bid, a BUY meets the ask, and
     # that side has to be a live quote -- not missing, not crossed, not stale.
@@ -720,14 +700,8 @@ async def try_dealer_fill(
         )
         return None
     limit = to_dec(order.limit_price) if order.limit_price is not None else None
-    if order.price_type == OrderPriceType.LIMIT.value:
-        if limit is None:
-            return None
-        # The limit bound, checked on the side that will actually trade.
-        if side == OrderSide.BUY.value and quote > limit:
-            return None
-        if side == OrderSide.SELL.value and quote < limit:
-            return None
+    if not _is_triggered(side, order.price_type, limit, tape.market_price):
+        return None
     price = _fill_price(side, order.price_type, limit, quote)
     promised = to_dec(order.promised_price) if order.promised_price is not None else None
     return await _execute(
@@ -828,9 +802,7 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     )
     pct = to_dec(game.market_order_collar_pct)
     collar = round_to_tick(tape.market_price*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
-    triggered = quote is not None and _is_triggered(
-        intent, price_type, limit, quote, quote, side=side,
-    )
+    triggered = quote is not None and _is_triggered(side, price_type, limit, tape.market_price)
     execution_price = _fill_price(side, price_type, limit, tape.market_price)
     now = order_now; seq = stock.next_order_seq; stock.next_order_seq += 1
     order = Order(game_id=game_id, game_participant_id=game_participant_id, stock_id=stock.id,
@@ -1039,18 +1011,7 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
                     order.id, stock.symbol, why,
                 )
             continue
-        # The rule itself lives in ONE place, shared with the submission path: a BUY
-        # needs ask <= limit, a SELL needs bid >= limit. A quote missing on a side is
-        # passed through as that side's own executable price, which can only make the
-        # test stricter, never looser.
-        if not _is_triggered(
-            order.intent,
-            order.price_type,
-            order.limit_price,
-            executable,
-            executable,
-            side=order.side,
-        ):
+        if not _is_triggered(order.side, order.price_type, order.limit_price, tape.market_price):
             continue
         price = _fill_price(order.side, order.price_type, order.limit_price, executable)
         if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, price, now):
