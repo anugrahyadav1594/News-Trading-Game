@@ -372,6 +372,13 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
             session, game=game, stock=stock, reference_row=ref, now=now,
         )
     tape.validate_for(game, stock)
+    # Recheck immediately before any financial mutation; no price substitution.
+    from app.modules.pricing.execution_quote import validate_execution_quote
+    valid_quote, quote_reason = validate_execution_quote(
+        ref=ref, stock=stock, side=order.side, snapshot=tape, now=datetime.now(timezone.utc),
+    )
+    if valid_quote is None:
+        raise OrderValidationError(f"Dealer quote unavailable: {quote_reason}.")
     # Fail closed even if a caller forgot eligibility or chose a touch price.
     from app.modules.matching.replay_pricing import eligible, execution_price
 
@@ -602,48 +609,11 @@ def executable_edges(
 DEALER_QUOTE_MAX_DEVIATION_PCT = Decimal("5.0")
 
 
-def dealer_quote_is_executable(
-    *,
-    ref: MarketReferencePrice,
-    stock: Stock,
-    side: str,
-    now: datetime,
-    replay_price: Decimal | None = None,
-) -> tuple[Decimal | None, str]:
-    """``(executable_price, reason)`` for a DEALER execution on ``side``.
-
-    A SELL meets the dealer's BID; a BUY meets the dealer's ASK. Never the other
-    side -- using the wrong side is how a sell gets the offer's price.
-
-    The returned price is ``None`` (with a reason) when the dealer cannot be
-    traded against right now:
-
-      * that side of the quote is missing or not positive -> ``NO_QUOTE``;
-      * the quote is crossed beyond one tick -> ``CROSSED_QUOTE``;
-      * that side sits further than ``DEALER_QUOTE_MAX_DEVIATION_PCT`` from the
-        tape reference -> ``STALE_QUOTE``.
-
-    A refusal leaves the order resting; it is never a reason to substitute another
-    price (the mark, the reference, or the participant's limit).
-    """
-    bid_raw = to_dec(ref.best_bid) if ref.best_bid is not None else None
-    ask_raw = to_dec(ref.best_ask) if ref.best_ask is not None else None
-    tick = to_dec(stock.tick_size) if getattr(stock, "tick_size", None) else Decimal("0.05")
-    quote = bid_raw if side == OrderSide.SELL.value else ask_raw
-    if bid_raw is None or ask_raw is None or bid_raw <= ZERO or ask_raw <= ZERO:
-        return None, "NO_QUOTE"
-    if bid_raw is not None and ask_raw is not None and bid_raw - ask_raw > tick:
-        return None, "CROSSED_QUOTE"
-    reference = to_dec(replay_price) if replay_price is not None else (
-        to_dec(ref.fundamental_ref_price)
-        if getattr(ref, "fundamental_ref_price", None) is not None
-        else None
-    )
-    if reference is not None and reference > ZERO:
-        deviation_pct = abs(quote - reference) / reference * Decimal("100")
-        if deviation_pct > DEALER_QUOTE_MAX_DEVIATION_PCT:
-            return None, "STALE_QUOTE"
-    return (reference if reference is not None and reference > ZERO else None), "OK" if reference is not None and reference > ZERO else "NO_QUOTE"
+def dealer_quote_is_executable(*, ref: MarketReferencePrice, stock: Stock, side: str,
+                               now: datetime, tape) -> tuple[Decimal | None, str]:
+    """Validate dealer identity, freshness and provenance; price stays replay."""
+    from app.modules.pricing.execution_quote import validate_execution_quote
+    return validate_execution_quote(ref=ref, stock=stock, side=side, snapshot=tape, now=now)
 
 
 async def try_dealer_fill(
@@ -691,7 +661,7 @@ async def try_dealer_fill(
     side = order.side
     # THE DEALER'S EXECUTABLE SIDE. A SELL meets the bid, a BUY meets the ask, and
     # that side has to be a live quote -- not missing, not crossed, not stale.
-    quote, why = dealer_quote_is_executable(ref=ref, stock=stock, side=side, now=now, replay_price=tape.market_price)
+    quote, why = dealer_quote_is_executable(ref=ref, stock=stock, side=side, now=now, tape=tape)
     if quote is None:
         logger.warning(
             "dealer fill declined for %s order %s: %s (bid=%s ask=%s ref=%s)",
@@ -785,11 +755,14 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
         session, game=game, stock=stock, reference_row=ref, now=order_now,
     )
     tape.validate_for(game, stock)
+    ref.fundamental_ref_price = tape.market_price
     ref.official_mtm_price = tape.market_price
     await recompute_stock_market_metrics(
         session, game=game, stock=stock, ref_row=ref, now=order_now,
         quote_anchor=tape.market_price,
     )
+    from app.modules.pricing.execution_quote import publish_execution_quote
+    tape = publish_execution_quote(ref=ref, stock=stock, game=game, snapshot=tape, now=order_now)
     if ref.best_bid is None or ref.best_ask is None: raise OrderValidationError("Scenario quotes are unavailable.")
     bid, ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
     limit = to_dec(req.limit_price) if req.limit_price is not None else None
@@ -797,7 +770,7 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
         if limit is None or limit <= ZERO or limit % to_dec(stock.tick_size) != ZERO:
             raise OrderValidationError("A positive tick-aligned limit_price is required.")
     quote, _reason = dealer_quote_is_executable(
-        ref=ref, stock=stock, side=side, now=order_now, replay_price=tape.market_price,
+        ref=ref, stock=stock, side=side, now=order_now, tape=tape,
     )
     pct = to_dec(game.market_order_collar_pct)
     collar = round_to_tick(tape.market_price*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
@@ -877,7 +850,7 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
 
 async def process_scenario_open_orders(session: AsyncSession, *, game: Game, stock: Stock,
                                        now: datetime, lock_held: bool = False,
-                                       playback_result=None) -> list[SimulatedTradeNotice]:
+                                       playback_result=None, execution_snapshot=None) -> list[SimulatedTradeNotice]:
     """Expire or fill resting orders under the per-instrument matching lock.
 
     Eligibility uses the replay price; a LIMIT books exactly its submitted price.
@@ -893,10 +866,13 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
     )
     # Expiry still runs on an exhausted tape; only financial fills are refused.
     try:
-        tape = (snapshot_from_playback(game=game, stock=stock, playback=playback_result, captured_at=now)
+        tape = (execution_snapshot if execution_snapshot is not None else
+                snapshot_from_playback(game=game, stock=stock, playback=playback_result, captured_at=now)
                 if playback_result is not None else await capture_replay_execution_snapshot(
                     session, game=game, stock=stock, reference_row=ref, now=now))
+        tape.validate_for(game, stock)
     except OrderValidationError:
+        logger.warning("Resting-order execution skipped: invalid replay context for %s", stock.symbol)
         tape = None
     orders = (await session.execute(select(Order).where(Order.game_id == game.id, Order.stock_id == stock.id,
         Order.status.in_([OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value])
@@ -1006,7 +982,7 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
         # real resting liquidity at their own price.)
         executable, why = dealer_quote_is_executable(
             ref=ref, stock=stock, side=order.side, now=now,
-            replay_price=tape.market_price,
+            tape=tape,
         )
         if executable is None:
             if order.limit_price is not None:

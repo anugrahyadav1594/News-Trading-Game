@@ -423,7 +423,7 @@ async def compute_participant_valuation(
                     estimated_net_close_pnl=to_dec(gross - fee),
                     market_value=val,
                     quote_version=_quote_version(ref),
-                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_timestamp=getattr(ref, "quote_published_at", None) if ref is not None else None,
                     quote_status="OK",
                 )
             )
@@ -444,7 +444,7 @@ async def compute_participant_valuation(
                     estimated_net_close_pnl=None,
                     market_value=val,
                     quote_version=_quote_version(ref),
-                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_timestamp=getattr(ref, "quote_published_at", None) if ref is not None else None,
                     quote_status="NO_EXECUTABLE_BID",
                 )
             )
@@ -488,7 +488,7 @@ async def compute_participant_valuation(
                     estimated_net_close_pnl=to_dec(gross - fee),
                     market_value=liab,
                     quote_version=_quote_version(ref),
-                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_timestamp=getattr(ref, "quote_published_at", None) if ref is not None else None,
                     quote_status="OK",
                 )
             )
@@ -509,7 +509,7 @@ async def compute_participant_valuation(
                     estimated_net_close_pnl=None,
                     market_value=liab,
                     quote_version=_quote_version(ref),
-                    quote_timestamp=getattr(ref, "updated_at", None) if ref is not None else None,
+                    quote_timestamp=getattr(ref, "quote_published_at", None) if ref is not None else None,
                     quote_status="NO_EXECUTABLE_ASK",
                 )
             )

@@ -133,11 +133,10 @@ async def evaluate_and_enforce_margins(
         # When invoked by the authoritative tick, value and cover against its
         # captured forming candle, not an independently changed reference row.
         tape = execution_snapshots.get(sp.stock_id) if execution_snapshots is not None else None
-        if execution_snapshots is not None and tape is None:
-            continue  # no valid replay context: never trade on a stale mark
-        if tape is not None:
-            tape.validate_for(game, stock)
-        mark_px = tape.market_price if tape is not None else to_dec(ref.official_mtm_price)
+        if tape is None:
+            continue  # no valid replay context: never evaluate risk from a stale mark
+        tape.validate_for(game, stock)
+        mark_px = tape.market_price
         liability = to_dec(mark_px * Decimal(sp.borrowed_shares))
         if liability <= ZERO:
             continue

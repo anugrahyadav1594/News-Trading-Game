@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # Rate Limiting & Broadcast Conflation
     ORDER_RATE_LIMIT_PER_10S: int = 60
     WS_MARKET_TICK_MS: int = 150
+    # The replay worker publishes once per second; allow up to three missed ticks.
+    DEALER_QUOTE_MAX_AGE_SEC: float = 3.0
 
     # Seed Demo Tournament on Startup (for local/preview convenience)
     AUTO_SEED_DEMO: bool = False

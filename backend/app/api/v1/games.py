@@ -189,6 +189,7 @@ async def build_stocks_watchlist(
                 "replay": candle_state.get("replay"),
                 "candle_open": str(candle_state["candle_open"]),
                 "last_price": str(shown_px),
+                "quote_replay_sequence_no": ref.quote_replay_sequence_no,
                 "candle_sequence_no": candle_state["sequence_no"],
                 "sequence_no": candle_state["sequence_no"],
                 "candle_formation_sec": candle_state["formation_elapsed_sec"],
@@ -206,10 +207,10 @@ async def build_stocks_watchlist(
                 # Quote freshness, so the client can label a stale mark instead of
                 # extrapolating one. Same revision the valuation rows carry.
                 "quote_version": (
-                    int(ref.updated_at.timestamp() * 1000) if ref.updated_at else 0
+                    int(ref.quote_version or 0)
                 ),
                 "quote_timestamp": (
-                    ref.updated_at.isoformat() if ref.updated_at is not None else None
+                    ref.quote_published_at.isoformat() if ref.quote_published_at is not None else None
                 ),
                 "final_settlement_price": (
                     str(to_dec(ref.final_settlement_price)) if ref.final_settlement_price is not None else None

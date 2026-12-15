@@ -67,6 +67,13 @@ class MarketReferencePrice(Base):
     impact_sell_quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False, default=Decimal("0"))
     impact_alpha: Mapped[Decimal | None] = mapped_column(Numeric(8, 6), nullable=True)
 
+    # Execution quote provenance is independent of unrelated reference-row writes.
+    quote_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    quote_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    quote_replay_sequence_no: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    quote_replay_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    quote_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
 

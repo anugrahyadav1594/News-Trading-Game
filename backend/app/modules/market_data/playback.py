@@ -422,7 +422,7 @@ async def source_for_candle(
     # NO SYNTHETIC FALLBACK. An instrument without a dataset has no historical
     # OHLCV to replay, so the replay holds its seeded opening price flat rather
     # than walking a trajectory or generating seeded wicks. Prices in this engine
-    # come from the dataset and from participant fills; nowhere else.
+    # come from the replay dataset; fills only contribute execution statistics.
     opening = to_dec(ctx.stock.opening_price) if ctx.stock.opening_price is not None else None
     flat_open = opening if opening is not None else to_dec(ctx.final_source_close or 0)
     return Ohlc(flat_open, flat_open, flat_open, flat_open), 0, None, None

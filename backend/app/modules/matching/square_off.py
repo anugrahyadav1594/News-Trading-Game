@@ -852,6 +852,15 @@ async def square_off_position(
         session, game=game, stock=stock, now=quote_now, reference_row=ref_row,
     )
 
+    if ref_row is None:
+        raise OrderValidationError("Dealer quote unavailable for square off.")
+    from app.modules.pricing.execution_quote import validate_execution_quote
+    quote_price, quote_reason = validate_execution_quote(
+        ref=ref_row, stock=stock, side=position_side_enum, snapshot=tape, now=quote_now,
+    )
+    if quote_price is None:
+        raise OrderValidationError(f"Dealer quote unavailable for square off: {quote_reason}.")
+
     # One published quote, read under the instrument lock. The policy, the promise
     # recorded on the order and the receipt all come from this single snapshot, so
     # the number the participant is shown is the number the order carries.
@@ -1219,11 +1228,10 @@ async def quote_square_off(
         position_id=position_id,
     )
 
-    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
     quote_now = datetime.now(timezone.utc)
-    tape = await playback_stock(
-        session, game=game, stock=stock, elapsed_sec=market_elapsed_seconds(game, quote_now),
-        now=quote_now, reference_row=ref_row, persist=False,
+    tape = await capture_replay_execution_snapshot(
+        session, game=game, stock=stock, now=quote_now, reference_row=ref_row,
     )
     best_bid = to_dec(ref_row.best_bid) if ref_row is not None and ref_row.best_bid is not None else None
     best_ask = to_dec(ref_row.best_ask) if ref_row is not None and ref_row.best_ask is not None else None
@@ -1255,6 +1263,22 @@ async def quote_square_off(
         reference_price=tape.market_price,
         tick=_tick_for(stock),
     )
+    # A preview is indicative, but must not claim a stale dealer quote is usable.
+    if ref_row is not None:
+        from app.modules.pricing.execution_quote import validate_execution_quote
+        valid_quote, quote_reason = validate_execution_quote(
+            ref=ref_row, stock=stock, side=closing_side, snapshot=tape, now=quote_now,
+        )
+    else:
+        valid_quote, quote_reason = None, "NO_QUOTE"
+    if valid_quote is None:
+        from dataclasses import replace
+        liquidity = replace(liquidity, expected_fill_quantity=0,
+                            expected_remaining_quantity=quantity, price=None,
+                            price_basis="NONE", reasons=(quote_reason,),
+                            warnings=(f"Close unavailable: {quote_reason}.",))
+        estimated = None
+
     # The executable (pre-fee) P&L at the policy price -- the number the dialog
     # should headline as "if you close now". ``liquidity.price`` is the policy price,
     # not the raw touch, so preview and execution cannot disagree.
@@ -1291,8 +1315,8 @@ async def quote_square_off(
         estimated_close_fee=fee,
         estimated_net_close_pnl=net_close,
         mark_price=mark_price,
-        quote_version=int(ref_row.updated_at.timestamp() * 1000) if ref_row is not None and ref_row.updated_at else 0,
-        quote_timestamp=ref_row.updated_at if ref_row is not None else None,
+        quote_version=int(ref_row.quote_version or 0) if ref_row is not None else 0,
+        quote_timestamp=ref_row.quote_published_at if ref_row is not None else None,
         quote_fingerprint=quote_from_reference(
             game_id=game_id, stock_id=stock.id, ref_row=ref_row,
             tick_size=_tick_for(stock),

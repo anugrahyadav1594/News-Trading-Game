@@ -146,13 +146,13 @@ async def apply_released_news_to_market(*_args, **_kwargs):
     """REMOVED: news no longer moves prices, and no longer exists to move them.
 
     A headline used to be a price shock with a permanent component and a decaying
-    impulse. This product has no news engine at all: the historical replay owns the
-    reference price and participant fills own the live overlay. The function is
+    impulse. This product has no news engine: the forming replay candle owns the
+    market mark. The function is
     kept only as a tombstone so a stale caller fails loudly.
     """
     raise RuntimeError(
         "apply_released_news_to_market has been removed: prices come from the "
-        "replayed CSV tape and executed participant flow, never from a headline."
+        "replayed CSV tape, never from participant flow or a headline."
     )
 
 
@@ -272,6 +272,7 @@ async def recompute_stock_market_metrics(
     Callers that genuinely want it can still pass ``sync_history=True``.
     """
     ts = now or datetime.now(timezone.utc)
+    previous_dealer_quote = (ref_row.best_bid, ref_row.best_ask)
 
     # ------------------------------------------------------------------
     # The reference price only ever comes from replaying the historical data.
@@ -409,6 +410,14 @@ async def recompute_stock_market_metrics(
         ref_row.rolling_vwap = None
     # Trades affect LTP and statistics, never the replay-based valuation mark.
     ref_row.official_mtm_price = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
+    if (previous_dealer_quote != (ref_row.best_bid, ref_row.best_ask)
+            or (ref_row.quote_replay_price is not None
+                and ref_row.quote_replay_price != ref_row.official_mtm_price)):
+        # A generic metrics refresh cannot assert replay-sequence provenance.
+        ref_row.quote_published_at = None
+        ref_row.quote_replay_sequence_no = None
+        ref_row.quote_replay_price = None
+        ref_row.quote_fingerprint = None
 
     # Rolling Realized Volatility across last 25 trades
     if agg is not None:

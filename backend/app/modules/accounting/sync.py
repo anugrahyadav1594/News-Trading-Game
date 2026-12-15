@@ -591,7 +591,9 @@ async def quote_versions_for_game(
                 MarketReferencePrice.official_mtm_price,
                 MarketReferencePrice.best_bid,
                 MarketReferencePrice.best_ask,
-                MarketReferencePrice.updated_at,
+                MarketReferencePrice.quote_published_at,
+                MarketReferencePrice.quote_version,
+                MarketReferencePrice.quote_replay_sequence_no,
             )
             .join(
                 MarketReferencePrice,
@@ -602,9 +604,10 @@ async def quote_versions_for_game(
         )
     ).all()
     out: dict[str, Any] = {}
-    for symbol, mark, bid, ask, updated in rows:
+    for symbol, mark, bid, ask, updated, version, replay_sequence_no in rows:
         out[symbol] = {
-            "quote_version": int(updated.timestamp() * 1000) if updated else 0,
+            "quote_version": int(version or 0),
+            "replay_sequence_no": replay_sequence_no,
             "mark_price": str(mark),
             "best_bid": str(bid) if bid is not None else None,
             "best_ask": str(ask) if ask is not None else None,

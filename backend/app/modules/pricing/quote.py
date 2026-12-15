@@ -170,25 +170,15 @@ def quote_from_reference(
             to_dec(ref_row.last_traded_price) if ref_row.has_trades else None
         ),
         quote_version=quote_version_from_row(ref_row),
-        quote_timestamp=getattr(ref_row, "updated_at", None),
+        quote_timestamp=getattr(ref_row, "quote_published_at", None),
         status=status,
         price_basis=price_basis,
     )
 
 
 def quote_version_from_row(ref_row: MarketReferencePrice | None) -> int:
-    """Monotonic-ish revision of a published quote.
-
-    ``market_reference_prices`` has no quote counter; the worker bumps
-    ``updated_at`` on every tick, so the millisecond timestamp *is* the revision.
-    It only ever moves forward, which is all a freshness check needs.
-
-    This used to be ``int(ref_row.id is not None)`` -- a constant 1, so every quote
-    in every game reported "version 1" and a client could not tell a fresh quote
-    from a five-minute-old one. One helper, one answer.
-    """
-    ts = getattr(ref_row, "updated_at", None) if ref_row is not None else None
-    return int(ts.timestamp() * 1000) if ts is not None else 0
+    """Dedicated dealer publication version, independent of trade statistics."""
+    return int(ref_row.quote_version or 0) if ref_row is not None else 0
 
 
 def assert_quote_unchanged(expected: MarketQuote, current: MarketQuote) -> None:

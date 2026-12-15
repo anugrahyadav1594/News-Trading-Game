@@ -32,6 +32,7 @@ class ReplayExecutionSnapshot:
     candle_index: int
     dataset_id: UUID | None
     source_sequence_no: int | None
+    quote_version: int | None = None
 
     def validate_for(self, game: Game, stock: Stock) -> None:
         if (stock.game_id != game.id or self.game_id != game.id or self.stock_id != stock.id or self.symbol != stock.symbol
@@ -56,7 +57,13 @@ async def capture_replay_execution_snapshot(
     elapsed = market_elapsed_seconds(game, captured_at)
     playback = await playback_stock(session, game=game, stock=stock, elapsed_sec=elapsed,
                                     now=captured_at, reference_row=reference_row, persist=False)
-    return snapshot_from_playback(game=game, stock=stock, playback=playback, captured_at=captured_at)
+    snapshot = snapshot_from_playback(game=game, stock=stock, playback=playback, captured_at=captured_at)
+    if (reference_row is not None and reference_row.quote_replay_sequence_no == snapshot.sequence_no
+            and reference_row.quote_replay_price == snapshot.market_price
+            and reference_row.quote_version):
+        from dataclasses import replace
+        snapshot = replace(snapshot, quote_version=reference_row.quote_version)
+    return snapshot
 
 
 def snapshot_from_playback(*, game: Game, stock: Stock, playback, captured_at: datetime) -> ReplayExecutionSnapshot:

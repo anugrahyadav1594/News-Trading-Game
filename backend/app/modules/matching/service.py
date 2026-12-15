@@ -468,6 +468,8 @@ async def place_order(
         session, game=game, stock=stock, ref_row=ref_row, now=now,
         quote_anchor=tape.market_price,
     )
+    from app.modules.pricing.execution_quote import publish_execution_quote
+    tape = publish_execution_quote(ref=ref_row, stock=stock, game=game, snapshot=tape, now=now)
 
     limit_px: Decimal | None = None
     collar_px: Decimal | None = None
@@ -858,6 +860,18 @@ async def place_order(
         buyer_short = submitter_short if side == OrderSide.BUY.value else other_short
         seller_holding = other_holding if side == OrderSide.BUY.value else submitter_holding
         seller_short = other_short if side == OrderSide.BUY.value else submitter_short
+
+        # The locked order quantities and the common replay price are checked again
+        # immediately before creating the trade or touching either participant leg.
+        tape.validate_for(game, stock)
+        if (fill_qty <= 0 or fill_qty > order.remaining_quantity
+                or fill_qty > resting.remaining_quantity
+                or participant_price(order, resting, tape.market_price) != exec_price):
+            raise OrderValidationError("Participant match no longer satisfies replay execution policy.")
+        assert_limit_integrity(order=order, execution_price=exec_price, route=ROUTE_PARTICIPANT,
+                               reference_price=tape.market_price)
+        assert_limit_integrity(order=resting, execution_price=exec_price, route=ROUTE_PARTICIPANT,
+                               reference_price=tape.market_price)
 
         #For forced liquidation cover where extra cash might be constrained, ensure solvency check
         buyer_fee = to_dec(gross_val * fee_rate)

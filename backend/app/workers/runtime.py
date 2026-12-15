@@ -658,6 +658,12 @@ class BackgroundEngineLoops:
                             trade_aggregates=trade_aggregates,
                             dataset_backed=st.id in mapped_stock_ids,
                         )
+                        if st.id in execution_snapshots:
+                            from app.modules.pricing.execution_quote import publish_execution_quote
+                            execution_snapshots[st.id] = publish_execution_quote(
+                                ref=ref, stock=st, game=game,
+                                snapshot=execution_snapshots[st.id], now=now,
+                            )
                         if self.metrics.leader:
                             t = mark("metrics_pre", t)
                         # ---- resting-order matching ------------------------
@@ -676,6 +682,7 @@ class BackgroundEngineLoops:
                         fills = await process_scenario_open_orders(
                             session, game=game, stock=st, now=now, lock_held=True,
                             playback_result=candle_state,
+                            execution_snapshot=execution_snapshots.get(st.id),
                         )
                         if self.metrics.leader:
                             t = mark("resting_match", t)
