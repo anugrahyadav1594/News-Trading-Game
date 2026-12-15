@@ -311,6 +311,7 @@ async def compute_participant_valuation(
     ref_by_stock = {r.stock_id: r for r in refs}
     mark_prices: dict = {}
     snapshot_versions: dict = {}
+    snapshots_by_stock: dict = {}
     if live:
         # Validate every instrument, including unheld ones: an incomplete map must
         # never silently combine independent market revisions in the same account.
@@ -324,6 +325,7 @@ async def compute_participant_valuation(
             )
             mark_prices[st.id] = to_dec(snapshot.market_price)
             snapshot_versions[str(st.id)] = snapshot.snapshot_version
+            snapshots_by_stock[st.id] = snapshot
     else:
         # Opening allocations and final settlement are not live market marks.
         for st in stocks:
@@ -347,6 +349,23 @@ async def compute_participant_valuation(
         )
     ).scalars().all()
 
+    # A dealer quote is explanatory/executable data only if it is bound to
+    # the exact mark revision used by this valuation.
+    from app.modules.pricing.execution_quote import validate_execution_quote
+    stocks_by_id = {st.id: st for st in stocks}
+    def validated_quote(stock_id):
+        ref = ref_by_stock.get(stock_id)
+        snapshot = snapshots_by_stock.get(stock_id)
+        if ref is None or snapshot is None:
+            return None, None
+        mark, _ = validate_execution_quote(
+            ref=ref, stock=stocks_by_id[stock_id], side="BUY", snapshot=snapshot,
+            now=datetime.now(timezone.utc),
+        )
+        if mark is None:
+            return None, None
+        return to_dec(ref.best_bid), to_dec(ref.best_ask)
+
     fee_rate = (
         to_dec(fee_bps) / Decimal("10000") if fee_bps is not None and to_dec(fee_bps) > ZERO else ZERO
     )
@@ -367,8 +386,7 @@ async def compute_participant_valuation(
         unrealized_long = to_dec(unrealized_long + (val - cost))
 
         ref = ref_by_stock.get(h.stock_id)
-        bid = to_dec(ref.best_bid) if ref is not None and ref.best_bid is not None else None
-        ask = to_dec(ref.best_ask) if ref is not None and ref.best_ask is not None else None
+        bid, ask = validated_quote(h.stock_id)
         # The dealer quote is a gate, never the price; use the replay mark.
         exec_price = decide_close_liquidity(
             side="LONG", quantity=total_long_qty, best_bid=bid, best_ask=ask,
@@ -431,8 +449,7 @@ async def compute_participant_valuation(
         unrealized_short = to_dec(unrealized_short + (sp.sale_proceeds_locked - liab))
 
         ref = ref_by_stock.get(sp.stock_id)
-        bid = to_dec(ref.best_bid) if ref is not None and ref.best_bid is not None else None
-        ask = to_dec(ref.best_ask) if ref is not None and ref.best_ask is not None else None
+        bid, ask = validated_quote(sp.stock_id)
         exec_price = decide_close_liquidity(
             side="SHORT", quantity=sp.borrowed_shares, best_bid=bid, best_ask=ask,
             reference_price=px, tick=ticks.get(sp.stock_id, Decimal("0.05")),

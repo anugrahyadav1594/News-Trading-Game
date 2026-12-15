@@ -413,7 +413,7 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
         "price_type=%s limit=%s tape_ref=%s best_bid=%s best_ask=%s executable_quote=%s "
         "promised=%s exec_price=%s route=%s quote_version=%s quote_ts=%s",
         order.id, order.game_participant_id, stock.symbol, order.side, order.intent,
-        order.price_type, order.limit_price, ref.fundamental_ref_price,
+        order.price_type, order.limit_price, tape.market_price,
         ref.best_bid, ref.best_ask, executable_quote,
         promised_price if promised_price is not None else order.promised_price,
         price, route, getattr(ref, "updated_at", None), getattr(ref, "updated_at", None),
@@ -662,7 +662,7 @@ async def try_dealer_fill(
         logger.warning(
             "dealer fill declined for %s order %s: %s (bid=%s ask=%s ref=%s)",
             stock.symbol, order.id, why, ref.best_bid, ref.best_ask,
-            ref.fundamental_ref_price,
+            tape.market_price,
         )
         return None
     limit = to_dec(order.limit_price) if order.limit_price is not None else None

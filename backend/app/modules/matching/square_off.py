@@ -536,6 +536,13 @@ async def _replay_exact_square_off(
                     )
                 )
             ).scalar_one_or_none()
+            # Retry reporting may describe current liquidity, but it must not
+            # reconstruct a market mark from a legacy reference column.
+            from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+            try:
+                current_replay = load_committed_replay_snapshot(ref=replay_ref, game=game, stock=stock)
+            except OrderValidationError:
+                current_replay = None
             replay_liquidity = decide_close_liquidity(
                 side=side,
                 quantity=int(order.quantity),
@@ -550,9 +557,7 @@ async def _replay_exact_square_off(
                     else None
                 ),
                 reference_price=(
-                    to_dec(replay_ref.fundamental_ref_price)
-                    if replay_ref is not None and replay_ref.fundamental_ref_price is not None
-                    else None
+                    current_replay.market_price if current_replay is not None else None
                 ),
                 tick=_tick_for(stock),
             )

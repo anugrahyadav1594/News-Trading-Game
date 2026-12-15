@@ -82,6 +82,8 @@ def snapshot_from_playback(*, game: Game, stock: Stock, playback, captured_at: d
         source_sequence_no=playback.source_sequence_no,
     )
     snapshot.validate_for(game, stock)
+    if snapshot.dataset_id is None or snapshot.source_sequence_no is None or snapshot.source_sequence_no < 0:
+        raise OrderValidationError("Replay dataset provenance is unavailable.")
     return snapshot
 
 

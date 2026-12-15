@@ -474,12 +474,12 @@ async def place_order(
     else:
         collar = to_dec(game.market_order_collar_pct)
         if side == OrderSide.BUY.value:
-            anchor = ref_row.best_ask if ref_row.best_ask is not None else ref_row.fundamental_ref_price
+            anchor = tape.market_price
             if is_forced_liquidation:
                 collar = max(collar, Decimal("0.2500"))
             collar_px = round_to_tick(anchor * (ONE + collar), stock.tick_size)
         else:
-            anchor = ref_row.best_bid if ref_row.best_bid is not None else ref_row.fundamental_ref_price
+            anchor = tape.market_price
             collar_px = round_to_tick(anchor * (ONE - collar), stock.tick_size)
 
     # 3. Lock submitter's portfolio, holding, and short position
@@ -642,9 +642,8 @@ async def place_order(
         pool.reserved_pool_shares += qty
         order.reserved_borrow_shares = qty
 
-        best_bid_val = ref_row.best_bid or ZERO
-        base_px = limit_px if limit_px is not None else ref_row.fundamental_ref_price
-        margin_anchor_px = max(base_px, best_bid_val)
+        base_px = limit_px if limit_px is not None else tape.market_price
+        margin_anchor_px = max(base_px, tape.market_price)
         req_margin = to_dec(Decimal(qty) * margin_anchor_px * to_dec(game.initial_margin_ratio))
         order.reserved_short_margin = req_margin
         await apply_cash_mutation(
@@ -1602,8 +1601,22 @@ async def get_order_book_depth(
         ref = (await session.execute(select(MarketReferencePrice).where(
             MarketReferencePrice.game_id == game_id, MarketReferencePrice.stock_id == stock_id
         ))).scalar_one()
-        bid = to_dec(ref.best_bid or ref.fundamental_ref_price)
-        ask = to_dec(ref.best_ask or ref.fundamental_ref_price)
+        from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+        from app.modules.pricing.execution_quote import validate_execution_quote
+        try:
+            snapshot = load_committed_replay_snapshot(ref=ref, game=game, stock=stock)
+            quote, _ = validate_execution_quote(
+                ref=ref, stock=stock, side="BUY", snapshot=snapshot,
+                now=datetime.now(timezone.utc),
+            )
+        except OrderValidationError:
+            snapshot, quote = None, None
+        if quote is None:
+            return {"stock_id": str(stock.id), "symbol": stock.symbol, "bids": [], "asks": [],
+                    "best_bid": None, "best_ask": None, "spread": None,
+                    "replay_snapshot_version": snapshot.snapshot_version if snapshot else None,
+                    "liquidity_mode": "UNAVAILABLE"}
+        bid, ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
         tick = to_dec(stock.tick_size)
         depth = max(1, min(levels, 10))
         bids = [{"price": str(bid - tick * i), "quantity": None, "order_count": 1,
@@ -1612,6 +1625,7 @@ async def get_order_book_depth(
                  "simulated": True, "infinite": True} for i in range(depth)]
         return {"stock_id": str(stock.id), "symbol": stock.symbol, "bids": bids, "asks": asks,
                 "best_bid": str(bid), "best_ask": str(ask), "spread": str(ask - bid),
+                "replay_snapshot_version": snapshot.snapshot_version,
                 "liquidity_mode": "INFINITE_SIMULATED_COUNTERPARTY"}
 
     active_orders = (

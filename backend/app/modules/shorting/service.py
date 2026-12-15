@@ -135,7 +135,8 @@ async def evaluate_and_enforce_margins(
         tape = execution_snapshots.get(sp.stock_id) if execution_snapshots is not None else None
         if tape is None:
             continue  # no valid replay context: never evaluate risk from a stale mark
-        tape.validate_for(game, stock)
+        from app.modules.matching.replay_snapshot import require_published_snapshot
+        tape = require_published_snapshot(ref=ref, game=game, stock=stock, snapshot=tape)
         mark_px = tape.market_price
         liability = to_dec(mark_px * Decimal(sp.borrowed_shares))
         if liability <= ZERO:

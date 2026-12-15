@@ -542,7 +542,9 @@ async def finalize_settlement_and_complete_game(
             )
         ).scalar_one()
         await recompute_stock_market_metrics(session, game=game, stock=st, ref_row=ref_row, now=now)
-        ref_row.final_settlement_price = to_dec(ref_row.official_mtm_price)
+        from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+        snapshot = load_committed_replay_snapshot(ref=ref_row, game=game, stock=st)
+        ref_row.final_settlement_price = to_dec(snapshot.market_price)
         final_prices[st.id] = ref_row.final_settlement_price
         final_prices_by_sym[st.symbol] = str(ref_row.final_settlement_price)
 
@@ -769,11 +771,22 @@ async def build_and_persist_leaderboard(
         await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id))
     ).scalars().all()
     price_map: dict[uuid.UUID, Decimal] = {}
-    for r in refs:
-        if use_final_settlement_price and r.final_settlement_price is not None:
-            price_map[r.stock_id] = to_dec(r.final_settlement_price)
+    stocks = (await session.execute(select(Stock).where(Stock.game_id == game.id))).scalars().all()
+    refs_by_stock = {r.stock_id: r for r in refs}
+    from app.core.exceptions import OrderValidationError
+    from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+    for stock in stocks:
+        ref = refs_by_stock.get(stock.id)
+        if use_final_settlement_price or game.status == GameStatus.COMPLETED.value:
+            if ref is None or ref.final_settlement_price is None:
+                raise OrderValidationError("Final settlement price is unavailable.")
+            price_map[stock.id] = to_dec(ref.final_settlement_price)
+        elif game.trading_started_at is None:
+            price_map[stock.id] = to_dec(stock.opening_price)
         else:
-            price_map[r.stock_id] = to_dec(r.official_mtm_price)
+            price_map[stock.id] = to_dec(load_committed_replay_snapshot(
+                ref=ref, game=game, stock=stock
+            ).market_price)
 
     gp_rows = (
         await session.execute(
@@ -799,13 +812,13 @@ async def build_and_persist_leaderboard(
     for h in holdings_all:
         qty = h.available_shares + h.reserved_shares
         if qty > 0:
-            v = to_dec(price_map.get(h.stock_id, ZERO) * Decimal(qty))
+            v = to_dec(price_map[h.stock_id] * Decimal(qty))
             long_val_by_gp[h.game_participant_id] = to_dec(long_val_by_gp.get(h.game_participant_id, ZERO) + v)
 
     short_liab_by_gp: dict[uuid.UUID, Decimal] = {}
     for sp in shorts_all:
         if sp.borrowed_shares > 0:
-            liab = to_dec(price_map.get(sp.stock_id, ZERO) * Decimal(sp.borrowed_shares))
+            liab = to_dec(price_map[sp.stock_id] * Decimal(sp.borrowed_shares))
             short_liab_by_gp[sp.game_participant_id] = to_dec(short_liab_by_gp.get(sp.game_participant_id, ZERO) + liab)
 
     scored: list[dict] = []

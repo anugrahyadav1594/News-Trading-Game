@@ -33,7 +33,6 @@ from app.modules.market_data.playback import (
     get_market_candle_series,
     market_elapsed_seconds,
 )
-from app.modules.pricing.quote import derive_quote
 from app.modules.settlement.service import build_and_persist_leaderboard
 from app.modules.shorting.service import compute_short_position_metrics
 from app.modules.tournament.service import (
@@ -147,23 +146,17 @@ async def build_stocks_watchlist(
         chg = to_dec(shown_px - open_px)
         chg_pct = to_dec((chg / open_px) * HUNDRED) if open_px > ZERO else ZERO
         candle_state = (candle_states or {}).get(st.symbol) or {}
-        # The PUBLISHED quote, read from the columns the market worker writes once
-        # per tick. This used to be re-derived here from the live price with a
-        # hardcoded 12 bps, which meant the watchlist could quote a different bid
-        # from the one the order path framed around the tape reference -- two
-        # independent quote states for the same instrument. There is now one
-        # publisher (the worker) and every reader uses its output.
-        #
-        # Derivation remains only as a fallback for an instrument that has not been
-        # ticked yet (a NULL column), where any quote is better than none and the
-        # game cannot trade on it anyway.
-        if ref.best_bid is not None and ref.best_ask is not None:
-            shown_bid, shown_ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
-        else:
-            shown_bid, shown_ask = derive_quote(
-                shown_px, st.tick_size, getattr(st, "dealer_spread_bps", None)
+        # A quote is a gate, not the mark, and is shown only while its
+        # publication is valid for this exact replay snapshot.
+        shown_bid = shown_ask = None
+        if snapshot is not None:
+            from app.modules.pricing.execution_quote import validate_execution_quote
+            quote_mark, _ = validate_execution_quote(
+                ref=ref, stock=st, side="BUY", snapshot=snapshot, now=now,
             )
-        spread = to_dec(shown_ask - shown_bid)
+            if quote_mark is not None:
+                shown_bid, shown_ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
+        spread = to_dec(shown_ask - shown_bid) if shown_bid is not None and shown_ask is not None else None
         row = {
                 "stock_id": str(st.id),
                 "symbol": st.symbol,
@@ -189,8 +182,8 @@ async def build_stocks_watchlist(
                     str(to_dec(ref.last_traded_price)) if ref.has_trades else None
                 ),
                 "has_trades": ref.has_trades,
-                "best_bid": str(shown_bid),
-                "best_ask": str(shown_ask),
+                "best_bid": str(shown_bid) if shown_bid is not None else None,
+                "best_ask": str(shown_ask) if shown_ask is not None else None,
                 "spread": str(spread) if spread is not None else None,
                 "official_mtm_price": str(mtm),
                 # Quote freshness, so the client can label a stale mark instead of

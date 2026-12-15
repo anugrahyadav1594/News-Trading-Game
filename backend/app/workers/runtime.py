@@ -619,6 +619,10 @@ class BackgroundEngineLoops:
                         session, game=game, window_sec=int(game.settlement_vwap_window_sec)
                     )
                     t = mark("trade_aggs", t)
+                    playback_by_stock = {}
+                    snapshot_candidates = {}
+                    # Stage every instrument's replay before matching any of them.
+                    # All writes still commit with matching and margin as one tick.
                     for st in stocks:
                         ref = refs.get(st.id)
                         if ref is None:
@@ -648,15 +652,33 @@ class BackgroundEngineLoops:
                             snapshot = snapshot_from_playback(
                                 game=game, stock=st, playback=candle_state, captured_at=now,
                             )
-                            execution_snapshots[st.id] = publish_replay_snapshot(
-                                ref=ref, game=game, stock=st, snapshot=snapshot,
-                            )
+                            snapshot_candidates[st.id] = snapshot
                         except OrderValidationError:
                             # No legacy quote or previously published mark may be
                             # used for execution after the source is unavailable.
                             ref.replay_captured_at = None
                             ref.quote_published_at = None
                             ref.quote_replay_snapshot_version = None
+                            continue
+                        playback_by_stock[st.id] = candle_state
+                    # Valuation and margin must never see a partially staged tick.
+                    # No instrument is matched unless the complete map is present.
+                    if len(playback_by_stock) != len(stocks):
+                        logger.warning("Tick matching deferred: incomplete replay snapshot map game=%s", gid)
+                        for ref in refs.values():
+                            ref.replay_captured_at = None
+                            ref.quote_published_at = None
+                            ref.quote_replay_snapshot_version = None
+                    else:
+                        for st in stocks:
+                            execution_snapshots[st.id] = publish_replay_snapshot(
+                                ref=refs[st.id], game=game, stock=st,
+                                snapshot=snapshot_candidates[st.id],
+                            )
+                    for st in stocks:
+                        ref = refs.get(st.id)
+                        candle_state = playback_by_stock.get(st.id)
+                        if ref is None or candle_state is None or len(playback_by_stock) != len(stocks):
                             continue
                         # Publish this tick's forming close before checking resting
                         # orders; matching must not use the previous tick's quote.
@@ -777,7 +799,7 @@ class BackgroundEngineLoops:
 
                     # Legacy 5 s / 60 s OHLCV series: one flush per bucket instead
                     # of two row lookups per instrument per second.
-                    if _history_bucket_changed(now, gid):
+                    if len(playback_by_stock) == len(stocks) and _history_bucket_changed(now, gid):
                         for st in stocks:
                             ref = refs.get(st.id)
                             if ref is None:
@@ -788,9 +810,10 @@ class BackgroundEngineLoops:
                             )
                     t = mark("history", t)
 
-                    margin_events = await evaluate_and_enforce_margins(
-                        session, gid, now=now, execution_snapshots=execution_snapshots,
-                    )
+                    if len(playback_by_stock) == len(stocks):
+                        margin_events = await evaluate_and_enforce_margins(
+                            session, gid, now=now, execution_snapshots=execution_snapshots,
+                        )
                     t = mark("margins", t)
                     clock = compute_clock_state(game, now)
                     market_sec_now = market_sec

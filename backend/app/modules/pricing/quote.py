@@ -163,7 +163,9 @@ def quote_from_reference(
         game_id=game_id,
         stock_id=stock_id,
         tick_size=to_dec(tick_size),
-        mark_price=to_dec(ref_row.official_mtm_price),
+        mark_price=(to_dec(ref_row.replay_price)
+                    if ref_row.replay_captured_at is not None and ref_row.replay_price is not None
+                    else ZERO),
         best_bid=bid,
         best_ask=ask,
         last_traded_price=(

@@ -1092,9 +1092,9 @@ async def get_market_candle_series(
             current["replay_snapshot_version"] = snapshot.snapshot_version
             for payload in result.completed:
                 rows[int(payload["sequence_no"])] = _compact_candle(payload)
-        elif committed_snapshot is not None:
+        else:
             from app.core.exceptions import OrderValidationError
-            raise OrderValidationError("Committed replay snapshot is unavailable for chart.")
+            raise OrderValidationError("Committed replay snapshot is unavailable for the live chart.")
 
     live_rows = (
         await session.execute(
