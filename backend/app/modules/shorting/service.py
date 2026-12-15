@@ -85,6 +85,7 @@ async def evaluate_and_enforce_margins(
     game_id: uuid.UUID,
     *,
     now: datetime | None = None,
+    execution_snapshots: dict | None = None,
 ) -> list[dict]:
     """
     Evaluate all open short positions in a game against current Official MTM prices:
@@ -129,7 +130,14 @@ async def evaluate_and_enforce_margins(
         if ref is None or stock is None:
             continue
 
-        mark_px = to_dec(ref.official_mtm_price)
+        # When invoked by the authoritative tick, value and cover against its
+        # captured forming candle, not an independently changed reference row.
+        tape = execution_snapshots.get(sp.stock_id) if execution_snapshots is not None else None
+        if execution_snapshots is not None and tape is None:
+            continue  # no valid replay context: never trade on a stale mark
+        if tape is not None:
+            tape.validate_for(game, stock)
+        mark_px = tape.market_price if tape is not None else to_dec(ref.official_mtm_price)
         liability = to_dec(mark_px * Decimal(sp.borrowed_shares))
         if liability <= ZERO:
             continue
@@ -247,6 +255,7 @@ async def evaluate_and_enforce_margins(
                         client_order_id=f"forced-liq:{sp.id}:{int(ts.timestamp() * 1000)}:{uuid.uuid4().hex[:6]}",
                     ),
                     is_forced_liquidation=True,
+                    execution_snapshot=tape,
                 )
                 events_emitted.append(
                     {

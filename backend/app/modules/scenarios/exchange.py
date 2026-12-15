@@ -367,12 +367,11 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
                    tape=None) -> SimulatedTradeNotice:
     # Capture the tape used for this execution while the matching lock is held.
     if tape is None:
-        from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
-        tape = await playback_stock(
-            session, game=game, stock=stock,
-            elapsed_sec=market_elapsed_seconds(game, now), now=now,
-            reference_row=ref, persist=False,
+        from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
+        tape = await capture_replay_execution_snapshot(
+            session, game=game, stock=stock, reference_row=ref, now=now,
         )
+    tape.validate_for(game, stock)
     # Fail closed even if a caller forgot eligibility or chose a touch price.
     from app.modules.matching.replay_pricing import eligible, execution_price
 
@@ -537,7 +536,10 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     ex = OrderExecution(game_id=game.id, stock_id=stock.id, game_participant_id=order.game_participant_id,
         order_id=order.id, trade_id=None, execution_kind="SIMULATED_LIQUIDITY_TRADE", intent=order.intent,
         side=order.side, price=price, replay_price=tape.market_price,
-        replay_sequence_no=tape.sequence_no, quantity=qty, gross_amount=gross, fee_amount=fee,
+        replay_sequence_no=tape.sequence_no,
+        replay_captured_at=getattr(tape, "captured_at", now),
+        replay_dataset_id=tape.dataset_id, replay_source_sequence_no=tape.source_sequence_no,
+        quantity=qty, gross_amount=gross, fee_amount=fee,
         realized_pnl_delta=realized, counterparty_code="SIMULATED-LIQUIDITY", executed_at=now)
     session.add(ex); await session.flush()
     from app.modules.pricing.service import recompute_stock_market_metrics
@@ -682,11 +684,9 @@ async def try_dealer_fill(
         )
         return None
     if tape is None:
-        from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
-        tape = await playback_stock(
-            session, game=game, stock=stock,
-            elapsed_sec=market_elapsed_seconds(game, now), now=now,
-            reference_row=ref, persist=False,
+        from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
+        tape = await capture_replay_execution_snapshot(
+            session, game=game, stock=stock, reference_row=ref, now=now,
         )
     side = order.side
     # THE DEALER'S EXECUTABLE SIDE. A SELL meets the bid, a BUY meets the ask, and
@@ -716,7 +716,7 @@ async def try_dealer_fill(
 
 async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
         game_participant_id: uuid.UUID, req: PlaceOrderRequest, idempotency_key: str | None = None,
-        is_forced_liquidation: bool = False) -> tuple[OrderResponse, list[SimulatedTradeNotice], set[uuid.UUID]]:
+        is_forced_liquidation: bool = False, execution_snapshot=None) -> tuple[OrderResponse, list[SimulatedTradeNotice], set[uuid.UUID]]:
     client_id = (idempotency_key or req.client_order_id or str(uuid.uuid4())).strip()
     existing = (await session.execute(select(Order).where(Order.game_participant_id == game_participant_id,
         Order.client_order_id == client_id))).scalar_one_or_none()
@@ -777,15 +777,14 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     # the tape (the official mark the worker publishes every second), not from a
     # cached snapshot, so the order book, the price strip and any fill agree. This
     # keeps the stored order-book fields consistent with the candle clock.
-    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
     from app.modules.pricing.service import recompute_stock_market_metrics
 
     order_now = datetime.now(timezone.utc)
-    tape = await playback_stock(
-        session, game=game, stock=stock,
-        elapsed_sec=market_elapsed_seconds(game, now=order_now),
-        now=order_now, reference_row=ref, persist=False,
+    tape = execution_snapshot or await capture_replay_execution_snapshot(
+        session, game=game, stock=stock, reference_row=ref, now=order_now,
     )
+    tape.validate_for(game, stock)
     ref.official_mtm_price = tape.market_price
     await recompute_stock_market_metrics(
         session, game=game, stock=stock, ref_row=ref, now=order_now,
@@ -877,7 +876,8 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
 
 
 async def process_scenario_open_orders(session: AsyncSession, *, game: Game, stock: Stock,
-                                       now: datetime, lock_held: bool = False) -> list[SimulatedTradeNotice]:
+                                       now: datetime, lock_held: bool = False,
+                                       playback_result=None) -> list[SimulatedTradeNotice]:
     """Expire or fill resting orders under the per-instrument matching lock.
 
     Eligibility uses the replay price; a LIMIT books exactly its submitted price.
@@ -888,12 +888,16 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
     ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id,
         MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
     bid, ask = executable_edges(ref)
-    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
-    tape = await playback_stock(
-        session, game=game, stock=stock,
-        elapsed_sec=market_elapsed_seconds(game, now), now=now,
-        reference_row=ref, persist=False,
+    from app.modules.matching.replay_snapshot import (
+        capture_replay_execution_snapshot, snapshot_from_playback,
     )
+    # Expiry still runs on an exhausted tape; only financial fills are refused.
+    try:
+        tape = (snapshot_from_playback(game=game, stock=stock, playback=playback_result, captured_at=now)
+                if playback_result is not None else await capture_replay_execution_snapshot(
+                    session, game=game, stock=stock, reference_row=ref, now=now))
+    except OrderValidationError:
+        tape = None
     orders = (await session.execute(select(Order).where(Order.game_id == game.id, Order.stock_id == stock.id,
         Order.status.in_([OrderStatus.OPEN.value, OrderStatus.PARTIALLY_FILLED.value])
     ).order_by(Order.sequence_num).with_for_update())).scalars().all()
@@ -982,7 +986,7 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
                 previous=previous_status, status=order.status, reason="ORDER_EXPIRED",
             )
             continue
-        if order.remaining_quantity <= 0:
+        if order.remaining_quantity <= 0 or tape is None:
             continue
         # EMERGENCY GATE: while SELL LIMIT is restricted, a resting SELL LIMIT does
         # not fill through the affected dealer path. It is left exactly as it is --

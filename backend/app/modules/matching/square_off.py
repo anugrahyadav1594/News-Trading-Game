@@ -16,17 +16,16 @@ through the same ledger-writing accounting service.
 Guarantees:
 
 * **Whole position, never a slice.** The quantity is read from the locked row.
-* **Correct side of the spread.** A long is sold at the executable bid, a short is
-  covered at the executable ask (the simulated engine prices from the live quote;
-  the collar is the worst price the order may accept).
+* **Replay-priced close.** Both long and short market executions use the captured
+  forming candle close; the dealer quote is an independent validity gate.
 * **Idempotent.** Concurrent/duplicate submissions (double click, retried request,
   two tabs) collapse onto the same ``client_order_id`` — chosen from the position
   and its full quantity — so the second request returns the first one's result
   instead of closing the position twice.
 * **Failure never leaves a half-closed position.** All mutations run inside the
   caller's transaction; any error rolls the whole thing back and the position is
-  untouched. If the exchange can only fill part of it, the residual is reported,
-  never silently dropped and never marked closed.
+  untouched. An incomplete order is rejected within a nested transaction, so
+  its settlement writes are rolled back.
 """
 
 from __future__ import annotations
@@ -108,6 +107,9 @@ class SquareOffResult:
     warnings: list[str] = field(default_factory=list)
     portfolio: dict = field(default_factory=dict)
     trades: list = field(default_factory=list)
+    replay_price: Decimal | None = None
+    replay_sequence_no: int | None = None
+    replay_captured_at: datetime | None = None
 
     def as_payload(self) -> dict:
         order = self.order
@@ -158,6 +160,9 @@ class SquareOffResult:
             "client_order_id": order.client_order_id,
             "sequence_num": order.sequence_num,
             "executed_at": order.updated_at.isoformat(),
+            "replay_price": str(self.replay_price) if self.replay_price is not None else None,
+            "replay_sequence_no": self.replay_sequence_no,
+            "replay_captured_at": self.replay_captured_at.isoformat() if self.replay_captured_at else None,
             "portfolio": self.portfolio,
         }
 
@@ -550,7 +555,14 @@ async def _replay_exact_square_off(
                 ),
                 tick=_tick_for(stock),
             )
+            provenance = (await session.execute(
+                select(OrderExecution).where(OrderExecution.order_id == order.id)
+                .order_by(OrderExecution.executed_at, OrderExecution.id).limit(1)
+            )).scalar_one_or_none()
             return SquareOffResult(
+                replay_price=provenance.replay_price if provenance else None,
+                replay_sequence_no=provenance.replay_sequence_no if provenance else None,
+                replay_captured_at=provenance.replay_captured_at if provenance else None,
                 symbol=symbol_norm,
                 side=side,
                 closing_side=order.side,
@@ -834,11 +846,10 @@ async def square_off_position(
         )
     ).scalar_one_or_none()
 
-    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
+    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
     quote_now = datetime.now(timezone.utc)
-    tape = await playback_stock(
-        session, game=game, stock=stock, elapsed_sec=market_elapsed_seconds(game, quote_now),
-        now=quote_now, reference_row=ref_row, persist=False,
+    tape = await capture_replay_execution_snapshot(
+        session, game=game, stock=stock, now=quote_now, reference_row=ref_row,
     )
 
     # One published quote, read under the instrument lock. The policy, the promise
@@ -889,7 +900,14 @@ async def square_off_position(
         # are independent, so the only honest value is the quantity still open on
         # the side being closed, measured from the locked rows we already hold.
         closed_side_remaining = long_qty if label == "LONG" else short_qty
+        provenance = (await session.execute(
+            select(OrderExecution).where(OrderExecution.order_id == prior.id)
+            .order_by(OrderExecution.executed_at, OrderExecution.id).limit(1)
+        )).scalar_one_or_none()
         return SquareOffResult(
+            replay_price=provenance.replay_price if provenance else None,
+            replay_sequence_no=provenance.replay_sequence_no if provenance else None,
+            replay_captured_at=provenance.replay_captured_at if provenance else None,
             symbol=symbol_norm,
             side=label,
             closing_side=position_side_enum,
@@ -947,15 +965,24 @@ async def square_off_position(
     # The promise is what the participant confirmed, and the quote it was computed
     # from must survive the submission: publishing is held for this instrument so
     # ``place_order`` cannot re-frame the very bid/ask the promise refers to.
-    order_resp, notices, _affected = await place_order(
-        session,
-        game_id=game_id,
-        game_participant_id=participant_id,
-        req=req,
-        promised_price=liquidity.price,
-        promised_quote_fingerprint=quote.fingerprint if liquidity.price is not None else None,
-        hold_quote_publication=liquidity.price is not None,
-    )
+    # A nested transaction ensures even a caller that catches the refusal cannot
+    # commit a partial close. Every P2P/dealer settlement and its ledger entries
+    # are rolled back together if the order fails to complete.
+    async with session.begin_nested():
+        order_resp, notices, _affected = await place_order(
+            session,
+            game_id=game_id,
+            game_participant_id=participant_id,
+            req=req,
+            promised_price=liquidity.price,
+            promised_quote_fingerprint=quote.fingerprint if liquidity.price is not None else None,
+            hold_quote_publication=liquidity.price is not None,
+            execution_snapshot=tape,
+        )
+        if order_resp.filled_quantity != quantity or order_resp.remaining_quantity != 0:
+            raise OrderValidationError(
+                "Square off could not close the entire position; no execution was committed."
+            )
 
     # Re-read the order from the database *forcibly*. ``place_order`` has already
     # loaded this row into the session's identity map, and a plain SELECT would
@@ -1043,6 +1070,9 @@ async def square_off_position(
         )
 
     return SquareOffResult(
+        replay_price=tape.market_price,
+        replay_sequence_no=tape.sequence_no,
+        replay_captured_at=tape.captured_at,
         symbol=symbol_norm,
         side=label,
         closing_side=position_side_enum,

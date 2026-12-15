@@ -496,6 +496,7 @@ class BackgroundEngineLoops:
         #: The marks this tick published, keyed by stock id. Passed to the account
         #: sync so building a snapshot does not re-read prices the tick already has.
         published_prices: dict = {}
+        execution_snapshots: dict = {}
 
         async with factory() as session:
             async with session.begin():
@@ -637,6 +638,16 @@ class BackgroundEngineLoops:
                             # must not pay five more round trips to take them again.
                             lock_held=True,
                         )
+                        # Seal the same playback result for this tick's risk checks.
+                        # Exhausted replay must never authorize a forced trade.
+                        from app.core.exceptions import OrderValidationError
+                        from app.modules.matching.replay_snapshot import snapshot_from_playback
+                        try:
+                            execution_snapshots[st.id] = snapshot_from_playback(
+                                game=game, stock=st, playback=candle_state, captured_at=now,
+                            )
+                        except OrderValidationError:
+                            pass
                         # Publish this tick's forming close before checking resting
                         # orders; matching must not use the previous tick's quote.
                         ref.fundamental_ref_price = candle_state.market_price
@@ -663,7 +674,8 @@ class BackgroundEngineLoops:
                         # it reads the quote the tick just published -- so the gate
                         # was the bug.
                         fills = await process_scenario_open_orders(
-                            session, game=game, stock=st, now=now, lock_held=True
+                            session, game=game, stock=st, now=now, lock_held=True,
+                            playback_result=candle_state,
                         )
                         if self.metrics.leader:
                             t = mark("resting_match", t)
@@ -765,7 +777,9 @@ class BackgroundEngineLoops:
                             )
                     t = mark("history", t)
 
-                    margin_events = await evaluate_and_enforce_margins(session, gid, now=now)
+                    margin_events = await evaluate_and_enforce_margins(
+                        session, gid, now=now, execution_snapshots=execution_snapshots,
+                    )
                     t = mark("margins", t)
                     clock = compute_clock_state(game, now)
                     market_sec_now = market_sec

@@ -287,6 +287,7 @@ async def place_order(
     promised_price: Decimal | None = None,
     promised_quote_fingerprint: str | None = None,
     hold_quote_publication: bool = False,
+    execution_snapshot=None,
 ) -> tuple[OrderResponse, list[Trade], set[uuid.UUID]]:
     """
     Submit an order into the Central Continuous Double Auction (CDA) order book,
@@ -382,6 +383,7 @@ async def place_order(
             session, game_id=game_id, game_participant_id=game_participant_id,
             req=req, idempotency_key=idempotency_key,
             is_forced_liquidation=is_forced_liquidation,
+            execution_snapshot=execution_snapshot,
         )
     if not deferred_sell:
         _validate_phase_allows_intent(game, intent, is_forced_liquidation=is_forced_liquidation)
@@ -455,12 +457,11 @@ async def place_order(
     await expire_stale_orders_for_stock(session, game=game, stock=stock, pool=pool, now=now)
     # Resolve the forming close under the matching lock for every submission.
     # A promised quote can be stale; it must never override the current replay.
-    from app.modules.market_data.playback import market_elapsed_seconds, playback_stock
-    tape = await playback_stock(
-        session, game=game, stock=stock,
-        elapsed_sec=market_elapsed_seconds(game, now), now=now,
-        reference_row=ref_row, persist=False,
+    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
+    tape = execution_snapshot or await capture_replay_execution_snapshot(
+        session, game=game, stock=stock, reference_row=ref_row, now=now,
     )
+    tape.validate_for(game, stock)
     ref_row.fundamental_ref_price = tape.market_price
     ref_row.official_mtm_price = tape.market_price
     await recompute_stock_market_metrics(
@@ -876,6 +877,9 @@ async def place_order(
             price=exec_price,
             replay_price=tape.market_price,
             replay_sequence_no=tape.sequence_no,
+            replay_captured_at=tape.captured_at,
+            replay_dataset_id=tape.dataset_id,
+            replay_source_sequence_no=tape.source_sequence_no,
             quantity=fill_qty,
             notional_value=gross_val,
             executed_at=now,
@@ -1167,6 +1171,9 @@ async def place_order(
                 price=exec_price,
                 replay_price=tape.market_price,
                 replay_sequence_no=tape.sequence_no,
+                replay_captured_at=tape.captured_at,
+                replay_dataset_id=tape.dataset_id,
+                replay_source_sequence_no=tape.source_sequence_no,
                 quantity=fill_qty,
                 gross_amount=gross_val,
                 fee_amount=buyer_fee,
@@ -1188,6 +1195,9 @@ async def place_order(
                 price=exec_price,
                 replay_price=tape.market_price,
                 replay_sequence_no=tape.sequence_no,
+                replay_captured_at=tape.captured_at,
+                replay_dataset_id=tape.dataset_id,
+                replay_source_sequence_no=tape.source_sequence_no,
                 quantity=fill_qty,
                 gross_amount=gross_val,
                 fee_amount=seller_fee,
