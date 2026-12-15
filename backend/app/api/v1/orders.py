@@ -1,4 +1,6 @@
 import uuid
+import logging
+from time import perf_counter
 from decimal import Decimal
 from typing import Any
 from fastapi import APIRouter, Depends, Query
@@ -54,6 +56,8 @@ from app.modules.observability.trading_events import order_rejected
 from app.modules.realtime.hub import ws_hub
 from app.modules.shorting.service import compute_short_position_metrics
 from app.modules.tournament.service import compute_clock_state
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/games/{game_id}", tags=["orders & portfolio"])
 
@@ -428,9 +432,14 @@ async def api_square_off(
 
     # Same transient deadlock class as a manual order (see the submit endpoint);
     # the aborted attempt is already rolled back and the operation is idempotent.
-    result = await run_with_deadlock_retry(
-        _square_off, label=f"square off {game_id}"
-    )
+    transaction_started = perf_counter()
+    try:
+        result = await run_with_deadlock_retry(
+            _square_off, label=f"square off {game_id}"
+        )
+    finally:
+        logger.info("SQUARE_OFF_STAGE stage=transaction game_id=%s participant_id=%s elapsed_ms=%.1f",
+                    game_id, seat.id, (perf_counter() - transaction_started) * 1000)
     # Publish only after the financial changes are durable, exactly like a manual
     # order, so a client that reacts to the frame always reads committed state.
     async with atomic_tx(session):

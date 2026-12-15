@@ -31,6 +31,8 @@ Guarantees:
 from __future__ import annotations
 
 import uuid
+import logging
+from time import perf_counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -66,6 +68,8 @@ from app.models.stock import Stock
 from app.modules.accounting.service import compute_participant_valuation
 from app.modules.matching.schemas import OrderResponse, PlaceOrderRequest
 from app.modules.matching.service import place_order, serialize_order
+
+logger = logging.getLogger(__name__)
 
 SQUARE_OFF_REMARK = "SQUARE OFF"
 
@@ -478,19 +482,23 @@ async def _replay_exact_square_off(
             # un-anchored key below.
             anchor = 0
         closing_side = OrderSide.SELL.value if side == "LONG" else OrderSide.BUY.value
-        # Candidate closes on this instrument and side. The key is verified below,
-        # so this list only has to be wide enough to contain the real one; it is
-        # ordered newest-first because a retry follows its close immediately.
+        # Look up the deterministic lifecycle key directly. Legacy seeded books
+        # encode quantity in the key, so narrow that lookup by its exact prefix and
+        # verify each full key below; never cap recovery at an arbitrary order count.
+        identity = square_off_client_order_id(
+            game_id=game.id, participant_id=participant_id, stock_id=stock.id,
+            side=closing_side, quantity=0, lifecycle_anchor=anchor,
+        )
+        key_filter = (Order.client_order_id == identity if anchor > 0 else
+                      Order.client_order_id.startswith(identity[:-1], autoescape=True))
         recent = (
             await session.execute(
-                select(Order)
-                .where(
+                select(Order).where(
                     Order.game_participant_id == participant_id,
                     Order.stock_id == stock.id,
                     Order.side == closing_side,
-                )
-                .order_by(Order.sequence_num.desc())
-                .limit(50)
+                    key_filter,
+                ).order_by(Order.sequence_num.desc())
             )
         ).scalars().all()
         for order in recent:
@@ -612,6 +620,7 @@ async def square_off_position(
     usual exchange errors (halted stock, invalid phase, insufficient liquidity) when
     the close cannot be executed — in which case nothing is mutated.
     """
+    started = perf_counter()
     symbol_norm = (symbol or "").strip().upper()
     if not symbol_norm:
         raise OrderValidationError("A symbol is required to square off a position.")
@@ -677,6 +686,8 @@ async def square_off_position(
 
 
     holding, short_pos = await _load_position(session, participant_id=participant_id, stock_id=stock.id)
+    logger.info("SQUARE_OFF_STAGE stage=locks_acquired game_id=%s participant_id=%s stock_id=%s elapsed_ms=%.1f",
+                game_id, participant_id, stock.id, (perf_counter() - started) * 1000)
 
     long_qty = (
         int(holding.available_shares) + int(holding.reserved_shares) if holding is not None else 0
@@ -981,6 +992,7 @@ async def square_off_position(
     # A nested transaction ensures even a caller that catches the refusal cannot
     # commit a partial close. Every P2P/dealer settlement and its ledger entries
     # are rolled back together if the order fails to complete.
+    execution_started = perf_counter()
     async with session.begin_nested():
         order_resp, notices, _affected = await place_order(
             session,
@@ -997,6 +1009,8 @@ async def square_off_position(
                 "Square off could not close the entire position; no execution was committed."
             )
 
+    logger.info("SQUARE_OFF_STAGE stage=execution game_id=%s participant_id=%s stock_id=%s elapsed_ms=%.1f",
+                game_id, participant_id, stock.id, (perf_counter() - execution_started) * 1000)
     # Re-read the order from the database *forcibly*. ``place_order`` has already
     # loaded this row into the session's identity map, and a plain SELECT would
     # return those cached attributes -- which were captured before the fill. The
@@ -1082,6 +1096,10 @@ async def square_off_position(
             session, game_id=game_id, participant_id=affected_id, reason="SQUARE_OFF",
         )
 
+    valuation_started = perf_counter()
+    portfolio = await _portfolio_snapshot(session, game=game, participant_id=participant_id)
+    logger.info("SQUARE_OFF_STAGE stage=valuation game_id=%s participant_id=%s stock_id=%s elapsed_ms=%.1f",
+                game_id, participant_id, stock.id, (perf_counter() - valuation_started) * 1000)
     return SquareOffResult(
         replay_price=tape.market_price,
         replay_sequence_no=tape.sequence_no,
@@ -1106,7 +1124,7 @@ async def square_off_position(
         quote=quote.as_payload(),
         estimated_exit_fee=_exit_fee_for(game, exec_price, order_row.filled_quantity),
         warnings=warnings,
-        portfolio=await _portfolio_snapshot(session, game=game, participant_id=participant_id),
+        portfolio=portfolio,
         trades=list(notices or []),
         liquidity=liquidity,
     )
