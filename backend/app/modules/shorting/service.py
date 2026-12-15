@@ -1,4 +1,5 @@
 import uuid
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 from sqlalchemy import select
@@ -13,6 +14,8 @@ from app.models.shorting import MarginRecord, ShortPosition
 from app.models.stock import Stock
 from app.modules.matching.schemas import PlaceOrderRequest
 from app.modules.matching.service import cancel_order, place_order
+
+logger = logging.getLogger(__name__)
 
 
 def compute_short_position_metrics(
@@ -202,23 +205,56 @@ async def evaluate_and_enforce_margins(
             sp.margin_call_triggered_at = None
 
         if should_liquidate and stock.trading_enabled:
+            already_liquidating = sp.margin_status == MarginStatus.LIQUIDATING.value
             sp.margin_status = MarginStatus.LIQUIDATING.value
-            session.add(
-                MarginRecord(
-                    game_id=game_id,
-                    game_participant_id=sp.game_participant_id,
-                    stock_id=sp.stock_id,
-                    short_position_id=sp.id,
-                    mark_price=mark_px,
-                    current_liability=liability,
-                    position_equity=equity,
-                    margin_ratio_actual=ratio,
-                    maintenance_ratio_req=maint_req,
-                    event_type="FORCED_LIQUIDATION_TRIGGERED",
-                    notes="Breached critical margin or exceeded margin call grace window.",
+            if not already_liquidating:
+                session.add(
+                    MarginRecord(
+                        game_id=game_id,
+                        game_participant_id=sp.game_participant_id,
+                        stock_id=sp.stock_id,
+                        short_position_id=sp.id,
+                        mark_price=mark_px,
+                        current_liability=liability,
+                        position_equity=equity,
+                        margin_ratio_actual=ratio,
+                        maintenance_ratio_req=maint_req,
+                        event_type="FORCED_LIQUIDATION_TRIGGERED",
+                        notes="Breached critical margin or exceeded margin call grace window.",
+                    )
                 )
-            )
             await session.flush()
+
+            # A short row is reused across lifecycles, so its UUID alone is
+            # not a position identity. The opening ledger transition makes
+            # close/reopen cycles distinct even at the same quantity.
+            from app.modules.matching.square_off import lifecycle_anchor_for
+            anchor = await lifecycle_anchor_for(
+                session, participant_id=sp.game_participant_id,
+                stock_id=sp.stock_id, side="SHORT",
+            )
+            if anchor <= 0:
+                logger.error("FORCED_LIQUIDATION_BLOCKED reason=missing_lifecycle_anchor game_id=%s short_position_id=%s", game_id, sp.id)
+                events_emitted.append({
+                    "type": "FORCED_LIQUIDATION_BLOCKED",
+                    "game_participant_id": sp.game_participant_id,
+                    "symbol": stock.symbol,
+                    "reason": "MISSING_LIFECYCLE_ANCHOR",
+                    "remaining_cover_qty": max(0, sp.borrowed_shares - sp.pending_cover_shares),
+                    "replay_snapshot_version": tape.snapshot_version,
+                })
+                continue
+            # The worker holds the game and instrument locks. A replay of
+            # the same lifecycle/snapshot reuses the same IOC attempt ID;
+            # a later committed snapshot permits a new attempt for any
+            # still-uncovered shares. This is not an operation lifecycle.
+            attempt_id = f"forced-liq:v1:{sp.id}:{anchor}:{tape.snapshot_version}"
+            existing = (await session.execute(select(Order.id).where(
+                Order.game_participant_id == sp.game_participant_id,
+                Order.client_order_id == attempt_id,
+            ))).scalar_one_or_none()
+            if existing is not None:
+                continue
 
             # Cancel open orders of this participant to free cash & pending cover locks
             open_ords = (
@@ -252,7 +288,8 @@ async def evaluate_and_enforce_margins(
                         intent=OrderIntent.BUY_TO_COVER.value,
                         price_type=OrderPriceType.MARKET.value,
                         quantity=uncovered,
-                        client_order_id=f"forced-liq:{sp.id}:{int(ts.timestamp() * 1000)}:{uuid.uuid4().hex[:6]}",
+                        time_in_force="IOC",
+                        client_order_id=attempt_id,
                     ),
                     is_forced_liquidation=True,
                     execution_snapshot=tape,
@@ -264,6 +301,9 @@ async def evaluate_and_enforce_margins(
                         "symbol": stock.symbol,
                         "requested_cover_qty": uncovered,
                         "filled_cover_qty": liq_resp.filled_quantity,
+                        "remaining_order_qty": liq_resp.remaining_quantity,
+                        "order_id": str(liq_resp.id),
+                        "replay_snapshot_version": tape.snapshot_version,
                         "trades_count": len(liq_trades),
                     }
                 )
