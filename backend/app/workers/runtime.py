@@ -37,6 +37,7 @@ from typing import Any
 from sqlalchemy import func, select, text
 
 from app.api.v1.games import build_stocks_watchlist
+from app.core.exceptions import OrderValidationError
 from app.db.locks import acquire_stock_matching_lock
 from app.db.retry import is_deadlock
 from app.db.session import get_session_factory
@@ -640,7 +641,6 @@ class BackgroundEngineLoops:
                         )
                         # Seal the same playback result for this tick's risk checks.
                         # Exhausted replay must never authorize a forced trade.
-                        from app.core.exceptions import OrderValidationError
                         from app.modules.matching.replay_snapshot import (
                             publish_replay_snapshot, snapshot_from_playback,
                         )
@@ -750,42 +750,29 @@ class BackgroundEngineLoops:
                         if candle_state.completed:
                             self.metrics.candle_completions += len(candle_state.completed)
                         completed_candles.extend(
-                            (st.symbol, candle) for candle in candle_state.completed
+                            (st.symbol, {**candle, "replay_snapshot_version": execution_snapshots[st.id].snapshot_version})
+                            for candle in candle_state.completed
                         )
-                        candle_updates.append((st.symbol, candle_state.current))
+                        candle_updates.append((st.symbol, {
+                            **candle_state.current,
+                            "replay_snapshot_version": execution_snapshots[st.id].snapshot_version,
+                        }))
                         # Reuse this exact candle for the price strip: recomputing it
                         # in ``build_stocks_watchlist`` doubled the tick cost.
                         candle_states[st.symbol] = snapshot_payload(
                             candle_state, elapsed_sec=market_sec, reference_row=ref
                         )
                         changed_market_symbols.append(st.symbol)
-                        # ----------------------------------------------------------
-                        # THE AUTHORITATIVE MARK, AFTER EVERYTHING THAT CAN MOVE IT.
-                        #
-                        # This map is handed to ``publish_pending_account_syncs`` as
-                        # ``price_map_override``, which REPLACES the price map a
-                        # valuation would otherwise read from the database. It is
-                        # therefore the account's mark, not merely a convenience.
-                        #
-                        # It used to be built from ``refs`` BEFORE this loop ran, i.e.
-                        # before ``playback_stock`` wrote ``official_mtm_price``. Every
-                        # account snapshot published for a tick that produced a fill was
-                        # consequently valued at the PREVIOUS tick's mark while the
-                        # watchlist, the chart and the order book were already showing
-                        # the new one -- the same class of disagreement as the reported
-                        # price discrepancy, one tick wide, and worst on exactly the
-                        # ticks where a fill had just changed the price.
-                        #
-                        # The mark is only final once the replay and the metric
-                        # recompute above have both written it, so it is captured here
-                        # and nowhere earlier. Instruments skipped by this loop are
-                        # filled in after it, from the rows themselves.
-                        published_prices[st.id] = to_dec(ref.official_mtm_price)
-                    # Any instrument this loop did not visit still has a committed mark
-                    # (an untraded or paused one); take it from the locked rows so the
-                    # map is complete and no valuation falls back to a stale read.
+                        # Carry the immutable replay identity, not a bare price,
+                        # into the post-commit account sync.
+                        published_prices[st.id] = execution_snapshots[st.id]
+                    # Preserve the sweep for skipped instruments without inventing
+                    # a snapshot for a replay that failed or was unavailable.
                     for stock_id, ref in refs.items():
-                        published_prices.setdefault(stock_id, to_dec(ref.official_mtm_price))
+                        # Missing replay remains absent and account valuation fails
+                        # closed rather than merging in a legacy mark.
+                        if stock_id in execution_snapshots:
+                            published_prices.setdefault(stock_id, execution_snapshots[stock_id])
                     t = mark("playback", t)
 
                     # Legacy 5 s / 60 s OHLCV series: one flush per bucket instead
@@ -807,18 +794,27 @@ class BackgroundEngineLoops:
                     t = mark("margins", t)
                     clock = compute_clock_state(game, now)
                     market_sec_now = market_sec
-                    market_snapshot = await build_stocks_watchlist(
-                        session, gid, now=now, game=game,
-                        candle_states=candle_states, prefetched_rows=strip_rows,
-                    )
+                    try:
+                        market_snapshot = await build_stocks_watchlist(
+                            session, gid, now=now, game=game,
+                            candle_states=candle_states, prefetched_rows=strip_rows,
+                            snapshot_map=execution_snapshots,
+                        )
+                    except OrderValidationError:
+                        logger.warning("Market snapshot unavailable game=%s", gid)
+                        market_snapshot = []
                     t = mark("watchlist", t)
                 else:
                     t = time.monotonic()
                     clock = compute_clock_state(game, now)
                     market_sec_now = market_elapsed_seconds(game, now)
-                    market_snapshot = await build_stocks_watchlist(
-                        session, gid, now=now, game=game
-                    )
+                    try:
+                        market_snapshot = await build_stocks_watchlist(
+                            session, gid, now=now, game=game
+                        )
+                    except OrderValidationError:
+                        logger.warning("Market snapshot unavailable game=%s", gid)
+                        market_snapshot = []
                     t = mark("watchlist", t)
                 # Anchored on the last phase above, so the commit interval closes the
                 # body. Everything before this point was buffered: the statements sat
@@ -833,6 +829,8 @@ class BackgroundEngineLoops:
             if self.metrics.leader:
                 t = mark("commit", t)
 
+        from types import MappingProxyType
+        published_prices = MappingProxyType(dict(published_prices))
         await self._broadcast(gid, game, clock, now, market_sec_now, market_snapshot,
                               candle_updates, completed_candles, scenario_fills,
                               triggered, margin_events, phases, mark,
@@ -998,14 +996,17 @@ class BackgroundEngineLoops:
             # never published.
             async with get_session_factory()() as sync_session:
                 async with sync_session.begin():
-                    await publish_pending_account_syncs(
-                        sync_session,
-                        game_id=gid,
-                        hub=ws_hub,
-                        phase=game.status,
-                        game_elapsed_ms=clock.trading_elapsed_ms,
-                        price_map_override=published_prices or None,
-                    )
+                    try:
+                        await publish_pending_account_syncs(
+                            sync_session,
+                            game_id=gid,
+                            hub=ws_hub,
+                            phase=game.status,
+                            game_elapsed_ms=clock.trading_elapsed_ms,
+                            snapshot_map_override=published_prices,
+                        )
+                    except OrderValidationError:
+                        logger.warning("Account sync deferred: replay snapshot unavailable or superseded game=%s", gid)
 
         # One clock frame. ``CLOCK_SYNC`` used to duplicate this byte-for-byte and
         # ``PHASE_CHANGED`` duplicated ``GAME_PHASE_CHANGED``; both aliases are gone

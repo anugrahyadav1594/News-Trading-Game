@@ -26,14 +26,12 @@ from app.models.shorting import BorrowingPoolInventory, ShortPosition
 from app.models.stock import CompanyProfile, Stock
 from app.models.user import User
 from app.modules.accounting.service import compute_participant_valuation
+from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
 from app.modules.matching.service import get_order_book_depth, serialize_order
 from app.modules.market_data.ohlc import CANDLE_INTERVAL_SEC, CANDLE_UPDATE_SEC
 from app.modules.market_data.playback import (
     get_market_candle_series,
     market_elapsed_seconds,
-    market_snapshot_for,
-    playback_stock,
-    snapshot_payload,
 )
 from app.modules.pricing.quote import derive_quote
 from app.modules.settlement.service import build_and_persist_leaderboard
@@ -90,6 +88,7 @@ async def build_stocks_watchlist(
     game: Game | None = None,
     candle_states: dict[str, dict[str, Any]] | None = None,
     prefetched_rows: dict[uuid.UUID, tuple[Any, Any, Any, Any]] | None = None,
+    snapshot_map: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Price strip for the terminal.
 
@@ -123,42 +122,31 @@ async def build_stocks_watchlist(
                 .join(CompanyProfile, CompanyProfile.stock_id == Stock.id)
                 .where(Stock.game_id == game_id)
                 .order_by(Stock.symbol)
+                .execution_options(populate_existing=True)
             )
         ).all()
 
-    started_for_candles = game.trading_started_at is not None and game.status in (
-        GameStatus.MAIN_TRADING.value,
-        GameStatus.PAUSED.value,
-        GameStatus.SHORT_SETTLEMENT.value,
-    )
     out: list[dict[str, Any]] = []
     for st, ref, pool, prof in rows:
         open_px = to_dec(st.opening_price)
-        # The official mark is the candle price published by the market-data engine
-        # once per second by the worker; the read path never rewrites it.
-        mtm = to_dec(ref.official_mtm_price)
-        # The traded price shown to players is the authoritative market mark
-        # (candle close / live formation price). The last traded price is a
-        # separate field and is only present after a real execution.
-        market_px = mtm
-        chg = to_dec(market_px - open_px)
-        chg_pct = to_dec((chg / open_px) * HUNDRED) if open_px > ZERO else ZERO
-        candle_state = (candle_states or {}).get(st.symbol)
-        if candle_state is None:
-            candle_state = await market_snapshot_for(
-                session,
-                game=game,
-                stock=st,
-                now=now,
-                reference_row=ref,
-                persist_progress=started_for_candles,
+        live = game.trading_started_at is not None and game.status != GameStatus.COMPLETED.value
+        snapshot = None
+        if live:
+            from app.modules.matching.replay_snapshot import require_published_snapshot
+            snapshot = require_published_snapshot(
+                ref=ref, game=game, stock=st,
+                snapshot=snapshot_map.get(st.id) if snapshot_map is not None else None,
             )
-        # Publish the executable quote pair for exactly the price being displayed.
-        # The worker settles the stored book once per second; deriving the displayed
-        # pair from the same candle price removes any visible lag between the chart,
-        # the price strip and the order book.
-        # The displayed price is the visible replay candle close.
-        shown_px = to_dec(candle_state["market_price"])
+            if snapshot_map is not None and st.id not in snapshot_map:
+                from app.core.exceptions import OrderValidationError
+                raise OrderValidationError("Incomplete replay snapshot map for watchlist.")
+        mtm = (to_dec(snapshot.market_price) if snapshot is not None else
+               to_dec(ref.final_settlement_price) if game.status == GameStatus.COMPLETED.value and ref.final_settlement_price is not None
+               else open_px)
+        shown_px = mtm
+        chg = to_dec(shown_px - open_px)
+        chg_pct = to_dec((chg / open_px) * HUNDRED) if open_px > ZERO else ZERO
+        candle_state = (candle_states or {}).get(st.symbol) or {}
         # The PUBLISHED quote, read from the columns the market worker writes once
         # per tick. This used to be re-derived here from the live price with a
         # hardcoded 12 bps, which meant the watchlist could quote a different bid
@@ -184,18 +172,19 @@ async def build_stocks_watchlist(
                 "sub_sectors": prof.sub_sectors,
                 "opening_price": str(open_px),
                 "initial_allocation_shares": st.initial_allocation_shares,
-                "fundamental_ref_price": str(to_dec(ref.fundamental_ref_price)),
+                "fundamental_ref_price": str(shown_px),
                 "market_price": str(shown_px),
                 "replay": candle_state.get("replay"),
-                "candle_open": str(candle_state["candle_open"]),
+                "candle_open": candle_state.get("candle_open"),
                 "last_price": str(shown_px),
                 "quote_replay_sequence_no": ref.quote_replay_sequence_no,
-                "candle_sequence_no": candle_state["sequence_no"],
-                "sequence_no": candle_state["sequence_no"],
-                "candle_formation_sec": candle_state["formation_elapsed_sec"],
-                "historical_record_count": candle_state["historical_record_count"],
-                "candle_interval_sec": candle_state["candle_interval_sec"],
-                "market_elapsed_sec": candle_state["market_elapsed_sec"],
+                "replay_snapshot_version": snapshot.snapshot_version if snapshot else None,
+                "candle_sequence_no": snapshot.sequence_no if snapshot else None,
+                "sequence_no": snapshot.sequence_no if snapshot else None,
+                "candle_formation_sec": snapshot.formation_elapsed_sec if snapshot else None,
+                "historical_record_count": candle_state.get("historical_record_count"),
+                "candle_interval_sec": CANDLE_INTERVAL_SEC,
+                "market_elapsed_sec": snapshot.market_elapsed_sec if snapshot else None,
                 "last_traded_price": (
                     str(to_dec(ref.last_traded_price)) if ref.has_trades else None
                 ),
@@ -443,13 +432,14 @@ async def api_stock_detail(
                 )
             ).scalar_one()
             total_l = holding.available_shares + holding.reserved_shares
-            mtm = to_dec(ref.official_mtm_price)
-            if game.status in (GameStatus.MAIN_TRADING.value, GameStatus.SHORT_SETTLEMENT.value):
-                snapshot = await market_snapshot_for(
-                    session, game=game, stock=st, now=now, reference_row=ref
-                )
-                mtm = to_dec(snapshot["market_price"])
+            snapshot = (load_committed_replay_snapshot(ref=ref, game=game, stock=st)
+                        if game.trading_started_at is not None and game.status != GameStatus.COMPLETED.value
+                        else None)
+            mtm = (to_dec(snapshot.market_price) if snapshot else
+                   to_dec(ref.final_settlement_price) if game.status == GameStatus.COMPLETED.value and ref.final_settlement_price is not None
+                   else to_dec(st.opening_price))
             player_position = {
+                "replay_snapshot_version": snapshot.snapshot_version if snapshot else None,
                 "long_available_shares": holding.available_shares,
                 "long_reserved_shares": holding.reserved_shares,
                 "long_total_shares": total_l,
@@ -462,6 +452,9 @@ async def api_stock_detail(
 
     watchlist = await build_stocks_watchlist(session, game_id, now=now)
     quote = next(x for x in watchlist if x["symbol"] == sym)
+    if player_position is not None and quote["replay_snapshot_version"] != player_position["replay_snapshot_version"]:
+        from app.core.exceptions import OrderValidationError
+        raise OrderValidationError("Stock replay snapshot was superseded.")
 
     return {
         "quote": quote,
@@ -650,19 +643,20 @@ async def api_full_resync_state(
             select(Stock).where(Stock.game_id == game_id).order_by(Stock.symbol)
         )
     ).scalars().all()
-    # One replay per instrument serves both the price strip and its chart series;
-    # resolving the candle state twice made this snapshot ~4x more expensive than
-    # it needed to be on every page load and socket reconnect.
-    candle_states: dict[str, dict[str, Any]] = {}
-    for stock in stock_rows:
-        candle_states[stock.symbol] = await market_snapshot_for(
-            session, game=game, stock=stock, now=now,
-        )
+    ref_rows = (await session.execute(select(MarketReferencePrice).where(
+        MarketReferencePrice.game_id == game_id
+    ))).scalars().all()
+    refs = {ref.stock_id: ref for ref in ref_rows}
+    snapshot_map = None
+    if game.trading_started_at is not None and game.status != GameStatus.COMPLETED.value:
+        snapshot_map = {st.id: load_committed_replay_snapshot(ref=refs.get(st.id), game=game, stock=st)
+                        for st in stock_rows}
     stocks = await build_stocks_watchlist(
-        session, game_id, now=now, game=game, candle_states=candle_states
+        session, game_id, now=now, game=game, snapshot_map=snapshot_map
     )
     market_candles = {stock.symbol: await get_market_candle_series(
-        session, game=game, stock=stock, now=now, limit=2000
+        session, game=game, stock=stock, now=now, limit=2000,
+        committed_snapshot=snapshot_map.get(stock.id) if snapshot_map is not None else None
     ) for stock in stock_rows}
     seq = await redis_bus.current_game_seq(game_id)
 
@@ -694,10 +688,12 @@ async def api_full_resync_state(
     if gp and gp.allocation_initialized:
         valuation = await compute_participant_valuation(session, game_id=game_id,
             game_participant_id=gp.id, initial_net_worth=game.initial_net_worth,
-            use_final_settlement_price=game.status == GameStatus.COMPLETED.value)
+            use_final_settlement_price=game.status == GameStatus.COMPLETED.value,
+            snapshot_map_override=snapshot_map)
         portfolio_snapshot = {"available_cash": str(valuation.available_cash),
             "order_reserved_cash": str(valuation.order_reserved_cash),
-            "net_worth": str(valuation.net_worth), "starting_net_worth": str(game.initial_net_worth)}
+            "net_worth": str(valuation.net_worth), "starting_net_worth": str(game.initial_net_worth),
+            "replay_snapshot_versions": valuation.replay_snapshot_versions}
     await session.commit()
     return {
         "last_seq": seq,

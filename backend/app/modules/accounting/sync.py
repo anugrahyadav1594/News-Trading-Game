@@ -298,6 +298,7 @@ def valuation_payload(
         "long_holdings": long_rows or [],
         "short_positions": short_rows or [],
         # --- freshness -----------------------------------------------------
+        "replay_snapshot_versions": val.replay_snapshot_versions or {},
         "price_map_fingerprint": val.price_map_fingerprint,
         "as_of": (val.as_of or ts).isoformat(),
     }
@@ -309,14 +310,12 @@ async def build_account_snapshot(
     game: Game,
     participant_id: uuid.UUID,
     reason: str = "SNAPSHOT",
-    price_map_override: dict[uuid.UUID, Decimal] | None = None,
+    snapshot_map_override: dict | None = None,
 ) -> dict[str, Any]:
     """Compute the complete snapshot for one participant, from one price map.
 
-    ``price_map_override`` is how the tick path avoids re-reading the whole game's
-    prices for every account it notifies: the worker has just published those marks,
-    so it passes them in. The rest of the snapshot is unchanged -- one valuation,
-    one row query -- and the mark each row displays is the mark the total used.
+    The tick passes its immutable versioned map; valuation revalidates it
+    against committed reference rows before publishing an account snapshot.
     """
     use_final = game.status == "COMPLETED"
     val = await compute_participant_valuation(
@@ -326,11 +325,13 @@ async def build_account_snapshot(
         initial_net_worth=game.initial_net_worth,
         use_final_settlement_price=use_final,
         fee_bps=game.transaction_fee_bps,
-        price_map_override=price_map_override,
+        snapshot_map_override=snapshot_map_override,
     )
     long_rows, short_rows = await _position_rows(
         session, game=game, participant_id=participant_id, val=val
     )
+    for row in long_rows + short_rows:
+        row["replay_snapshot_version"] = (val.replay_snapshot_versions or {}).get(row["stock_id"])
     return valuation_payload(
         val, game=game, reason=reason, long_rows=long_rows, short_rows=short_rows
     )
@@ -499,7 +500,7 @@ async def publish_pending_account_syncs(
     phase: str,
     game_elapsed_ms: int,
     limit: int = 500,
-    price_map_override: dict[uuid.UUID, Decimal] | None = None,
+    snapshot_map_override: dict | None = None,
     budget_ms: float | None = 250.0,
 ) -> int:
     """Publish one complete snapshot per recorded change, newest version last.
@@ -559,7 +560,7 @@ async def publish_pending_account_syncs(
             game=game,
             participant_id=pid,
             reason=event.reason,
-            price_map_override=price_map_override,
+            snapshot_map_override=snapshot_map_override,
         )
         await hub.send_private_to_participant(
             game_id=game_id,
@@ -581,14 +582,17 @@ async def publish_pending_account_syncs(
 
 
 async def quote_versions_for_game(
-    session: AsyncSession, game_id: uuid.UUID
+    session: AsyncSession, game_id: uuid.UUID, *, expected_versions: dict | None = None
 ) -> dict[str, Any]:
-    """Lightweight per-instrument quote revisions, for freshness checks."""
+    """Quote metadata tied to the same replay revisions as the valuation."""
     rows = (
         await session.execute(
             select(
+                Stock.id,
                 Stock.symbol,
-                MarketReferencePrice.official_mtm_price,
+                MarketReferencePrice.replay_price,
+                MarketReferencePrice.replay_snapshot_version,
+                MarketReferencePrice.replay_captured_at,
                 MarketReferencePrice.best_bid,
                 MarketReferencePrice.best_ask,
                 MarketReferencePrice.quote_published_at,
@@ -604,11 +608,16 @@ async def quote_versions_for_game(
         )
     ).all()
     out: dict[str, Any] = {}
-    for symbol, mark, bid, ask, updated, version, replay_sequence_no in rows:
+    for stock_id, symbol, mark, snapshot_version, captured_at, bid, ask, updated, version, replay_sequence_no in rows:
+        expected = (expected_versions or {}).get(str(stock_id))
+        if expected is not None and (captured_at is None or expected != snapshot_version):
+            from app.core.exceptions import OrderValidationError
+            raise OrderValidationError("Quote replay snapshot was superseded.")
         out[symbol] = {
+            "replay_snapshot_version": snapshot_version if captured_at else None,
             "quote_version": int(version or 0),
             "replay_sequence_no": replay_sequence_no,
-            "mark_price": str(mark),
+            "mark_price": str(mark) if captured_at is not None and mark is not None else None,
             "best_bid": str(bid) if bid is not None else None,
             "best_ask": str(ask) if ask is not None else None,
             "quote_timestamp": updated.isoformat() if updated else None,

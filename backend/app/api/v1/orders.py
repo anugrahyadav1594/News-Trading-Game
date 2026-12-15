@@ -495,7 +495,9 @@ async def api_my_portfolio(
     # The REST body additionally carries what the positions screen needs to explain
     # the prices: the game's fee rate and the quote freshness the rows were built on.
     snapshot["transaction_fee_bps"] = str(to_dec(game.transaction_fee_bps))
-    snapshot["quotes"] = await quote_versions_for_game(session, game_id)
+    snapshot["quotes"] = await quote_versions_for_game(
+        session, game_id, expected_versions=snapshot.get("replay_snapshot_versions")
+    )
     return snapshot
 
 

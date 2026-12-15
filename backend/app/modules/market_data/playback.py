@@ -1049,6 +1049,7 @@ async def get_market_candle_series(
     now: datetime,
     limit: int = 2000,
     include_provisional: bool = True,
+    committed_snapshot=None,
 ) -> list[dict[str, Any]]:
     """Complete candle series for a chart load or a reconnection.
 
@@ -1069,19 +1070,31 @@ async def get_market_candle_series(
         "ARCHIVED",
     )
     current: dict[str, Any] | None = None
+    snapshot = None
     if include_provisional and started:
         ref = (await session.execute(select(MarketReferencePrice).where(
             MarketReferencePrice.game_id == game.id, MarketReferencePrice.stock_id == stock.id
-        ))).scalar_one_or_none()
+        ).execution_options(populate_existing=True))).scalar_one_or_none()
         if ref is not None and ref.replay_snapshot_version and ref.replay_captured_at is not None:
-            elapsed = ref.replay_market_elapsed_sec
+            from app.modules.matching.replay_snapshot import require_published_snapshot
+            snapshot = require_published_snapshot(ref=ref, game=game, stock=stock,
+                                                  snapshot=committed_snapshot)
+            elapsed = snapshot.market_elapsed_sec
             result = await playback_stock(
                 session, game=game, stock=stock, elapsed_sec=elapsed,
                 now=ref.replay_captured_at, reference_row=ref, persist=False,
             )
+            if (result.sequence_no != snapshot.sequence_no
+                    or to_dec(result.market_price) != to_dec(snapshot.market_price)):
+                from app.core.exceptions import OrderValidationError
+                raise OrderValidationError("Chart reconstruction differs from committed replay.")
             current = _compact_candle(result.current)
+            current["replay_snapshot_version"] = snapshot.snapshot_version
             for payload in result.completed:
                 rows[int(payload["sequence_no"])] = _compact_candle(payload)
+        elif committed_snapshot is not None:
+            from app.core.exceptions import OrderValidationError
+            raise OrderValidationError("Committed replay snapshot is unavailable for chart.")
 
     live_rows = (
         await session.execute(
@@ -1101,6 +1114,8 @@ async def get_market_candle_series(
             to_dec(row.source_close),
         )
         sequence_no = ctx.history_offset + row.candle_index + 1
+        if snapshot is not None and sequence_no > snapshot.sequence_no:
+            continue
         rows[sequence_no] = _compact_candle(_candle_payload(
             ctx=ctx,
             candle=ohlc,
@@ -1187,6 +1202,8 @@ def snapshot_payload(
     return {
         "candle": current,
         "completed": completed,
+        "replay_snapshot_version": (reference_row.replay_snapshot_version
+                                    if reference_row is not None and reference_row.replay_captured_at else None),
         "market_price": str(current["market_price"]),
         "replay": replay.as_payload() if replay is not None else None,
         "last_price": str(current["market_price"]),

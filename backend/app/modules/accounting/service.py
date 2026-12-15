@@ -8,7 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import hashlib
 
 from app.core.decimal_utils import HUNDRED, ZERO, to_dec
-from app.core.exceptions import InsufficientFundsError, InsufficientSharesError
+from app.core.exceptions import InsufficientFundsError, InsufficientSharesError, OrderValidationError
+from app.models.game import Game
+from app.modules.matching.replay_snapshot import require_published_snapshot, ReplayExecutionSnapshot
 from app.models.ledger import CashLedgerEntry, ShareLedgerEntry
 from app.models.market import MarketReferencePrice
 from app.models.portfolio import PlayerPortfolio, PlayerStockHolding
@@ -81,6 +83,7 @@ class ParticipantValuation:
     #: tell "same prices, newer account state" from a genuinely repriced snapshot.
     price_map_fingerprint: str = ""
     as_of: datetime | None = None
+    replay_snapshot_versions: dict | None = None
 
 
 async def lock_portfolios_canonical(
@@ -258,7 +261,7 @@ async def compute_participant_valuation(
     game_participant_id: uuid.UUID,
     initial_net_worth: Decimal,
     use_final_settlement_price: bool = False,
-    price_map_override: dict[uuid.UUID, Decimal] | None = None,
+    snapshot_map_override: dict[uuid.UUID, ReplayExecutionSnapshot] | None = None,
     fee_bps: Decimal | None = None,
 ) -> ParticipantValuation:
     """Server-authoritative Net Worth & P&L calculator (Section 11):
@@ -272,7 +275,7 @@ async def compute_participant_valuation(
 
     Every mark-price read comes from ONE map, built here:
 
-      * ``price_map_override`` when a caller already has an authoritative map (the
+      * ``snapshot_map_override`` when a caller already has an authoritative map (the
         worker tick, which has just published the marks);
       * otherwise a single query of ``market_reference_prices`` for the game.
 
@@ -287,11 +290,15 @@ async def compute_participant_valuation(
         )
     ).scalar_one()
 
+    # Sessions disable autoflush. Preserve this transaction's changes before a
+    # refresh; otherwise populate_existing can discard pending financial updates.
+    await session.flush()
     refs = (
         await session.execute(
             select(MarketReferencePrice)
             .join(Stock, Stock.id == MarketReferencePrice.stock_id)
             .where(MarketReferencePrice.game_id == game_id)
+            .execution_options(populate_existing=True)
         )
     ).scalars().all()
     stocks = (await session.execute(select(Stock).where(Stock.game_id == game_id))).scalars().all()
@@ -299,37 +306,34 @@ async def compute_participant_valuation(
     ticks = {st.id: to_dec(st.tick_size) for st in stocks}
     from app.modules.matching.liquidity import decide_close_liquidity
 
-    # THE DATABASE MAP IS THE BASELINE; THE OVERRIDE ONLY REFINES IT.
-    #
-    # ``price_map_override`` is the authoritative marks the worker published for the
-    # tick it is syncing. It used to REPLACE this map outright, which made it an
-    # all-or-nothing argument: any instrument the caller had not put in the dict was
-    # valued by ``mark_prices.get(stock_id, ZERO)`` at ZERO. A partially built
-    # override therefore wrote a position's market value, its unrealised P&L, the
-    # participant's net worth and the margin it had used from nothing but the fact
-    # that one key was missing -- and because an override was present, the
-    # ``final_settlement_price`` branch below was skipped as well, so a settled game
-    # could be valued at its live mark instead of its settlement price.
-    #
-    # Building the baseline first and merging the override on top keeps both
-    # properties: an override still wins where it speaks (it is fresher than a plain
-    # read), and an omission can no longer mean "worth zero".
+    game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one()
+    live = game.trading_started_at is not None and not use_final_settlement_price
+    ref_by_stock = {r.stock_id: r for r in refs}
     mark_prices: dict = {}
-    ref_by_stock: dict = {}
-    for r in refs:
-        if use_final_settlement_price and r.final_settlement_price is not None:
-            mark_prices[r.stock_id] = to_dec(r.final_settlement_price)
-        else:
-            mark_prices[r.stock_id] = to_dec(r.official_mtm_price)
-        ref_by_stock[r.stock_id] = r
-
-    if price_map_override is not None:
-        for stock_id, price in price_map_override.items():
-            if price is None:
-                # An omitted/none mark is not a mark. Leave the committed value in
-                # place rather than valuing the position at nothing.
-                continue
-            mark_prices[stock_id] = to_dec(price)
+    snapshot_versions: dict = {}
+    if live:
+        # Validate every instrument, including unheld ones: an incomplete map must
+        # never silently combine independent market revisions in the same account.
+        if snapshot_map_override is not None and set(snapshot_map_override) != {st.id for st in stocks}:
+            raise OrderValidationError("Incomplete replay snapshot map for valuation.")
+        for st in stocks:
+            ref = ref_by_stock.get(st.id)
+            snapshot = require_published_snapshot(
+                ref=ref, game=game, stock=st,
+                snapshot=snapshot_map_override[st.id] if snapshot_map_override is not None else None,
+            )
+            mark_prices[st.id] = to_dec(snapshot.market_price)
+            snapshot_versions[str(st.id)] = snapshot.snapshot_version
+    else:
+        # Opening allocations and final settlement are not live market marks.
+        for st in stocks:
+            ref = ref_by_stock.get(st.id)
+            if use_final_settlement_price:
+                if ref is None or ref.final_settlement_price is None:
+                    raise OrderValidationError("Final settlement price is unavailable.")
+                mark_prices[st.id] = to_dec(ref.final_settlement_price)
+            else:
+                mark_prices[st.id] = to_dec(st.opening_price)
 
     holdings = (
         await session.execute(
@@ -342,39 +346,6 @@ async def compute_participant_valuation(
             select(ShortPosition).where(ShortPosition.game_participant_id == game_participant_id)
         )
     ).scalars().all()
-
-    if price_map_override is not None and refs:
-        # The caller already has the authoritative price map (the worker tick has
-        # just published it), so its reference rows were fetched for nothing: the
-        # ``refs`` read above is a whole-game scan, and paying it once per changed
-        # account is how a sync becomes O(participants * instruments).
-        #
-        # Re-read only the instruments this participant actually holds -- a bounded
-        # set, normally zero to five rows -- and keep the caller's override as the
-        # source of the mark itself. The executable prices come from these rows, so
-        # no price is invented and the "one map" rule is intact: the map is the
-        # caller's, the bid/ask framing is the same rows every other caller uses.
-        wanted = {h.stock_id for h in holdings if (h.available_shares + h.reserved_shares) > 0}
-        wanted |= {sp.stock_id for sp in shorts if sp.borrowed_shares > 0}
-        if wanted:
-            refs = (
-                await session.execute(
-                    select(MarketReferencePrice).where(
-                        MarketReferencePrice.game_id == game_id,
-                        MarketReferencePrice.stock_id.in_(wanted),
-                    )
-                )
-            ).scalars().all()
-        else:
-            refs = []
-        symbols = {
-            st.id: st.symbol
-            for st in (
-                await session.execute(
-                    select(Stock).where(Stock.game_id == game_id, Stock.id.in_(wanted or {uuid.uuid4()}))
-                )
-            ).scalars().all()
-        }
 
     fee_rate = (
         to_dec(fee_bps) / Decimal("10000") if fee_bps is not None and to_dec(fee_bps) > ZERO else ZERO
@@ -550,6 +521,7 @@ async def compute_participant_valuation(
         executable_pnl_total=executable_total,
         price_map_fingerprint=_price_map_fingerprint(mark_prices),
         as_of=datetime.now(timezone.utc),
+        replay_snapshot_versions=snapshot_versions,
     )
 
 

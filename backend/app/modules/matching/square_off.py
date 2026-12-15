@@ -385,6 +385,7 @@ async def _portfolio_snapshot(session: AsyncSession, *, game: Game, participant_
         "net_worth": str(value.net_worth),
         "net_pnl": str(value.net_pnl),
         "return_pct": str(value.return_pct),
+        "replay_snapshot_versions": value.replay_snapshot_versions,
     }
 
 
@@ -1128,6 +1129,7 @@ class SquareOffQuote:
     estimated_close_fee: Decimal | None = None
     estimated_net_close_pnl: Decimal | None = None
     mark_price: Decimal | None = None
+    replay_snapshot_version: int | None = None
     quote_version: int = 0
     quote_timestamp: datetime | None = None
     quote_fingerprint: str | None = None
@@ -1167,6 +1169,7 @@ class SquareOffQuote:
                 else None
             ),
             "mark_price": str(self.mark_price) if self.mark_price is not None else None,
+            "replay_snapshot_version": self.replay_snapshot_version,
             "quote_version": self.quote_version,
             "quote_timestamp": (
                 self.quote_timestamp.isoformat() if self.quote_timestamp else None
@@ -1311,6 +1314,7 @@ async def quote_square_off(
         estimated_close_fee=fee,
         estimated_net_close_pnl=net_close,
         mark_price=mark_price,
+        replay_snapshot_version=tape.snapshot_version,
         quote_version=int(ref_row.quote_version or 0) if ref_row is not None else 0,
         quote_timestamp=ref_row.quote_published_at if ref_row is not None else None,
         quote_fingerprint=quote_from_reference(

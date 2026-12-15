@@ -567,7 +567,7 @@ async def api_admin_surveillance(
 
     short_rows = (
         await session.execute(
-            select(ShortPosition, Stock.symbol, MarketReferencePrice.official_mtm_price, Participant.tournament_code, Participant.display_name)
+            select(ShortPosition, Stock, MarketReferencePrice, Participant.tournament_code, Participant.display_name)
             .join(Stock, Stock.id == ShortPosition.stock_id)
             .join(MarketReferencePrice, MarketReferencePrice.stock_id == ShortPosition.stock_id)
             .join(GameParticipant, GameParticipant.id == ShortPosition.game_participant_id)
@@ -578,9 +578,21 @@ async def api_admin_surveillance(
         )
     ).all()
     active_shorts = []
-    for sp, sym, mtm, tcode, dname in short_rows:
+    for sp, stock, ref, tcode, dname in short_rows:
+        from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+        if game.status == "COMPLETED":
+            from app.core.exceptions import OrderValidationError
+            if ref.final_settlement_price is None:
+                raise OrderValidationError("Final settlement price is unavailable.")
+            mtm, version = ref.final_settlement_price, None
+        elif game.trading_started_at is None:
+            mtm, version = stock.opening_price, None
+        else:
+            snapshot = load_committed_replay_snapshot(ref=ref, game=game, stock=stock)
+            mtm, version = snapshot.market_price, snapshot.snapshot_version
         m = compute_short_position_metrics(sp, mtm, game.maintenance_margin_ratio)
-        m["symbol"] = sym
+        m["replay_snapshot_version"] = version
+        m["symbol"] = stock.symbol
         m["tournament_code"] = tcode
         m["display_name"] = dname
         active_shorts.append(m)
