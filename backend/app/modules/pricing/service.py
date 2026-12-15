@@ -286,7 +286,12 @@ async def recompute_stock_market_metrics(
     # book/valuation metrics from it.
     # ------------------------------------------------------------------
     ref_row.transient_impulses = []
-    cur_ref = to_dec(ref_row.fundamental_ref_price)
+    cur_ref = (to_dec(ref_row.replay_price)
+               if ref_row.replay_snapshot_version and ref_row.replay_price is not None
+               else to_dec(ref_row.fundamental_ref_price))
+    if (ref_row.replay_snapshot_version and quote_anchor is not None
+            and to_dec(quote_anchor) != cur_ref):
+        raise ValueError("Quote anchor differs from the published replay snapshot.")
 
     if latest_trade_price is not None and latest_trade_qty > 0:
         px = to_dec(latest_trade_price)
@@ -409,13 +414,15 @@ async def recompute_stock_market_metrics(
     else:
         ref_row.rolling_vwap = None
     # Trades affect LTP and statistics, never the replay-based valuation mark.
-    ref_row.official_mtm_price = to_dec(quote_anchor) if quote_anchor is not None else cur_ref
+    if ref_row.replay_snapshot_version:
+        ref_row.official_mtm_price = cur_ref
     if (previous_dealer_quote != (ref_row.best_bid, ref_row.best_ask)
             or (ref_row.quote_replay_price is not None
                 and ref_row.quote_replay_price != ref_row.official_mtm_price)):
         # A generic metrics refresh cannot assert replay-sequence provenance.
         ref_row.quote_published_at = None
         ref_row.quote_replay_sequence_no = None
+        ref_row.quote_replay_snapshot_version = None
         ref_row.quote_replay_price = None
         ref_row.quote_fingerprint = None
 

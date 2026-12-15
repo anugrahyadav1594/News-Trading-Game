@@ -846,11 +846,9 @@ async def square_off_position(
         )
     ).scalar_one_or_none()
 
-    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
+    from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
     quote_now = datetime.now(timezone.utc)
-    tape = await capture_replay_execution_snapshot(
-        session, game=game, stock=stock, now=quote_now, reference_row=ref_row,
-    )
+    tape = load_committed_replay_snapshot(ref=ref_row, game=game, stock=stock)
 
     if ref_row is None:
         raise OrderValidationError("Dealer quote unavailable for square off.")
@@ -1228,11 +1226,9 @@ async def quote_square_off(
         position_id=position_id,
     )
 
-    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
+    from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
     quote_now = datetime.now(timezone.utc)
-    tape = await capture_replay_execution_snapshot(
-        session, game=game, stock=stock, now=quote_now, reference_row=ref_row,
-    )
+    tape = load_committed_replay_snapshot(ref=ref_row, game=game, stock=stock)
     best_bid = to_dec(ref_row.best_bid) if ref_row is not None and ref_row.best_bid is not None else None
     best_ask = to_dec(ref_row.best_ask) if ref_row is not None and ref_row.best_ask is not None else None
 

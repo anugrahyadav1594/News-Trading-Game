@@ -641,13 +641,23 @@ class BackgroundEngineLoops:
                         # Seal the same playback result for this tick's risk checks.
                         # Exhausted replay must never authorize a forced trade.
                         from app.core.exceptions import OrderValidationError
-                        from app.modules.matching.replay_snapshot import snapshot_from_playback
+                        from app.modules.matching.replay_snapshot import (
+                            publish_replay_snapshot, snapshot_from_playback,
+                        )
                         try:
-                            execution_snapshots[st.id] = snapshot_from_playback(
+                            snapshot = snapshot_from_playback(
                                 game=game, stock=st, playback=candle_state, captured_at=now,
                             )
+                            execution_snapshots[st.id] = publish_replay_snapshot(
+                                ref=ref, game=game, stock=st, snapshot=snapshot,
+                            )
                         except OrderValidationError:
-                            pass
+                            # No legacy quote or previously published mark may be
+                            # used for execution after the source is unavailable.
+                            ref.replay_captured_at = None
+                            ref.quote_published_at = None
+                            ref.quote_replay_snapshot_version = None
+                            continue
                         # Publish this tick's forming close before checking resting
                         # orders; matching must not use the previous tick's quote.
                         ref.fundamental_ref_price = candle_state.market_price
@@ -728,6 +738,13 @@ class BackgroundEngineLoops:
                             sync_history=False, trade_aggregates=trade_aggregates,
                             dataset_backed=st.id in mapped_stock_ids,
                         )
+                        # A post-fill recompute can alter bid/ask and invalidate
+                        # quote provenance; republish only after that recompute.
+                        if ref.quote_published_at is None:
+                            execution_snapshots[st.id] = publish_execution_quote(
+                                ref=ref, stock=st, game=game,
+                                snapshot=execution_snapshots[st.id], now=now,
+                            )
                         if self.metrics.leader:
                             t = mark("metrics_post", t)
                         if candle_state.completed:

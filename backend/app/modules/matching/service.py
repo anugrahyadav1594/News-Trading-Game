@@ -457,19 +457,9 @@ async def place_order(
     await expire_stale_orders_for_stock(session, game=game, stock=stock, pool=pool, now=now)
     # Resolve the forming close under the matching lock for every submission.
     # A promised quote can be stale; it must never override the current replay.
-    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
-    tape = execution_snapshot or await capture_replay_execution_snapshot(
-        session, game=game, stock=stock, reference_row=ref_row, now=now,
-    )
-    tape.validate_for(game, stock)
-    ref_row.fundamental_ref_price = tape.market_price
-    ref_row.official_mtm_price = tape.market_price
-    await recompute_stock_market_metrics(
-        session, game=game, stock=stock, ref_row=ref_row, now=now,
-        quote_anchor=tape.market_price,
-    )
-    from app.modules.pricing.execution_quote import publish_execution_quote
-    tape = publish_execution_quote(ref=ref_row, stock=stock, game=game, snapshot=tape, now=now)
+    from app.modules.matching.replay_snapshot import require_published_snapshot
+    tape = require_published_snapshot(ref=ref_row, game=game, stock=stock,
+                                      snapshot=execution_snapshot)
 
     limit_px: Decimal | None = None
     collar_px: Decimal | None = None

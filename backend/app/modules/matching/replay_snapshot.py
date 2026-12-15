@@ -33,6 +33,7 @@ class ReplayExecutionSnapshot:
     dataset_id: UUID | None
     source_sequence_no: int | None
     quote_version: int | None = None
+    snapshot_version: int = 0
 
     def validate_for(self, game: Game, stock: Stock) -> None:
         if (stock.game_id != game.id or self.game_id != game.id or self.stock_id != stock.id or self.symbol != stock.symbol
@@ -82,3 +83,71 @@ def snapshot_from_playback(*, game: Game, stock: Stock, playback, captured_at: d
     )
     snapshot.validate_for(game, stock)
     return snapshot
+
+
+def publish_replay_snapshot(*, ref: MarketReferencePrice, game: Game, stock: Stock,
+                            snapshot: ReplayExecutionSnapshot) -> ReplayExecutionSnapshot:
+    """Persist a worker playback result as the instrument's published mark."""
+    from dataclasses import replace
+    snapshot.validate_for(game, stock)
+    if ref.game_id != game.id or ref.stock_id != stock.id:
+        raise OrderValidationError("Replay publication identity mismatch.")
+    if snapshot.dataset_id is None or snapshot.source_sequence_no is None:
+        raise OrderValidationError("Replay dataset provenance is unavailable.")
+    version = int(ref.replay_snapshot_version or 0) + 1
+    ref.replay_sequence_no = snapshot.sequence_no
+    ref.replay_price = snapshot.market_price
+    ref.replay_captured_at = snapshot.captured_at
+    ref.replay_dataset_id = snapshot.dataset_id
+    ref.replay_source_sequence_no = snapshot.source_sequence_no
+    ref.replay_market_elapsed_sec = snapshot.market_elapsed_sec
+    ref.replay_formation_elapsed_sec = snapshot.formation_elapsed_sec
+    ref.replay_snapshot_version = version
+    ref.fundamental_ref_price = snapshot.market_price
+    ref.official_mtm_price = snapshot.market_price
+    return replace(snapshot, snapshot_version=version)
+
+
+def load_committed_replay_snapshot(*, ref: MarketReferencePrice | None, game: Game,
+                                   stock: Stock) -> ReplayExecutionSnapshot:
+    """Load the last complete worker publication; never substitute another price."""
+    if (ref is None or ref.game_id != game.id or ref.stock_id != stock.id
+            or ref.replay_price is None or ref.replay_sequence_no is None
+            or ref.replay_captured_at is None or ref.replay_dataset_id is None
+            or ref.replay_source_sequence_no is None or ref.replay_source_sequence_no < 0
+            or ref.replay_market_elapsed_sec is None or ref.replay_formation_elapsed_sec is None
+            or ref.replay_market_elapsed_sec < 0 or not 0 <= ref.replay_formation_elapsed_sec < 10
+            or not ref.replay_snapshot_version):
+        raise OrderValidationError("A committed replay snapshot is not available.")
+    if (ref.replay_captured_at.tzinfo is None or ref.replay_captured_at.utcoffset() is None
+            or ref.replay_captured_at > datetime.now(timezone.utc)):
+        raise OrderValidationError("Committed replay timestamp is invalid.")
+    snapshot = ReplayExecutionSnapshot(
+        game_id=game.id, stock_id=stock.id, symbol=stock.symbol,
+        market_price=ref.replay_price, sequence_no=ref.replay_sequence_no,
+        captured_at=ref.replay_captured_at, market_elapsed_sec=ref.replay_market_elapsed_sec,
+        formation_elapsed_sec=ref.replay_formation_elapsed_sec,
+        candle_index=ref.replay_market_elapsed_sec // 10,
+        dataset_id=ref.replay_dataset_id, source_sequence_no=ref.replay_source_sequence_no,
+        snapshot_version=ref.replay_snapshot_version,
+        quote_version=(ref.quote_version if ref.quote_replay_snapshot_version == ref.replay_snapshot_version else None),
+    )
+    snapshot.validate_for(game, stock)
+    return snapshot
+
+
+def require_published_snapshot(*, ref: MarketReferencePrice | None, game: Game, stock: Stock,
+                               snapshot: ReplayExecutionSnapshot | None = None) -> ReplayExecutionSnapshot:
+    """Reject supplied contexts that do not match the locked publication."""
+    current = load_committed_replay_snapshot(ref=ref, game=game, stock=stock)
+    if snapshot is None:
+        return current
+    snapshot.validate_for(game, stock)
+    if (snapshot.snapshot_version != current.snapshot_version
+            or snapshot.sequence_no != current.sequence_no
+            or snapshot.market_price != current.market_price
+            or snapshot.captured_at != current.captured_at
+            or snapshot.dataset_id != current.dataset_id
+            or snapshot.source_sequence_no != current.source_sequence_no):
+        raise OrderValidationError("Replay snapshot has been superseded.")
+    return current

@@ -67,6 +67,17 @@ class MarketReferencePrice(Base):
     impact_sell_quantity: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False, default=Decimal("0"))
     impact_alpha: Mapped[Decimal | None] = mapped_column(Numeric(8, 6), nullable=True)
 
+    # Replay publication and quote provenance are written under the instrument lock.
+    replay_sequence_no: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    replay_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    replay_captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replay_dataset_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    replay_source_sequence_no: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    replay_market_elapsed_sec: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    replay_formation_elapsed_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    replay_snapshot_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    quote_replay_snapshot_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
     # Execution quote provenance is independent of unrelated reference-row writes.
     quote_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     quote_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")

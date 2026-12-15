@@ -367,10 +367,8 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
                    tape=None) -> SimulatedTradeNotice:
     # Capture the tape used for this execution while the matching lock is held.
     if tape is None:
-        from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
-        tape = await capture_replay_execution_snapshot(
-            session, game=game, stock=stock, reference_row=ref, now=now,
-        )
+        from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+        tape = load_committed_replay_snapshot(ref=ref, game=game, stock=stock)
     tape.validate_for(game, stock)
     # Recheck immediately before any financial mutation; no price substitution.
     from app.modules.pricing.execution_quote import validate_execution_quote
@@ -654,10 +652,8 @@ async def try_dealer_fill(
         )
         return None
     if tape is None:
-        from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
-        tape = await capture_replay_execution_snapshot(
-            session, game=game, stock=stock, reference_row=ref, now=now,
-        )
+        from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+        tape = load_committed_replay_snapshot(ref=ref, game=game, stock=stock)
     side = order.side
     # THE DEALER'S EXECUTABLE SIDE. A SELL meets the bid, a BUY meets the ask, and
     # that side has to be a live quote -- not missing, not crossed, not stale.
@@ -747,22 +743,11 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     # the tape (the official mark the worker publishes every second), not from a
     # cached snapshot, so the order book, the price strip and any fill agree. This
     # keeps the stored order-book fields consistent with the candle clock.
-    from app.modules.matching.replay_snapshot import capture_replay_execution_snapshot
-    from app.modules.pricing.service import recompute_stock_market_metrics
+    from app.modules.matching.replay_snapshot import require_published_snapshot
 
     order_now = datetime.now(timezone.utc)
-    tape = execution_snapshot or await capture_replay_execution_snapshot(
-        session, game=game, stock=stock, reference_row=ref, now=order_now,
-    )
-    tape.validate_for(game, stock)
-    ref.fundamental_ref_price = tape.market_price
-    ref.official_mtm_price = tape.market_price
-    await recompute_stock_market_metrics(
-        session, game=game, stock=stock, ref_row=ref, now=order_now,
-        quote_anchor=tape.market_price,
-    )
-    from app.modules.pricing.execution_quote import publish_execution_quote
-    tape = publish_execution_quote(ref=ref, stock=stock, game=game, snapshot=tape, now=order_now)
+    tape = require_published_snapshot(ref=ref, game=game, stock=stock,
+                                      snapshot=execution_snapshot)
     if ref.best_bid is None or ref.best_ask is None: raise OrderValidationError("Scenario quotes are unavailable.")
     bid, ask = to_dec(ref.best_bid), to_dec(ref.best_ask)
     limit = to_dec(req.limit_price) if req.limit_price is not None else None
@@ -861,16 +846,11 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
     ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == game.id,
         MarketReferencePrice.stock_id == stock.id).with_for_update())).scalar_one()
     bid, ask = executable_edges(ref)
-    from app.modules.matching.replay_snapshot import (
-        capture_replay_execution_snapshot, snapshot_from_playback,
-    )
-    # Expiry still runs on an exhausted tape; only financial fills are refused.
+    from app.modules.matching.replay_snapshot import require_published_snapshot
+    # Expiry can still release reservations after a replay becomes unavailable.
     try:
-        tape = (execution_snapshot if execution_snapshot is not None else
-                snapshot_from_playback(game=game, stock=stock, playback=playback_result, captured_at=now)
-                if playback_result is not None else await capture_replay_execution_snapshot(
-                    session, game=game, stock=stock, reference_row=ref, now=now))
-        tape.validate_for(game, stock)
+        tape = require_published_snapshot(ref=ref, game=game, stock=stock,
+                                          snapshot=execution_snapshot)
     except OrderValidationError:
         logger.warning("Resting-order execution skipped: invalid replay context for %s", stock.symbol)
         tape = None

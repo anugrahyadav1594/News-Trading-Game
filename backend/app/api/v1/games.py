@@ -653,13 +653,11 @@ async def api_full_resync_state(
     # One replay per instrument serves both the price strip and its chart series;
     # resolving the candle state twice made this snapshot ~4x more expensive than
     # it needed to be on every page load and socket reconnect.
-    elapsed = market_elapsed_seconds(game, now)
     candle_states: dict[str, dict[str, Any]] = {}
     for stock in stock_rows:
-        result = await playback_stock(
-            session, game=game, stock=stock, elapsed_sec=elapsed, now=now, persist=False
+        candle_states[stock.symbol] = await market_snapshot_for(
+            session, game=game, stock=stock, now=now,
         )
-        candle_states[stock.symbol] = snapshot_payload(result, elapsed_sec=elapsed)
     stocks = await build_stocks_watchlist(
         session, game_id, now=now, game=game, candle_states=candle_states
     )

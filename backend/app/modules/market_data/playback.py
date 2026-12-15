@@ -1070,13 +1070,18 @@ async def get_market_candle_series(
     )
     current: dict[str, Any] | None = None
     if include_provisional and started:
-        elapsed = market_elapsed_seconds(game, now)
-        result = await playback_stock(
-            session, game=game, stock=stock, elapsed_sec=elapsed, now=now, persist=False
-        )
-        current = _compact_candle(result.current)
-        for payload in result.completed:
-            rows[int(payload["sequence_no"])] = _compact_candle(payload)
+        ref = (await session.execute(select(MarketReferencePrice).where(
+            MarketReferencePrice.game_id == game.id, MarketReferencePrice.stock_id == stock.id
+        ))).scalar_one_or_none()
+        if ref is not None and ref.replay_snapshot_version and ref.replay_captured_at is not None:
+            elapsed = ref.replay_market_elapsed_sec
+            result = await playback_stock(
+                session, game=game, stock=stock, elapsed_sec=elapsed,
+                now=ref.replay_captured_at, reference_row=ref, persist=False,
+            )
+            current = _compact_candle(result.current)
+            for payload in result.completed:
+                rows[int(payload["sequence_no"])] = _compact_candle(payload)
 
     live_rows = (
         await session.execute(
@@ -1130,9 +1135,18 @@ async def market_snapshot_for(
     deadlocks between overlapping insert batches. ``persist_progress`` is accepted
     for backwards compatibility and no longer writes.
     """
-    elapsed = market_elapsed_seconds(game, now)
-    # Same computation as the worker, but without writing: a chart load, a price
-    # poll or a reconnection must reproduce the tape, never advance it.
+    if reference_row is None:
+        reference_row = (await session.execute(select(MarketReferencePrice).where(
+            MarketReferencePrice.game_id == game.id, MarketReferencePrice.stock_id == stock.id
+        ))).scalar_one_or_none()
+    if (reference_row is not None and reference_row.replay_snapshot_version
+            and reference_row.replay_captured_at is not None
+            and reference_row.replay_market_elapsed_sec is not None):
+        elapsed = reference_row.replay_market_elapsed_sec
+        now = reference_row.replay_captured_at
+    else:
+        elapsed = market_elapsed_seconds(game, now)
+    # Reconstruct the worker-published candle rather than advancing on a read.
     result = await playback_stock(
         session,
         game=game,
