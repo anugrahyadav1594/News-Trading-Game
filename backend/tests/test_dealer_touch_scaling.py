@@ -98,3 +98,46 @@ def test_dealer_quote_limit_guard():
     assert _dealer_limit_allows('SELL', 'LIMIT', D('100'), D('101'))
     assert not _dealer_limit_allows('SELL', 'LIMIT', D('100'), D('99'))
     assert_limit_integrity(order=order, execution_price=D('99'), route='TEST', reference_price=D('99'))
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+async def test_resting_limit_fills_on_first_executable_quote_touch(db_session, side):
+    """A single eligible quote is sufficient; no dwell time is required."""
+    from datetime import datetime, timezone
+    from decimal import ROUND_CEILING, ROUND_FLOOR
+    from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+    from app.modules.pricing.execution_quote import publish_execution_quote
+    from app.modules.scenarios.exchange import process_scenario_open_orders
+
+    async with db_session.begin():
+        game, _, seat, _ = await _csv_only_game(db_session, 'touch' + uuid.uuid4().hex[:6])
+        gid, pid = game.id, seat.id
+    engine = BackgroundEngineLoops()
+    async def skip(*args, **kwargs): pass
+    engine._broadcast = skip
+    await engine._tick_game(get_session_factory(), game, {}, lambda name, old: time.monotonic())
+    async with get_session_factory()() as session:
+        async with session.begin():
+            st = (await session.execute(select(Stock).where(Stock.game_id == gid, Stock.symbol == 'RELIANCE'))).scalar_one()
+            ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == gid, MarketReferencePrice.stock_id == st.id))).scalar_one()
+            tape = load_committed_replay_snapshot(ref=ref, game=game, stock=st)
+            tick, mark = Decimal(st.tick_size), Decimal(tape.market_price)
+            hi = (mark / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+            lo = (mark / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+            limit = hi + 2 * tick if side == 'BUY' else lo - 2 * tick
+            ref.best_bid = lo - tick if side == 'BUY' else limit - tick
+            ref.best_ask = limit + tick if side == 'BUY' else hi + tick
+            publish_execution_quote(ref=ref, stock=st, game=game, snapshot=tape, now=datetime.now(timezone.utc))
+            await session.flush()
+            order, _, _ = await place_order(session, game_id=gid, game_participant_id=pid,
+                req=PlaceOrderRequest(symbol=st.symbol, intent='BUY_LONG' if side == 'BUY' else 'SELL_LONG',
+                                      price_type='LIMIT', quantity=1, limit_price=limit, client_order_id='first-touch'))
+            assert order.filled_quantity == 0
+            if side == 'BUY': ref.best_ask = limit
+            else: ref.best_bid = limit
+            now = datetime.now(timezone.utc)
+            tape = publish_execution_quote(ref=ref, stock=st, game=game, snapshot=tape, now=now)
+            await session.flush()
+            fills = await process_scenario_open_orders(session, game=game, stock=st, now=now, execution_snapshot=tape)
+            assert len(fills) == 1 and fills[0].price == limit
+            assert not await process_scenario_open_orders(session, game=game, stock=st, now=now, execution_snapshot=tape)
