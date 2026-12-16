@@ -55,6 +55,9 @@ async def websocket_game_stream(
         clock = compute_clock_state(game)
         cur_seq = await redis_bus.current_game_seq(game_id)
 
+    if not ws_hub._relay_ready:
+        await websocket.close(code=1013)
+        return
     await websocket.accept()
     conn = ClientConnection(
         websocket=websocket,
@@ -62,7 +65,9 @@ async def websocket_game_stream(
         role=user.role,
         game_participant_id=gp.id if gp else None,
     )
-    await ws_hub.register(game_id, conn)
+    if not await ws_hub.register(game_id, conn, require_relay=True):
+        await websocket.close(code=1013)
+        return
     # Every frame (welcome included) goes through the connection's own ordered
     # queue, drained by a dedicated writer task. The engine only ever enqueues, so
     # one slow browser cannot delay the simulation or the other participants.

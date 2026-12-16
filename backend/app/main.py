@@ -72,45 +72,54 @@ async def apply_alembic_migrations_async(engine: AsyncEngine) -> None:
 async def lifespan(app: FastAPI):
     settings = get_settings()
     configure_logging(settings.LOG_LEVEL, settings.LOG_JSON)
-    engine = init_db_engine()
-    if settings.RUN_STARTUP_MIGRATIONS:
-        await apply_alembic_migrations_async(engine)
-    await redis_bus.connect()
-    await ws_hub.start_relay()
+    try:
+        engine = init_db_engine()
+        if settings.RUN_STARTUP_MIGRATIONS:
+            await apply_alembic_migrations_async(engine)
+        await redis_bus.connect()
+        await ws_hub.start_relay()
 
-    factory = get_session_factory()
-    if settings.RUN_STARTUP_BOOTSTRAP:
-        async with factory() as session:
-            async with session.begin():
-                await ensure_default_scenarios(session)
-                # Scans data/market and data/market/historical, so a workbook dropped
-                # in either place is imported.
-                market_root = Path(__file__).resolve().parents[2] / "data" / "market"
-                historical_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else market_root
-                try:
-                    results = await import_market_data_directory(session, historical_dir)
-                    for result in results:
-                        logger.info("Historical market data import checked", extra={"structured": result})
-                except Exception:
-                    logger.exception("Historical market data ingestion rejected one or more files")
-
-        await _bootstrap_admin_account(settings.BOOTSTRAP_ADMIN_EMAIL, settings.BOOTSTRAP_ADMIN_PASSWORD)
-
-        if settings.AUTO_SEED_DEMO:
+        factory = get_session_factory()
+        if settings.RUN_STARTUP_BOOTSTRAP:
             async with factory() as session:
                 async with session.begin():
-                    await ensure_demo_tournament_seeded(session)
+                    await ensure_default_scenarios(session)
+                    # Scans data/market and data/market/historical, so a workbook dropped
+                    # in either place is imported.
+                    market_root = Path(__file__).resolve().parents[2] / "data" / "market"
+                    historical_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else market_root
+                    try:
+                        results = await import_market_data_directory(session, historical_dir)
+                        for result in results:
+                            logger.info("Historical market data import checked", extra={"structured": result})
+                    except Exception:
+                        logger.exception("Historical market data ingestion rejected one or more files")
 
-        # Backfill persisted pre-session series for games created by older versions.
-        async with factory() as session:
-            async with session.begin():
-                await ensure_legacy_market_histories(session)
+            await _bootstrap_admin_account(settings.BOOTSTRAP_ADMIN_EMAIL, settings.BOOTSTRAP_ADMIN_PASSWORD)
 
-    if settings.ENABLE_SIMULATION_WORKER:
-        background_loops.start()
-    logger.info(
-        "NEWS TRADING — MTT Exchange Engine ONLINE (API: /api/v1, Docs: /docs, WS: /ws/v1)",
-    )
+            if settings.AUTO_SEED_DEMO:
+                async with factory() as session:
+                    async with session.begin():
+                        await ensure_demo_tournament_seeded(session)
+
+            # Backfill persisted pre-session series for games created by older versions.
+            async with factory() as session:
+                async with session.begin():
+                    await ensure_legacy_market_histories(session)
+
+        if settings.ENABLE_SIMULATION_WORKER:
+            background_loops.start()
+        logger.info(
+            "NEWS TRADING — MTT Exchange Engine ONLINE (API: /api/v1, Docs: /docs, WS: /ws/v1)",
+        )
+    except BaseException:
+        # Startup may fail after acquiring only some resources. Do not leak them.
+        for cleanup in (background_loops.stop, ws_hub.stop_relay, redis_bus.close, close_db_engine):
+            try:
+                await cleanup()
+            except Exception:
+                logger.exception("Startup cleanup failed")
+        raise
     try:
         yield
     finally:

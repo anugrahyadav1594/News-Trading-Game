@@ -316,7 +316,8 @@ class BackgroundEngineLoops:
             return True
         factory = get_session_factory()
         try:
-            conn = await factory().connection()
+            conn = await factory.kw["bind"].connect()
+            await conn.execution_options(isolation_level="AUTOCOMMIT")
         except Exception:
             logger.exception("Simulation leader election could not open a connection")
             return False
@@ -327,10 +328,10 @@ class BackgroundEngineLoops:
                 )
             ).scalar_one()
         except Exception:
-            # Non-PostgreSQL backend (tests, sqlite): single process by definition.
+            logger.exception("Simulation leader election failed; remaining in standby")
             await conn.close()
-            self.metrics.leader = True
-            return True
+            self.metrics.leader = False
+            return False
         if got:
             self._leader_conn = conn
             self.metrics.leader = True
@@ -387,6 +388,8 @@ class BackgroundEngineLoops:
                 return now
 
             try:
+                # Fail closed if the session holding the advisory lock was lost.
+                await self._leader_conn.execute(text("SELECT 1"))
                 await self._run_tick(factory, phases, mark)
             except asyncio.CancelledError:
                 break

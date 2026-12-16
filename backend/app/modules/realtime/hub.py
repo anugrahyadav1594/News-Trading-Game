@@ -146,7 +146,7 @@ class ClientConnection:
         except asyncio.QueueFull:
             # Backed-up socket: give up on the remaining frames immediately.
             self._writer.cancel()
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception, asyncio.CancelledError):
             await self._writer
         if not already_closed:
             logger.debug("websocket writer closed sent=%d", self._sent)
@@ -194,8 +194,8 @@ class RealtimeGameHub:
         if self._relay_task is not None:
             return
         pubsub = redis_bus.client.pubsub()
-        await pubsub.subscribe("mtt:ws:relay")
         self._relay_pubsub = pubsub
+        await pubsub.subscribe("mtt:ws:relay")
         self._relay_ready = True
         self._relay_task = asyncio.create_task(self._listen_relay(), name="ws-redis-relay")
 
@@ -211,39 +211,52 @@ class RealtimeGameHub:
             self._relay_pubsub = None
 
     async def _listen_relay(self) -> None:
-        try:
-            async for message in self._relay_pubsub.listen():
-                if message.get("type") != "message":
-                    continue
-                packet = json.loads(message["data"])
-                if packet.get("origin") == self._relay_id:
-                    continue
-                gid = uuid.UUID(packet["game_id"])
-                audience = packet["audience"]
-                if audience == "dirty":
-                    self._dirty_stocks_by_game[gid].add(packet["symbol"])
-                    continue
-                raw = json.dumps(packet["envelope"], default=_serialize_default)
-                if audience == "public":
-                    target = None
-                elif audience == "admin":
-                    target = lambda c: c.role == UserRole.ADMIN.value
-                elif audience == "participant":
-                    pid = uuid.UUID(packet["participant_id"])
-                    target = lambda c: c.game_participant_id == pid
-                else:
-                    raise ValueError("Unknown WebSocket relay audience")
-                await self._fanout(gid, raw, target_filter=target)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self._relay_ready = False
-            logger.exception("WebSocket relay disconnected; closing clients for resync")
-            await self.close_all()
-        else:
-            self._relay_ready = False
-            logger.error("WebSocket relay ended; closing clients for resync")
-            await self.close_all()
+        """Reconnect after a bus interruption; force clients to resync after gaps."""
+        while True:
+            try:
+                async for message in self._relay_pubsub.listen():
+                    if message.get("type") != "message":
+                        continue
+                    packet = json.loads(message["data"])
+                    if packet.get("origin") == self._relay_id:
+                        continue
+                    gid = uuid.UUID(packet["game_id"])
+                    audience = packet["audience"]
+                    if audience == "dirty":
+                        self._dirty_stocks_by_game[gid].add(packet["symbol"])
+                        continue
+                    raw = json.dumps(packet["envelope"], default=_serialize_default)
+                    if audience == "public":
+                        target = None
+                    elif audience == "admin":
+                        target = lambda c: c.role == UserRole.ADMIN.value
+                    elif audience == "participant":
+                        pid = uuid.UUID(packet["participant_id"])
+                        target = lambda c: c.game_participant_id == pid
+                    else:
+                        raise ValueError("Unknown WebSocket relay audience")
+                    await self._fanout(gid, raw, target_filter=target)
+                raise ConnectionError("WebSocket relay stream ended")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._relay_ready = False
+                logger.exception("WebSocket relay disconnected; closing clients for resync")
+                await self.close_all()
+                while True:
+                    try:
+                        if self._relay_pubsub is not None:
+                            await self._relay_pubsub.aclose()
+                        self._relay_pubsub = redis_bus.client.pubsub()
+                        await self._relay_pubsub.subscribe("mtt:ws:relay")
+                        self._relay_ready = True
+                        logger.info("WebSocket relay reconnected")
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning("WebSocket relay reconnect failed", exc_info=True)
+                        await asyncio.sleep(1)
 
     async def _relay(self, *, game_id, audience, envelope=None, participant_id=None, symbol=None):
         await redis_bus.publish_json("mtt:ws:relay", {
@@ -252,9 +265,12 @@ class RealtimeGameHub:
             "symbol": symbol,
         })
 
-    async def register(self, game_id: uuid.UUID, conn: ClientConnection) -> None:
+    async def register(self, game_id: uuid.UUID, conn: ClientConnection, *, require_relay: bool = False) -> bool:
         async with self._lock:
+            if require_relay and not self._relay_ready:
+                return False
             self._connections_by_game[game_id].add(conn)
+            return True
 
     async def unregister(self, game_id: uuid.UUID, conn: ClientConnection) -> None:
         async with self._lock:
@@ -391,6 +407,9 @@ class RealtimeGameHub:
             for conn in conns:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(conn.close(), timeout=2)
+                if conn.websocket is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(conn.websocket.close(code=1012), timeout=2)
 
     # -- diagnostics -----------------------------------------------------
     def stats(self) -> dict[str, Any]:
