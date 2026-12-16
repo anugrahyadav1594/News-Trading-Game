@@ -290,6 +290,27 @@ describe("switching instruments", () => {
     expect(Math.max(...drawnCloses())).toBeLessThan(1100);
   });
 
+  it("recenters once per stock switch, but not on a refresh of the same stock", async () => {
+    render();
+    await settle();
+    const initialFits = instances[0].fitCalls;
+    expect(initialFits).toBe(1);
+
+    act(() => beginSwitch("TCS"));
+    await settle();
+    expect(instances[0].fitCalls).toBe(initialFits);
+    act(() => install("TCS"));
+    await settle();
+    await settle();
+    expect(instances[0].fitCalls).toBe(initialFits + 1);
+
+    act(() => useTerminalStore.setState((state) => ({
+      chartDataset: { ...state.chartDataset, generation: state.chartDataset.generation + 1 },
+    })));
+    await settle();
+    expect(instances[0].fitCalls).toBe(initialFits + 1);
+  });
+
   it("clears the old series the moment a switch begins, before any new data", async () => {
     render();
     await settle();

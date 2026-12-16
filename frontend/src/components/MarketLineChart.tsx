@@ -94,6 +94,7 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
   const liveLineRef = useRef<IPriceLine | null>(null);
   /** The live tradable price, drawn as a line over the historical candles. */
   const loadedSymbolRef = useRef<string>("");
+  const centeredInstrumentRef = useRef<string>("");
   /** Which candle window the series currently holds (a change is a fresh fit). */
   const loadedWindowRef = useRef<string>("");
   /**
@@ -413,6 +414,7 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
       ltpLineRef.current = null;
       liveLineRef.current = null;
       loadedSymbolRef.current = "";
+      centeredInstrumentRef.current = "";
       loadedWindowRef.current = "";
       loadedGenerationRef.current = -1;
       loadedGameRef.current = null;
@@ -613,9 +615,8 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
         { type: symbolChanged ? "SERIES_RESET" : "WINDOW_CHANGED" },
         { rightEdge: 0 },
       );
-      // Let the library lay the new series out (it schedules a fit for fresh data), then
-      // capture whatever it chose so nothing re-fits it later.
       requestAnimationFrame(() => {
+        if (loadedSymbolRef.current !== selectedSymbol || loadedGameRef.current !== chartDataset.gameId) return;
         fitSeries();
         const current = chartRef.current?.timeScale().getVisibleLogicalRange();
         if (current) reserveFormingSpace(Math.max(1, current.to - current.from));
@@ -653,6 +654,17 @@ export function MarketLineChart({ height = 320, paneHeight, mobileTouchScroll = 
       if (appendedBars > 0 && viewportRef.current.following) {
         followAppendedBars(appendedBars);
       }
+    }
+
+    // Wait for actual candles: a newly selected stock may first render an empty dataset.
+    const instrument = `${chartDataset.gameId}:${selectedSymbol}`;
+    if (visible.length > 0 && centeredInstrumentRef.current !== instrument) {
+      centeredInstrumentRef.current = instrument;
+      requestAnimationFrame(() => {
+        if (loadedSymbolRef.current !== selectedSymbol || loadedGameRef.current !== chartDataset.gameId) return;
+        chartRef.current?.timeScale().fitContent();
+        fitSeries();
+      });
     }
 
     // PRICE LINES: disabled for now (see the note on `ltpLineRef`). The LTP line and the
