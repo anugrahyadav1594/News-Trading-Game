@@ -1,0 +1,25 @@
+# Horizontal API deployment (work in progress)
+
+The repository contains a Railway backend image and Docker Compose, not a checked-in Railway service/replica definition. Configure the replica count in the deployment provider; it is not hardcoded here. Do not scale the checked-in Compose service unchanged: it has fixed container names and host ports.
+
+## Shared prerequisites
+
+- One writable PostgreSQL primary, one shared Redis, and the same `SECRET_KEY` and application version on every process. Use `USE_EMBEDDED_POSTGRES=false` and `USE_FAKE_REDIS_FALLBACK=false`; per-process FakeRedis is not shared.
+- Before starting multiple replicas, run `alembic upgrade head` **once** against the intended primary as a controlled deployment step. Back up the database first. Set `RUN_STARTUP_MIGRATIONS=false` on all replicas so they do not race schema upgrades. Do not run migrations against a production database without the normal change procedure.
+- Budget connections: `API replicas × API_WORKERS × (DB_POOL_SIZE + DB_MAX_OVERFLOW)` plus each worker process's pool, administrative connections, migrations, monitoring, and PostgreSQL's reserved capacity must remain below the server limit. Configure `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, and `DB_POOL_TIMEOUT_SEC` for each service; defaults are 10, 5, and 30 seconds. No PgBouncer or read replica is configured by this change.
+
+## Railway process configuration
+
+Build the API service with `backend/Dockerfile.railway`. It reads Railway's `PORT` and `API_WORKERS` (default 1). Set `ENABLE_SIMULATION_WORKER=false`, `RUN_STARTUP_MIGRATIONS=false`, and `RUN_STARTUP_BOOTSTRAP=false` on the API service. Configure the desired replica count in Railway and point the service health check to `/health/ready`. `/health/live` is liveness only.
+
+Run one separately configured worker service using the same image with start command `python -m app.worker`, `ENABLE_SIMULATION_WORKER=true`, `RUN_STARTUP_MIGRATIONS=false`, and `RUN_STARTUP_BOOTSTRAP=true`. The existing PostgreSQL session advisory lock elects one active simulation leader **globally**, not one independently scalable leader per game. Additional workers are standbys, not throughput shards. Worker startup currently performs seed/import/bootstrap; avoid starting multiple bootstrap workers concurrently. Both services require the same database, Redis, secrets and replay data.
+
+`/health/ready` checks PostgreSQL, Redis, and the local WebSocket relay subscription. On relay failure clients are closed so they can reconnect and resynchronize; the current relay does not automatically restart, so restart the affected process. Redis pub/sub is transient: reconnecting clients must perform the existing state resync. WebSocket event delivery and ordering under reconnect require deployment-level testing.
+
+This configuration is not a production capacity certification. Validate authentication, idempotency, cross-instance websocket delivery, shutdown, pool budget and failover in the actual environment before adding users. The durable square-off and forced-liquidation operation lifecycles remain unfinished.
+
+## Known gaps and local measurements
+
+Participant-to-participant matching still uses the older exact-price compatibility policy; price improvement for differing crossed limits is not implemented. Relay reconnect, multi-process Redis isolation, leader failover, restart recovery, and comprehensive reservation/financial concurrency remain unverified. Do not use this build for real users or real money.
+
+A local exploratory run used embedded disposable PostgreSQL, in-process FakeRedis, two CPUs, one order per seat and a single preparatory worker tick (not a continuously running simulation). At 100 / 250 / 500 concurrently submitted orders, p95 was 1.76 / 4.15 / 7.90 seconds, with 0 / 47 / 176 cancelled or failed orders respectively. Quotes became stale because this harness did not tick during load. Its accounting invariant check passed, but the result is neither an HTTP/WebSocket multi-instance load test nor a production-capacity measurement. The unmodified harness failed due to missing replay snapshots; no deployment or production measurements were made.

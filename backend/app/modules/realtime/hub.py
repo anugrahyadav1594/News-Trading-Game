@@ -184,6 +184,73 @@ class RealtimeGameHub:
         self._connections_by_game: dict[uuid.UUID, set[ClientConnection]] = defaultdict(set)
         self._dirty_stocks_by_game: dict[uuid.UUID, set[str]] = defaultdict(set)
         self._lock = asyncio.Lock()
+        self._relay_id = uuid.uuid4().hex
+        self._relay_task: asyncio.Task | None = None
+        self._relay_ready = False
+        self._relay_pubsub = None
+
+    async def start_relay(self) -> None:
+        """Subscribe before readiness so remote events reach local sockets."""
+        if self._relay_task is not None:
+            return
+        pubsub = redis_bus.client.pubsub()
+        await pubsub.subscribe("mtt:ws:relay")
+        self._relay_pubsub = pubsub
+        self._relay_ready = True
+        self._relay_task = asyncio.create_task(self._listen_relay(), name="ws-redis-relay")
+
+    async def stop_relay(self) -> None:
+        self._relay_ready = False
+        task, self._relay_task = self._relay_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if self._relay_pubsub is not None:
+            await self._relay_pubsub.aclose()
+            self._relay_pubsub = None
+
+    async def _listen_relay(self) -> None:
+        try:
+            async for message in self._relay_pubsub.listen():
+                if message.get("type") != "message":
+                    continue
+                packet = json.loads(message["data"])
+                if packet.get("origin") == self._relay_id:
+                    continue
+                gid = uuid.UUID(packet["game_id"])
+                audience = packet["audience"]
+                if audience == "dirty":
+                    self._dirty_stocks_by_game[gid].add(packet["symbol"])
+                    continue
+                raw = json.dumps(packet["envelope"], default=_serialize_default)
+                if audience == "public":
+                    target = None
+                elif audience == "admin":
+                    target = lambda c: c.role == UserRole.ADMIN.value
+                elif audience == "participant":
+                    pid = uuid.UUID(packet["participant_id"])
+                    target = lambda c: c.game_participant_id == pid
+                else:
+                    raise ValueError("Unknown WebSocket relay audience")
+                await self._fanout(gid, raw, target_filter=target)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._relay_ready = False
+            logger.exception("WebSocket relay disconnected; closing clients for resync")
+            await self.close_all()
+        else:
+            self._relay_ready = False
+            logger.error("WebSocket relay ended; closing clients for resync")
+            await self.close_all()
+
+    async def _relay(self, *, game_id, audience, envelope=None, participant_id=None, symbol=None):
+        await redis_bus.publish_json("mtt:ws:relay", {
+            "origin": self._relay_id, "game_id": str(game_id), "audience": audience,
+            "envelope": envelope, "participant_id": str(participant_id) if participant_id else None,
+            "symbol": symbol,
+        })
 
     async def register(self, game_id: uuid.UUID, conn: ClientConnection) -> None:
         async with self._lock:
@@ -198,8 +265,9 @@ class RealtimeGameHub:
     def active_games_with_clients(self) -> list[uuid.UUID]:
         return [gid for gid, conns in self._connections_by_game.items() if len(conns) > 0]
 
-    def mark_stock_dirty(self, game_id: uuid.UUID, symbol: str) -> None:
+    async def mark_stock_dirty(self, game_id: uuid.UUID, symbol: str) -> None:
         self._dirty_stocks_by_game[game_id].add(symbol)
+        await self._relay(game_id=game_id, audience="dirty", symbol=symbol)
 
     def pop_dirty_stocks(self, game_id: uuid.UUID) -> set[str]:
         s = self._dirty_stocks_by_game.pop(game_id, set())
@@ -227,6 +295,7 @@ class RealtimeGameHub:
             "payload": payload,
         }
         await redis_bus.publish_json(f"mtt:ws:{game_id}:public", envelope)
+        await self._relay(game_id=game_id, audience="public", envelope=envelope)
         raw = json.dumps(envelope, default=_serialize_default)
         await self._fanout(game_id, raw, target_filter=None)
         return seq
@@ -252,6 +321,8 @@ class RealtimeGameHub:
             "phase": phase,
             "payload": payload,
         }
+        await self._relay(game_id=game_id, audience="participant", envelope=envelope,
+                          participant_id=game_participant_id)
         raw = json.dumps(envelope, default=_serialize_default)
         await self._fanout(
             game_id,
@@ -279,6 +350,7 @@ class RealtimeGameHub:
             "phase": phase,
             "payload": payload,
         }
+        await self._relay(game_id=game_id, audience="admin", envelope=envelope)
         raw = json.dumps(envelope, default=_serialize_default)
         await self._fanout(
             game_id,

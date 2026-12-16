@@ -84,5 +84,7 @@ async def simulation_metrics() -> dict:
     # PUBLISH per frame) and on every request's rate limit, so its latency is part
     # of the tick's real cost. Measured, not assumed.
     snapshot["redis"] = redis_bus.stats()
+    from app.db.session import database_pool_stats
+    snapshot["database_pool"] = database_pool_stats()
     snapshot["process"] = _process_stats()
     return snapshot

@@ -115,9 +115,16 @@ class SimulatedTradeNotice:
 
 
 def _fill_price(order_side: str, price_type: str, limit: Decimal | None, quote: Decimal) -> Decimal:
-    """Price an eligible order without improvement or touch substitution."""
-    from app.modules.matching.replay_pricing import execution_price
-    return execution_price(price_type=price_type, limit=limit, replay_price=quote)
+    """The dealer executes at its validated touch, including price improvement."""
+    return to_dec(quote)
+
+
+def _dealer_limit_allows(side: str, price_type: str, limit: Decimal | None, quote: Decimal) -> bool:
+    if price_type == OrderPriceType.MARKET.value:
+        return True
+    if price_type != OrderPriceType.LIMIT.value or limit is None:
+        return False
+    return quote <= limit if side == OrderSide.BUY.value else quote >= limit
 
 
 
@@ -175,12 +182,12 @@ def assert_limit_integrity(
         )
     price = to_dec(execution_price)
     from app.modules.matching.replay_pricing import eligible
-    exact = price == limit
+    within_limit = price <= limit if order.side == OrderSide.BUY.value else price >= limit
     replay_ok = reference_price is None or eligible(
         side=order.side, price_type=order.price_type, limit=limit,
         replay_price=to_dec(reference_price),
     )
-    if exact and replay_ok:
+    if within_limit and replay_ok:
         return
     details = {
         "order_id": str(order.id),
@@ -378,7 +385,7 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     if valid_quote is None:
         raise OrderValidationError(f"Dealer quote unavailable: {quote_reason}.")
     # Fail closed even if a caller forgot eligibility or chose a touch price.
-    from app.modules.matching.replay_pricing import eligible, execution_price
+    from app.modules.matching.replay_pricing import eligible
 
     limit = to_dec(order.limit_price) if order.limit_price is not None else None
     if (tape.symbol != stock.symbol or not isinstance(tape.sequence_no, int)
@@ -387,9 +394,9 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
     if not eligible(side=order.side, price_type=order.price_type, limit=limit,
                     replay_price=tape.market_price):
         raise LimitPriceViolationError("Order is not eligible at the replay price.")
-    if to_dec(price) != execution_price(price_type=order.price_type, limit=limit,
-                                        replay_price=tape.market_price):
-        raise LimitPriceViolationError("Execution price does not match replay pricing policy.")
+    if to_dec(price) != to_dec(valid_quote) or not _dealer_limit_allows(
+            order.side, order.price_type, limit, to_dec(valid_quote)):
+        raise LimitPriceViolationError("Execution price does not match the eligible dealer quote.")
     # ---- THE LIMIT GUARD, before a single financial row is touched ----------
     #
     # This is the one place every dealer execution funnels through, so it is where
@@ -558,10 +565,7 @@ async def _execute(session: AsyncSession, order: Order, game: Game, stock: Stock
 def _promised_price_or_touch(
     order: Order, ref: MarketReferencePrice, touch: Decimal, stock: Stock
 ) -> Decimal:
-    """Legacy entry point: a promise cannot override replay execution rules.
-
-    The caller must pass the captured replay price as ``touch``.
-    """
+    """Legacy entry point: callers must supply a validated dealer touch."""
     return _fill_price(order.side, order.price_type, order.limit_price, touch)
 
 
@@ -609,7 +613,7 @@ DEALER_QUOTE_MAX_DEVIATION_PCT = Decimal("5.0")
 
 def dealer_quote_is_executable(*, ref: MarketReferencePrice, stock: Stock, side: str,
                                now: datetime, tape) -> tuple[Decimal | None, str]:
-    """Validate dealer identity, freshness and provenance; price stays replay."""
+    """Validate provenance and return the executable dealer side."""
     from app.modules.pricing.execution_quote import validate_execution_quote
     return validate_execution_quote(ref=ref, stock=stock, side=side, snapshot=tape, now=now)
 
@@ -666,7 +670,8 @@ async def try_dealer_fill(
         )
         return None
     limit = to_dec(order.limit_price) if order.limit_price is not None else None
-    if not _is_triggered(side, order.price_type, limit, tape.market_price):
+    if (not _is_triggered(side, order.price_type, limit, tape.market_price)
+            or not _dealer_limit_allows(side, order.price_type, limit, quote)):
         return None
     price = _fill_price(side, order.price_type, limit, quote)
     promised = to_dec(order.promised_price) if order.promised_price is not None else None
@@ -759,8 +764,9 @@ async def place_scenario_order(session: AsyncSession, *, game_id: uuid.UUID,
     )
     pct = to_dec(game.market_order_collar_pct)
     collar = round_to_tick(tape.market_price*(ONE+pct if side == OrderSide.BUY.value else ONE-pct), stock.tick_size)
-    triggered = quote is not None and _is_triggered(side, price_type, limit, tape.market_price)
-    execution_price = _fill_price(side, price_type, limit, tape.market_price)
+    triggered = (quote is not None and _is_triggered(side, price_type, limit, tape.market_price)
+                 and _dealer_limit_allows(side, price_type, limit, quote))
+    execution_price = _fill_price(side, price_type, limit, quote) if triggered else None
     now = order_now; seq = stock.next_order_seq; stock.next_order_seq += 1
     order = Order(game_id=game_id, game_participant_id=game_participant_id, stock_id=stock.id,
         client_order_id=client_id, sequence_num=seq, intent=intent, side=side, price_type=price_type,
@@ -971,7 +977,8 @@ async def process_scenario_open_orders(session: AsyncSession, *, game: Game, sto
                     order.id, stock.symbol, why,
                 )
             continue
-        if not _is_triggered(order.side, order.price_type, order.limit_price, tape.market_price):
+        if (not _is_triggered(order.side, order.price_type, order.limit_price, tape.market_price)
+                or not _dealer_limit_allows(order.side, order.price_type, order.limit_price, executable)):
             continue
         price = _fill_price(order.side, order.price_type, order.limit_price, executable)
         if await _cancel_unfunded_short(session, order, game, stock, pf, holding, short, pool, price, now):

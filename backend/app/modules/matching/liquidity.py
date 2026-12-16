@@ -1,8 +1,6 @@
-"""Replay-priced close policy with a fail-closed dealer quote gate.
+"""Close-position policy using the validated dealer touch for execution.
 
-A valid market close uses the exact forming candle close, without tick rounding
-or a price clamp. Missing, crossed or stale dealer quotes refuse the close.
-The decision is indicative; execution resolves the replay again under the lock.
+The reference replay remains the valuation mark and integrity bound.
 """
 
 from __future__ import annotations
@@ -10,8 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-POLICY_NAME = "REPLAY_PRICE_WITH_DEALER_GATE"
-POLICY_VERSION = 2
+POLICY_NAME = "VALIDATED_DEALER_TOUCH"
+POLICY_VERSION = 3
 
 #: The engine's dealer absorbs every close in one print. This is the published
 #: guarantee, not a measurement.
@@ -105,7 +103,7 @@ def decide_close_liquidity(
     reference_price: Decimal | None,
     tick: Decimal,
 ) -> CloseLiquidityDecision:
-    """Price a close at replay, refusing invalid dealer quotes rather than clamping."""
+    """Quote a close at dealer touch, refusing invalid or crossed prices."""
     side_norm = (side or "").strip().upper()
     bid = Decimal(best_bid) if best_bid is not None else None
     ask = Decimal(best_ask) if best_ask is not None else None
@@ -115,7 +113,7 @@ def decide_close_liquidity(
         reason = REASON_NO_POSITION
     elif replay is None or replay <= 0 or bid is None or ask is None or bid <= 0 or ask <= 0:
         reason = REASON_QUOTE_MISSING
-    elif bid - ask > tick * CROSSED_BOOK_TOLERANCE_TICKS:
+    elif bid > ask:
         reason = REASON_CROSSED_BOOK
     else:
         dealer_side = bid if side_norm == "LONG" else ask
@@ -126,8 +124,8 @@ def decide_close_liquidity(
         side=side_norm, requested_quantity=max(quantity, 0),
         expected_fill_quantity=fill,
         expected_remaining_quantity=max(quantity, 0) - fill,
-        price=replay if fill else None,
-        price_basis="REPLAY" if fill else "NONE",
+        price=(bid if side_norm == "LONG" else ask) if fill else None,
+        price_basis="DEALER" if fill else "NONE",
         best_bid=bid, best_ask=ask, reference_price=replay,
         reasons=(reason or REASON_OK,),
         warnings=((f"Close unavailable: {reason}.",) if reason else ()),

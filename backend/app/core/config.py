@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +25,12 @@ class Settings(BaseSettings):
     USE_EMBEDDED_POSTGRES: bool = True
     EMBEDDED_POSTGRES_DIR: str = str(Path.home() / ".cache" / "mtt_pgdata")
     MARKET_DATA_DIR: str | None = None
+    DB_POOL_SIZE: int = Field(default=10, ge=1, le=1000)
+    DB_MAX_OVERFLOW: int = Field(default=5, ge=0, le=1000)
+    DB_POOL_TIMEOUT_SEC: float = Field(default=30, gt=0)
+    ENABLE_SIMULATION_WORKER: bool = True
+    RUN_STARTUP_MIGRATIONS: bool = True
+    RUN_STARTUP_BOOTSTRAP: bool = True
 
     REDIS_URL: str = "redis://localhost:6379/0"
     USE_FAKE_REDIS_FALLBACK: bool = True

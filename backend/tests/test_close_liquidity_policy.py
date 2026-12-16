@@ -53,8 +53,8 @@ def test_a_long_closes_in_full_at_the_bid():
     assert decision.expected_remaining_quantity == 0
     assert decision.fully_fillable is True
     # Sold where the buyers actually are.
-    assert decision.price == D("980.10")
-    assert decision.price_basis == "REPLAY"
+    assert decision.price == D("981.00")
+    assert decision.price_basis == "DEALER"
     assert REASON_OK in decision.reasons
 
 
@@ -63,7 +63,7 @@ def test_a_short_covers_in_full_at_the_ask():
     assert decision.expected_fill_quantity == 250
     assert decision.expected_remaining_quantity == 0
     assert decision.price == D("500.00")
-    assert decision.price_basis == "REPLAY"
+    assert decision.price_basis == "DEALER"
 
 
 def test_the_guarantee_holds_for_a_large_position_in_a_quiet_book():
@@ -78,7 +78,7 @@ def test_the_guarantee_holds_for_a_large_position_in_a_quiet_book():
 def test_determinism_holds_across_repeated_calls():
     """Same inputs, same answer -- this is what makes a retry idempotent."""
     results = {decide("LONG", 40, bid="750.10", ask="750.15", ref="749.00").as_payload()["price"] for _ in range(50)}
-    assert results == {"749.00"}
+    assert results == {"750.10"}
 
 
 # ---------------------------------------------------------------------------
@@ -108,9 +108,10 @@ def test_a_crossed_book_is_flagged_and_priced_off_the_reference():
     assert decision.price is None
 
 
-def test_a_one_tick_cross_is_tolerated_while_a_ten_second_record_forms():
+def test_a_one_tick_cross_is_rejected():
     decision = decide("LONG", 10, bid="100.06", ask="100.05", ref="100.00")
-    assert REASON_CROSSED_BOOK not in decision.reasons
+    assert REASON_CROSSED_BOOK in decision.reasons
+    assert decision.price is None
 
 
 def test_a_stale_quote_is_pulled_back_to_the_reference():
@@ -124,7 +125,7 @@ def test_a_stale_quote_is_pulled_back_to_the_reference():
 def test_an_ordinary_spread_is_never_clamped():
     """Clamping a normal bid would rob the seller of the spread they crossed."""
     decision = decide("LONG", 10, bid="1010.00", ask="1010.05", ref="1000.00")
-    assert decision.price == D("1000.00")
+    assert decision.price == D("1010.00")
     assert "STALE_QUOTE" not in decision.reasons
 
 

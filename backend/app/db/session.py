@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
 import logging
 import os
+import time
 from pathlib import Path
 from typing import AsyncGenerator
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
@@ -54,11 +56,24 @@ def init_db_engine(database_url: str | None = None) -> AsyncEngine:
     _active_database_url = resolved_url
     _engine = create_async_engine(
         resolved_url,
-        pool_size=25,
-        max_overflow=50,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT_SEC,
         pool_pre_ping=True,
         echo=False,
     )
+    @event.listens_for(_engine.sync_engine, "before_cursor_execute")
+    def _query_started(conn, cursor, statement, parameters, context, executemany):
+        context._mtt_started_at = time.perf_counter()
+
+    @event.listens_for(_engine.sync_engine, "after_cursor_execute")
+    def _query_finished(conn, cursor, statement, parameters, context, executemany):
+        started = getattr(context, "_mtt_started_at", None)
+        if started is not None:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            if elapsed_ms >= 200:
+                logger.info("SLOW_DATABASE_QUERY elapsed_ms=%.1f", elapsed_ms)
+
     _session_factory = async_sessionmaker(
         bind=_engine,
         class_=AsyncSession,
@@ -66,6 +81,14 @@ def init_db_engine(database_url: str | None = None) -> AsyncEngine:
         autoflush=False,
     )
     return _engine
+
+
+def database_pool_stats() -> dict:
+    if _engine is None:
+        return {"initialized": False}
+    pool = _engine.pool
+    return {"initialized": True, "size": pool.size(), "checked_out": pool.checkedout(),
+            "overflow": pool.overflow(), "checked_in": pool.checkedin()}
 
 
 def get_active_database_url() -> str:

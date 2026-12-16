@@ -1,6 +1,10 @@
 import uuid
+import logging
+import time
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 
 async def acquire_stock_matching_lock(
@@ -14,10 +18,14 @@ async def acquire_stock_matching_lock(
     while permitting concurrent trading across different stocks.
     """
     lock_key = f"mtt:book:{game_id}:{stock_id}"
+    started = time.perf_counter()
     await session.execute(
         text("SELECT pg_advisory_xact_lock(101, hashtext(:lock_key))"),
         {"lock_key": lock_key},
     )
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if elapsed_ms >= 50:
+        logger.info("STOCK_LOCK_WAIT game_id=%s stock_id=%s elapsed_ms=%.1f", game_id, stock_id, elapsed_ms)
 
 
 async def try_acquire_stock_matching_lock(

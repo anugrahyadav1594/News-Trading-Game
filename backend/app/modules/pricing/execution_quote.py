@@ -43,7 +43,7 @@ def publish_execution_quote(*, ref, stock, game, snapshot: ReplayExecutionSnapsh
 
 
 def validate_execution_quote(*, ref, stock, side: str, snapshot: ReplayExecutionSnapshot, now: datetime):
-    """Return replay price only when the dealer quote matches this execution."""
+    """Return the validated executable dealer side, never the replay mark."""
     def reject(reason: str, *, age_seconds=None):
         logger.warning("DEALER_QUOTE_REJECTED game_id=%s stock_id=%s reason=%s age_seconds=%s snapshot_version=%s quote_snapshot_version=%s",
                        snapshot.game_id, snapshot.stock_id, reason, age_seconds,
@@ -80,4 +80,4 @@ def validate_execution_quote(*, ref, stock, side: str, snapshot: ReplayExecution
     # Each dealer side must be within the existing five-percent integrity bound.
     if any(abs(value - mark) * Decimal(100) / mark > Decimal("5") for value in (bid, ask)):
         return reject("STALE_QUOTE")
-    return mark, "OK"
+    return (ask if side == "BUY" else bid), "OK"

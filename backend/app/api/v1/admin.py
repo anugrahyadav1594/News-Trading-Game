@@ -671,7 +671,7 @@ async def api_admin_toggle_stock_trading(
             after_state={"trading_enabled": st.trading_enabled, "halt_reason": st.halt_reason},
             reason=req.reason,
         )
-    ws_hub.mark_stock_dirty(game_id, sym)
+    await ws_hub.mark_stock_dirty(game_id, sym)
     return {"symbol": sym, "trading_enabled": req.trading_enabled, "halt_reason": None if req.trading_enabled else req.reason}
 
 
@@ -698,7 +698,7 @@ async def api_admin_emergency_cancel_orders(
                 is_admin_or_system=True,
                 reason=f"ADMIN_EMERGENCY_CANCEL: {req.reason}",
             )
-            ws_hub.mark_stock_dirty(game_id, sym)
+            await ws_hub.mark_stock_dirty(game_id, sym)
 
         await record_audit_event(
             session,

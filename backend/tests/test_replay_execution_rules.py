@@ -30,11 +30,11 @@ def test_p2p_requires_one_price_for_both_legs():
     assert participant_price(order("BUY", "MARKET", None), order("SELL", "LIMIT", "100"), D("100")) == D("100")
 
 
-def test_square_off_uses_unrounded_replay_and_refuses_bad_quotes():
+def test_square_off_uses_bid_and_refuses_bad_quotes():
     from app.modules.matching.liquidity import decide_close_liquidity
     kwargs = dict(side="LONG", quantity=3, reference_price=D("100.0123"), tick=D("0.05"))
     healthy = decide_close_liquidity(best_bid=D("100"), best_ask=D("100.05"), **kwargs)
-    assert healthy.price == D("100.0123")
+    assert healthy.price == D("100")
     assert healthy.expected_fill_quantity == 3
     stale = decide_close_liquidity(best_bid=D("80"), best_ask=D("81"), **kwargs)
     assert stale.price is None and "STALE_QUOTE" in stale.reasons

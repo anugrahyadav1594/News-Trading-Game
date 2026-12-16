@@ -387,7 +387,7 @@ async def compute_participant_valuation(
 
         ref = ref_by_stock.get(h.stock_id)
         bid, ask = validated_quote(h.stock_id)
-        # The dealer quote is a gate, never the price; use the replay mark.
+        # MTM uses replay; executable P&L uses the validated dealer touch.
         exec_price = decide_close_liquidity(
             side="LONG", quantity=total_long_qty, best_bid=bid, best_ask=ask,
             reference_price=px, tick=ticks.get(h.stock_id, Decimal("0.05")),

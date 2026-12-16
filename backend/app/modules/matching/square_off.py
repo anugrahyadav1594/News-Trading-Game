@@ -16,8 +16,8 @@ through the same ledger-writing accounting service.
 Guarantees:
 
 * **Whole position, never a slice.** The quantity is read from the locked row.
-* **Replay-priced close.** Both long and short market executions use the captured
-  forming candle close; the dealer quote is an independent validity gate.
+* **Dealer-priced close.** Replay supplies the mark; a validated bid or ask
+  supplies the executable price.
 * **Idempotent.** Concurrent/duplicate submissions (double click, retried request,
   two tabs) collapse onto the same ``client_order_id`` — chosen from the position
   and its full quantity — so the second request returns the first one's result

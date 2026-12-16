@@ -43,9 +43,9 @@ from app.models.market import MarketReferencePrice
 #: What each price field is, so a consumer cannot confuse them by name alone.
 PRICE_SEMANTICS: dict[str, str] = {
     "source_price": "immutable final source record (may differ while the candle forms)",
-    "mark_price": "forming replay candle close used for valuation and market execution",
-    "best_bid": "dealer bid used for quote validity checks",
-    "best_ask": "dealer ask used for quote validity checks",
+    "mark_price": "forming replay candle close used for valuation and limit triggers",
+    "best_bid": "validated dealer purchase price for sells and short sales",
+    "best_ask": "validated dealer sale price for buys and covers",
     "last_traded_price": "price of the most recent actual execution, else null",
 }
 

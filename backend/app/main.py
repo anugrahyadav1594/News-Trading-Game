@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import logging
+import time
 from pathlib import Path
 import uuid
 
@@ -72,37 +73,41 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     configure_logging(settings.LOG_LEVEL, settings.LOG_JSON)
     engine = init_db_engine()
-    await apply_alembic_migrations_async(engine)
+    if settings.RUN_STARTUP_MIGRATIONS:
+        await apply_alembic_migrations_async(engine)
     await redis_bus.connect()
+    await ws_hub.start_relay()
 
     factory = get_session_factory()
-    async with factory() as session:
-        async with session.begin():
-            await ensure_default_scenarios(session)
-            # Scans data/market and data/market/historical, so a workbook dropped
-            # in either place is imported.
-            market_root = Path(__file__).resolve().parents[2] / "data" / "market"
-            historical_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else market_root
-            try:
-                results = await import_market_data_directory(session, historical_dir)
-                for result in results:
-                    logger.info("Historical market data import checked", extra={"structured": result})
-            except Exception:
-                logger.exception("Historical market data ingestion rejected one or more files")
-
-    await _bootstrap_admin_account(settings.BOOTSTRAP_ADMIN_EMAIL, settings.BOOTSTRAP_ADMIN_PASSWORD)
-
-    if settings.AUTO_SEED_DEMO:
+    if settings.RUN_STARTUP_BOOTSTRAP:
         async with factory() as session:
             async with session.begin():
-                await ensure_demo_tournament_seeded(session)
+                await ensure_default_scenarios(session)
+                # Scans data/market and data/market/historical, so a workbook dropped
+                # in either place is imported.
+                market_root = Path(__file__).resolve().parents[2] / "data" / "market"
+                historical_dir = Path(settings.MARKET_DATA_DIR) if settings.MARKET_DATA_DIR else market_root
+                try:
+                    results = await import_market_data_directory(session, historical_dir)
+                    for result in results:
+                        logger.info("Historical market data import checked", extra={"structured": result})
+                except Exception:
+                    logger.exception("Historical market data ingestion rejected one or more files")
 
-    # Backfill persisted pre-session series for games created by older versions.
-    async with factory() as session:
-        async with session.begin():
-            await ensure_legacy_market_histories(session)
+        await _bootstrap_admin_account(settings.BOOTSTRAP_ADMIN_EMAIL, settings.BOOTSTRAP_ADMIN_PASSWORD)
 
-    background_loops.start()
+        if settings.AUTO_SEED_DEMO:
+            async with factory() as session:
+                async with session.begin():
+                    await ensure_demo_tournament_seeded(session)
+
+        # Backfill persisted pre-session series for games created by older versions.
+        async with factory() as session:
+            async with session.begin():
+                await ensure_legacy_market_histories(session)
+
+    if settings.ENABLE_SIMULATION_WORKER:
+        background_loops.start()
     logger.info(
         "NEWS TRADING — MTT Exchange Engine ONLINE (API: /api/v1, Docs: /docs, WS: /ws/v1)",
     )
@@ -124,6 +129,10 @@ async def lifespan(app: FastAPI):
             await asyncio.wait_for(ws_hub.close_all(), timeout=10)
         except Exception:
             logger.warning("Realtime sockets did not close cleanly", exc_info=True)
+        try:
+            await asyncio.wait_for(ws_hub.stop_relay(), timeout=5)
+        except Exception:
+            logger.warning("WebSocket relay did not stop cleanly", exc_info=True)
         logger.info("Shutting down: closing coordination bus and database")
         try:
             await asyncio.wait_for(redis_bus.close(), timeout=5)
@@ -158,11 +167,17 @@ def create_app() -> FastAPI:
     async def correlation_id_middleware(request: Request, call_next):
         cid = request.headers.get("X-Correlation-ID") or str(uuid.uuid4())
         token = correlation_id_ctx.set(cid)
+        started = time.perf_counter()
+        status = 500
         try:
             response = await call_next(request)
+            status = response.status_code
             response.headers["X-Correlation-ID"] = cid
             return response
         finally:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            logger.info("HTTP_REQUEST method=%s path=%s status=%s elapsed_ms=%.1f",
+                        request.method, request.url.path, status, elapsed_ms)
             correlation_id_ctx.reset(token)
 
     @app.exception_handler(ExchangeError)
@@ -232,6 +247,21 @@ def create_app() -> FastAPI:
     @app.get("/health/live")
     async def health_live() -> dict:
         return {"status": "ok"}
+
+    @app.get("/health/ready")
+    async def health_ready():
+        from sqlalchemy import text
+        from fastapi.responses import JSONResponse
+        try:
+            async with get_session_factory()() as session:
+                await session.execute(text("SELECT 1"))
+            await redis_bus.client.ping()
+            if not ws_hub._relay_ready:
+                raise RuntimeError("Realtime relay unavailable")
+        except Exception:
+            logger.warning("Readiness check failed", exc_info=True)
+            return JSONResponse(status_code=503, content={"status": "not_ready"})
+        return {"status": "ready"}
 
     app.include_router(api_v1_router)
     app.include_router(ws_router)

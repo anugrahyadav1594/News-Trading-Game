@@ -107,7 +107,7 @@ class RedisCoordBus:
             await client.ping()
             self._client = client
             self.using_fallback = False
-            logger.info("Connected to external Redis", extra={"structured": {"redis_url": settings.REDIS_URL}})
+            logger.info("Connected to external Redis")
         except Exception as exc:
             if client is not None:
                 try:

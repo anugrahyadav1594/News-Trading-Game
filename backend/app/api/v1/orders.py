@@ -75,7 +75,7 @@ async def _notify_after_order_change(
 ) -> None:
     game = (await session.execute(select(Game).where(Game.id == game_id))).scalar_one()
     clock = compute_clock_state(game)
-    ws_hub.mark_stock_dirty(game_id, symbol)
+    await ws_hub.mark_stock_dirty(game_id, symbol)
 
     await ws_hub.send_private_to_participant(
         game_id=game_id,
