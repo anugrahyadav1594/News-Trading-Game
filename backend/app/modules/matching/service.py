@@ -1339,6 +1339,7 @@ async def place_order(
         now=now,
         latest_trade_price=last_trade_price,
         latest_trade_qty=traded_quantity,
+        preserve_dealer_quote=True,
     )
 
     # Refresh net_worth_achieved_at tie-breaker timestamps for affected players

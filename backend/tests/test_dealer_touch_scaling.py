@@ -53,8 +53,9 @@ async def test_relay_public_private_and_admin_isolation(test_app):
         await h1.stop_relay(); await h2.stop_relay()
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('side,allowed', [('BUY',False),('SELL',False),('BUY',True),('SELL',True)])
-async def test_dealer_limits_against_replay_and_touch(db_session, side, allowed):
+@pytest.mark.parametrize('intent,side', [('BUY_LONG','BUY'),('SELL_LONG','SELL'),('SHORT_SELL','SELL'),('BUY_TO_COVER','BUY')])
+@pytest.mark.parametrize('allowed', [False, True])
+async def test_dealer_limits_execute_at_replay_close(db_session, intent, side, allowed):
     from datetime import datetime, timezone
     from decimal import ROUND_CEILING, ROUND_FLOOR
     from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
@@ -77,10 +78,15 @@ async def test_dealer_limits_against_replay_and_touch(db_session, side, allowed)
             ref.best_bid = lo - tick*3; ref.best_ask = hi + tick*3
             publish_execution_quote(ref=ref, stock=st, game=game, snapshot=tape, now=datetime.now(timezone.utc))
             await session.flush()
-            limit = (ref.best_ask + tick if allowed else hi) if side == 'BUY' else (ref.best_bid-tick if allowed else lo)
-            expected = ref.best_ask if side == 'BUY' else ref.best_bid
+            if intent == 'BUY_TO_COVER':
+                opened, _, _ = await place_order(session, game_id=gid, game_participant_id=pid,
+                    req=PlaceOrderRequest(symbol=st.symbol, intent='SHORT_SELL', price_type='MARKET',
+                                          quantity=1, client_order_id='open-short'))
+                assert opened.filled_quantity == 1
+            limit = (hi if allowed else lo - tick) if side == 'BUY' else (lo if allowed else hi + tick)
+            expected = mark
             response, _, _ = await place_order(session, game_id=gid, game_participant_id=pid,
-                req=PlaceOrderRequest(symbol=st.symbol, intent='BUY_LONG' if side == 'BUY' else 'SELL_LONG',
+                req=PlaceOrderRequest(symbol=st.symbol, intent=intent,
                                       price_type='LIMIT', quantity=1, limit_price=limit, client_order_id='limit-case'))
             assert response.filled_quantity == (1 if allowed else 0)
             if allowed:
@@ -88,24 +94,14 @@ async def test_dealer_limits_against_replay_and_touch(db_session, side, allowed)
                 assert (expected <= limit if side == 'BUY' else expected >= limit)
 
 
-def test_dealer_quote_limit_guard():
-    from app.modules.scenarios.exchange import _dealer_limit_allows, assert_limit_integrity, LimitPriceViolationError
-    from types import SimpleNamespace
-    from decimal import Decimal as D
-    order = SimpleNamespace(price_type='LIMIT', limit_price=D('100'), side='BUY')
-    assert _dealer_limit_allows('BUY', 'LIMIT', D('100'), D('99'))
-    assert not _dealer_limit_allows('BUY', 'LIMIT', D('100'), D('101'))
-    assert _dealer_limit_allows('SELL', 'LIMIT', D('100'), D('101'))
-    assert not _dealer_limit_allows('SELL', 'LIMIT', D('100'), D('99'))
-    assert_limit_integrity(order=order, execution_price=D('99'), route='TEST', reference_price=D('99'))
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('side', ['BUY', 'SELL'])
-async def test_resting_limit_fills_on_first_executable_quote_touch(db_session, side):
-    """A single eligible quote is sufficient; no dwell time is required."""
+async def test_resting_limits_fill_at_first_replay_touch_even_if_quote_is_outside_limit(db_session, side):
+    from dataclasses import replace
     from datetime import datetime, timezone
     from decimal import ROUND_CEILING, ROUND_FLOOR
-    from app.modules.matching.replay_snapshot import load_committed_replay_snapshot
+    from app.models.order import OrderExecution
+    from app.modules.matching.replay_snapshot import load_committed_replay_snapshot, publish_replay_snapshot
     from app.modules.pricing.execution_quote import publish_execution_quote
     from app.modules.scenarios.exchange import process_scenario_open_orders
 
@@ -122,22 +118,32 @@ async def test_resting_limit_fills_on_first_executable_quote_touch(db_session, s
             ref = (await session.execute(select(MarketReferencePrice).where(MarketReferencePrice.game_id == gid, MarketReferencePrice.stock_id == st.id))).scalar_one()
             tape = load_committed_replay_snapshot(ref=ref, game=game, stock=st)
             tick, mark = Decimal(st.tick_size), Decimal(tape.market_price)
-            hi = (mark / tick).to_integral_value(rounding=ROUND_CEILING) * tick
-            lo = (mark / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
-            limit = hi + 2 * tick if side == 'BUY' else lo - 2 * tick
-            ref.best_bid = lo - tick if side == 'BUY' else limit - tick
-            ref.best_ask = limit + tick if side == 'BUY' else hi + tick
-            publish_execution_quote(ref=ref, stock=st, game=game, snapshot=tape, now=datetime.now(timezone.utc))
-            await session.flush()
+            limit = ((mark / tick).to_integral_value(rounding=ROUND_FLOOR) - 2) * tick if side == 'BUY' else ((mark / tick).to_integral_value(rounding=ROUND_CEILING) + 2) * tick
             order, _, _ = await place_order(session, game_id=gid, game_participant_id=pid,
                 req=PlaceOrderRequest(symbol=st.symbol, intent='BUY_LONG' if side == 'BUY' else 'SELL_LONG',
                                       price_type='LIMIT', quantity=1, limit_price=limit, client_order_id='first-touch'))
             assert order.filled_quantity == 0
-            if side == 'BUY': ref.best_ask = limit
-            else: ref.best_bid = limit
+            second, _, _ = await place_order(session, game_id=gid, game_participant_id=pid,
+                req=PlaceOrderRequest(symbol=st.symbol, intent='BUY_LONG' if side == 'BUY' else 'SELL_LONG',
+                                      price_type='LIMIT', quantity=1, limit_price=limit, client_order_id='second-touch'))
+            assert second.filled_quantity == 0
             now = datetime.now(timezone.utc)
+            tape = publish_replay_snapshot(ref=ref, game=game, stock=st,
+                                           snapshot=replace(tape, market_price=limit, captured_at=now))
+            ref.best_bid, ref.best_ask = limit - tick, limit + tick
+            tape = publish_execution_quote(ref=ref, stock=st, game=game, snapshot=tape, now=now)
+            await session.flush()
+            # A touched replay does not authorize a fill with tampered quote provenance.
+            ref.best_bid -= tick
+            await session.flush()
+            assert not await process_scenario_open_orders(session, game=game, stock=st, now=now, execution_snapshot=tape)
+            ref.best_bid += tick
             tape = publish_execution_quote(ref=ref, stock=st, game=game, snapshot=tape, now=now)
             await session.flush()
             fills = await process_scenario_open_orders(session, game=game, stock=st, now=now, execution_snapshot=tape)
-            assert len(fills) == 1 and fills[0].price == limit
+            assert len(fills) == 2 and all(fill.price == limit for fill in fills)
             assert not await process_scenario_open_orders(session, game=game, stock=st, now=now, execution_snapshot=tape)
+            executions = (await session.execute(select(OrderExecution).where(OrderExecution.order_id == order.id))).scalars().all()
+            assert len(executions) == 1 and executions[0].price == executions[0].replay_price == limit
+            other = (await session.execute(select(OrderExecution).where(OrderExecution.order_id == second.id))).scalars().all()
+            assert len(other) == 1 and other[0].price == limit

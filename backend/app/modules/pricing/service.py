@@ -256,6 +256,7 @@ async def recompute_stock_market_metrics(
     sync_history: bool = False,
     trade_aggregates: dict[uuid.UUID, tuple] | None = None,
     dataset_backed: bool | None = None,
+    preserve_dealer_quote: bool = False,
 ) -> MarketReferencePrice:
     """
     Update Best Bid/Ask, Trailing Window VWAP, Realized Volatility and the Official
@@ -326,7 +327,11 @@ async def recompute_stock_market_metrics(
     if dataset_backed is None:
         dataset_backed = await instrument_uses_market_data(session, game.id, stock.id)
     scenario_backed = game.scenario_id is not None and game.trajectory_generated_at is not None
-    if quote_anchor is not None or dataset_backed or scenario_backed:
+    if preserve_dealer_quote and ref_row.replay_snapshot_version:
+        # A trade does not advance replay. Keep the worker-published quote and
+        # its original timestamp/provenance instead of invalidating it mid-tick.
+        pass
+    elif quote_anchor is not None or dataset_backed or scenario_backed:
         scenario = await _scenario_row(session, game.scenario_id)
         market_cfg = (scenario.definition or {}).get("initial_market_conditions", {}) if scenario else {}
         spread_bps = Decimal(
