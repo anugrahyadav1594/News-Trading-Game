@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     USE_FAKE_REDIS_FALLBACK: bool = True
 
     # Rate Limiting & Broadcast Conflation
+    # When enabled, only the server-side frontend proxy may reach trading endpoints.
+    TRADING_PROXY_REQUIRED: bool = False
+    TRADING_PROXY_SECRET: str = Field(default="", repr=False)
     ORDER_RATE_LIMIT_PER_10S: int = 60
     WS_MARKET_TICK_MS: int = 150
     # The replay worker publishes once per second; allow up to three missed ticks.

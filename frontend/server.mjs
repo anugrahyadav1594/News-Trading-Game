@@ -1,7 +1,9 @@
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import { URL } from "node:url";
 import next from "next";
+import { backendHeaders } from "./proxyHeaders.mjs";
 
 const dev = process.env.NODE_ENV !== "production";
 const hostname = process.env.HOST || "0.0.0.0";
@@ -18,16 +20,17 @@ const server = http.createServer((req, res) => {
   const reqUrl = req.url || "";
   if (reqUrl.startsWith("/api/") || reqUrl.startsWith("/health/")) {
     const targetPort = Number(backendUrl.port || (backendUrl.protocol === "https:" ? 443 : 80));
-    const proxyReq = http.request(
+    const proxyReq = (backendUrl.protocol === "https:" ? https : http).request(
       {
         hostname: backendUrl.hostname,
         port: targetPort,
         path: reqUrl,
         method: req.method,
-        headers: {
-          ...req.headers,
-          host: `${backendUrl.hostname}:${targetPort}`,
-        },
+        headers: backendHeaders(
+          req.headers,
+          `${backendUrl.hostname}:${targetPort}`,
+          process.env.TRADING_PROXY_SECRET,
+        ),
       },
       (proxyRes) => {
         res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);

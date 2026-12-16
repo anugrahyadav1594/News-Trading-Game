@@ -72,6 +72,8 @@ async def apply_alembic_migrations_async(engine: AsyncEngine) -> None:
 async def lifespan(app: FastAPI):
     settings = get_settings()
     configure_logging(settings.LOG_LEVEL, settings.LOG_JSON)
+    if settings.TRADING_PROXY_REQUIRED and len(settings.TRADING_PROXY_SECRET) < 32:
+        raise RuntimeError("TRADING_PROXY_SECRET must contain at least 32 characters when proxy protection is enabled")
     try:
         engine = init_db_engine()
         if settings.RUN_STARTUP_MIGRATIONS:

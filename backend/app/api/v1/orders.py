@@ -11,6 +11,7 @@ from app.api.deps import (
     enforce_order_rate_limit,
     get_active_participant_seat,
     get_idempotency_key,
+    require_trading_proxy,
 )
 from app.core.decimal_utils import to_dec
 from app.core.exceptions import (
@@ -255,7 +256,7 @@ async def api_sell_preview(
     }
 
 
-@router.post("/orders", response_model=OrderResponse)
+@router.post("/orders", response_model=OrderResponse, dependencies=[Depends(require_trading_proxy)])
 async def api_place_order(
     game_id: uuid.UUID,
     req: PlaceOrderRequest,
@@ -312,7 +313,7 @@ async def api_place_order(
     return order_resp
 
 
-@router.put("/orders/{order_id}", response_model=OrderResponse)
+@router.put("/orders/{order_id}", response_model=OrderResponse, dependencies=[Depends(require_trading_proxy)])
 async def api_modify_order(
     game_id: uuid.UUID,
     order_id: uuid.UUID,
@@ -344,7 +345,7 @@ async def api_modify_order(
     return order_resp
 
 
-@router.delete("/orders/{order_id}", response_model=OrderResponse)
+@router.delete("/orders/{order_id}", response_model=OrderResponse, dependencies=[Depends(require_trading_proxy)])
 async def api_cancel_order(
     game_id: uuid.UUID,
     order_id: uuid.UUID,
@@ -398,7 +399,7 @@ async def api_square_off_preview(
     return quote.as_payload()
 
 
-@router.post("/positions/{symbol}/square-off")
+@router.post("/positions/{symbol}/square-off", dependencies=[Depends(require_trading_proxy)])
 async def api_square_off(
     game_id: uuid.UUID,
     symbol: str,

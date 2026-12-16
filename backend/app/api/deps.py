@@ -1,4 +1,5 @@
 import uuid
+import hmac
 from fastapi import Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
@@ -75,3 +76,17 @@ def get_idempotency_key(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> str | None:
     return idempotency_key
+
+
+def require_trading_proxy(
+    proxy_secret: str | None = Header(default=None, alias="X-Trading-Proxy-Secret"),
+) -> None:
+    """Reject direct trading calls when the server-to-server proxy guard is enabled."""
+    settings = get_settings()
+    if not settings.TRADING_PROXY_REQUIRED:
+        return
+    expected = settings.TRADING_PROXY_SECRET
+    if len(expected) < 32:
+        raise ForbiddenActionError("Trading proxy is not configured.")
+    if not proxy_secret or not hmac.compare_digest(expected.encode(), proxy_secret.encode()):
+        raise ForbiddenActionError("Trading requests must use the application proxy.")
